@@ -3506,7 +3506,12 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     // return-to-kana is a different operation from keyboard-quit's
     // stepwise ▼->▽->clear/pending-drop, even though both happen to look
     // like "cancel" from outside.
-    if ((realtime_frontend_.composing() || realtime_frontend_.katakana() ||
+    // The raw-key Quail transport (which also carries DDSKK as an input
+    // method) owns the input mode in its provider; the local frontend never
+    // sees its keys. Switching only the local frontend showed kana while the
+    // provider stayed in Latin, so the next key reported Latin ("SKK") again.
+    if (engine_id_ != "quail" &&
+        (realtime_frontend_.composing() || realtime_frontend_.katakana() ||
          realtime_frontend_.latin() || realtime_frontend_.wide_latin()) &&
         !provider_composition_active_ && last_engine_mode_ != L"candidate") {
       state = realtime_frontend_.Commit();
@@ -3520,6 +3525,13 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         return S_OK;
       }
       // Keep an idle Ctrl+J local even if the worker could not be scheduled.
+      // Quail's mode lives only in its provider: a local-only switch would
+      // desynchronize the indicator, so leave the mode unchanged instead.
+      if (engine_id_ == "quail") {
+        *eaten = TRUE;
+        debug_exit(*eaten);
+        return S_OK;
+      }
       state = realtime_frontend_.ToHiragana();
     }
     if (!state) {
