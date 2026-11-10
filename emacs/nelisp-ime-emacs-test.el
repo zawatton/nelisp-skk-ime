@@ -7,6 +7,34 @@
 (defvar evil-insert-state-entry-hook)
 (defvar evil-normal-state-entry-hook)
 
+(ert-deftest nelisp-ime-emacs-legacy-writer-drift-repair ()
+  "An independent cursor writer must not leave a stale managed color."
+  (nelisp-ime-emacs-test--with-cursor
+    (nelisp-ime-emacs--poll)
+    (setq cursor "legacy-latin" sets nil)
+    (nelisp-ime-emacs--poll)
+    (should (equal cursor "coral4"))
+    (should (equal sets '("coral4")))
+    (setq sets nil)
+    (dotimes (_ 3) (nelisp-ime-emacs--poll))
+    (should-not sets)))
+
+(ert-deftest nelisp-ime-emacs-cached-color-selected-context ()
+  "Cached access follows the selected window, not an incidental buffer."
+  (nelisp-ime-emacs-test--with-cursor
+    (nelisp-ime-emacs--poll)
+    (let ((selected (window-buffer (selected-window))))
+      (with-temp-buffer
+        (setq-local evil-local-mode t evil-state 'normal)
+        (should (equal (nelisp-ime-emacs-current-cursor-color) "coral4")))
+      (with-current-buffer selected
+        (let ((evil-state 'normal))
+          (should-not (nelisp-ime-emacs-current-cursor-color)))
+        (let ((evil-local-mode nil))
+          (should (equal (nelisp-ime-emacs-current-cursor-color) "coral4")))))
+    (let ((nelisp-ime-emacs-mode nil))
+      (should-not (nelisp-ime-emacs-current-cursor-color)))))
+
 (defmacro nelisp-ime-emacs-test--with-commit (&rest body)
   (declare (indent 0) (debug t))
   `(with-temp-buffer

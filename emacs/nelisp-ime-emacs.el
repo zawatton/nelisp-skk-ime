@@ -178,12 +178,19 @@ For example, add `nelisp-ime-emacs-outside-org-src-p'.")
                               (frame-parameter frame 'background-mode)) 'dark)
                       nelisp-ime-emacs-dark-colors nelisp-ime-emacs-light-colors))))))
 
+(defun nelisp-ime-emacs-current-cursor-color (&optional frame)
+  "Return FRAME's cached managed IME color, or nil when unmanaged.
+Use the frame's selected window, independently of the current buffer.
+This accessor performs no native reads or palette recomputation."
+  (let ((frame (or frame (selected-frame))))
+    (and nelisp-ime-emacs-mode (frame-live-p frame)
+         (with-current-buffer (window-buffer (frame-selected-window frame))
+           (memq (nelisp-ime-emacs--state) nelisp-ime-emacs-open-states))
+         (gethash frame nelisp-ime-emacs--ime-colors))))
+
 (defun nelisp-ime-emacs--evil-set-cursor-color (function color)
   "Keep Evil's shape updates without resetting an active IME color."
-  (let ((ime-color (and nelisp-ime-emacs-mode
-                        (with-current-buffer (window-buffer (selected-window))
-                          (memq (nelisp-ime-emacs--state) nelisp-ime-emacs-open-states))
-                        (gethash (selected-frame) nelisp-ime-emacs--ime-colors))))
+  (let ((ime-color (nelisp-ime-emacs-current-cursor-color)))
     (if ime-color
         (unless (equal ime-color (frame-parameter nil 'cursor-color))
           (funcall function ime-color))
@@ -331,9 +338,9 @@ For example, add `nelisp-ime-emacs-outside-org-src-p'.")
                 (puthash frame (frame-parameter frame 'cursor-color) nelisp-ime-emacs--cursors))
               (let ((color (nelisp-ime-emacs--cursor-color frame)))
                 (unless (equal color (gethash frame nelisp-ime-emacs--ime-colors))
-                  (puthash frame color nelisp-ime-emacs--ime-colors)
-                  (when (and color (not (equal color (frame-parameter frame 'cursor-color))))
-                    (set-cursor-color color))))
+                  (puthash frame color nelisp-ime-emacs--ime-colors))
+                (when (and color (not (equal color (frame-parameter frame 'cursor-color))))
+                  (set-cursor-color color)))
               (setq nelisp-ime-emacs--label
                     (or (cdr (assoc nelisp-ime-emacs--base-mode
                                     '(("hiragana" . "[あ]") ("katakana" . "[ア]")
@@ -530,12 +537,20 @@ An opener already inserted at point may also be up to two seconds old."
       (progn (process-send-string client text) t)
     (error (nelisp-ime-emacs--inline-disconnect client) nil)))
 
-(defun nelisp-ime-emacs--inline-update (&rest _)
-  "Move the overlay and publish a changed caret; contain hook errors."
+(defun nelisp-ime-emacs--inline-refresh (&rest _)
+  "Refresh pairing and the overlay without querying caret geometry.
+Return non-nil on success and contain hook errors."
   (condition-case nil
       (progn
         (nelisp-ime-emacs--inline-pair-apply)
         (nelisp-ime-emacs--inline-move)
+        t)
+    (error nil)))
+
+(defun nelisp-ime-emacs--inline-update (&rest _)
+  "Refresh inline state and publish a changed caret; contain hook errors."
+  (condition-case nil
+      (when (nelisp-ime-emacs--inline-refresh)
         (when (process-live-p nelisp-ime-emacs--inline-client)
           (let* ((client nelisp-ime-emacs--inline-client)
                  (window (selected-window))
@@ -653,6 +668,7 @@ An opener already inserted at point may also be up to two seconds old."
   (nelisp-ime-emacs--inline-pair-clear)
   (remove-hook 'after-change-functions #'nelisp-ime-emacs--inline-after-change)
   (remove-hook 'post-self-insert-hook #'nelisp-ime-emacs--inline-update)
+  (remove-hook 'post-self-insert-hook #'nelisp-ime-emacs--inline-refresh)
   (remove-hook 'post-command-hook #'nelisp-ime-emacs--inline-update)
   (remove-hook 'window-selection-change-functions #'nelisp-ime-emacs--inline-update)
   (remove-hook 'window-size-change-functions #'nelisp-ime-emacs--inline-update)
@@ -697,7 +713,7 @@ An opener already inserted at point may also be up to two seconds old."
           (nelisp-ime-emacs--inline-write-discovery directory)
           (add-hook 'kill-emacs-hook #'nelisp-ime-emacs--inline-stop)
           (add-hook 'after-change-functions #'nelisp-ime-emacs--inline-after-change)
-          (add-hook 'post-self-insert-hook #'nelisp-ime-emacs--inline-update)
+          (add-hook 'post-self-insert-hook #'nelisp-ime-emacs--inline-refresh)
           (add-hook 'post-command-hook #'nelisp-ime-emacs--inline-update)
           (add-hook 'window-selection-change-functions #'nelisp-ime-emacs--inline-update)
           (add-hook 'window-size-change-functions #'nelisp-ime-emacs--inline-update)
@@ -705,7 +721,19 @@ An opener already inserted at point may also be up to two seconds old."
           (add-function :after after-focus-change-function #'nelisp-ime-emacs--inline-update))
       (error
        (nelisp-ime-emacs--inline-warn error-data)
-       (nelisp-ime-emacs--inline-stop)))))
+       (nelisp-ime-emacs--inline-stop))))
+  ;; Migrate an existing listener after reloading these definitions.
+  (when (and nelisp-ime-emacs-inline-preedit
+             (process-live-p nelisp-ime-emacs--inline-server))
+    (let ((hooks (default-value 'post-self-insert-hook)))
+      (if (memq #'nelisp-ime-emacs--inline-update hooks)
+          (set-default 'post-self-insert-hook
+                       (mapcar (lambda (function)
+                                 (if (eq function #'nelisp-ime-emacs--inline-update)
+                                     #'nelisp-ime-emacs--inline-refresh
+                                   function))
+                               (remq #'nelisp-ime-emacs--inline-refresh hooks)))
+        (add-hook 'post-self-insert-hook #'nelisp-ime-emacs--inline-refresh)))))
 
 (defun nelisp-ime-emacs--coalesce-commit ()
   "Drain a pending IME commit through the current insertion command."
