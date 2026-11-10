@@ -1,0 +1,18 @@
+;;; host-policy-native-oracle.el --- Independent GNU source oracle -*- lexical-binding: t; -*-
+(require 'json)
+(setenv "DDSKK_HOST_POLICY_UNIT_ONLY" "1")
+(load (getenv "HP_NATIVE_ORACLE_SOURCE") nil t t)
+(let ((directory (getenv "HP_NATIVE_ORACLE_DIR"))
+      (coding-system-for-write 'binary))
+  (with-temp-file (expand-file-name "gnu-numeric.txt" directory)
+    (dolist (case (append (json-read-file (expand-file-name "numeric-cases.json" directory)) nil))
+      (insert (number-to-string (apply #'host-policy-decision (append case nil))) "\n")))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally (expand-file-name "frames.bin" directory))
+    (let ((frames (buffer-string)) (offset 0))
+      (with-temp-file (expand-file-name "gnu-replies.bin" directory)
+        (set-buffer-multibyte nil)
+        (while (< offset (length frames))
+          (insert (host-policy-hp2-reply (substring frames offset (+ offset 23)) nil))
+          (setq offset (+ offset 23)))))))

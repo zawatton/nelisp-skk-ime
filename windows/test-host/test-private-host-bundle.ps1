@@ -3,6 +3,7 @@ param(
   [ValidateSet('Artifacts','Compatibility','Lifecycle','Recovery','EndToEnd')][string]$Stage = 'Artifacts',
   [Parameter(Mandatory)][string]$Runtime,
   [string]$BuildDir = 'build/w',
+  [string]$PolicyExecutable = '',
   [int]$ColdLoadSleepSec = 45,
   [string]$LargeDictionary = '',
   [ValidateRange(1,8)][int]$Clients = 1,
@@ -64,8 +65,10 @@ function Gate([string]$name,[string]$exe,[string[]]$arguments) {
 }
 foreach ($mode in 'native','policy') {
   $bundle = if ($mode -eq 'native') {$old} else {$new}
-  Gate "pack-$mode" 'pwsh' @('-NoProfile','-File',$deploy,'-Action','Pack',
+  $packArguments = @('-NoProfile','-File',$deploy,'-Action','Pack',
     '-BundleDirectory',$bundle,'-Runtime',$Runtime,'-HostPath',$hostPath,'-Mode',$mode)
+  if ($PolicyExecutable -and $mode -eq 'policy') { $packArguments += @('-PolicyExecutable',$PolicyExecutable) }
+  Gate "pack-$mode" 'pwsh' $packArguments
 }
 Gate 'artifact-controls' 'python' @((Join-Path $PSScriptRoot 'private-host-bundle-controls.py'),
   '--bundle',$new,'--runtime',$Runtime,'--state',(Join-Path $run 'controls'), '--deploy',$deploy)

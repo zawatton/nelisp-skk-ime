@@ -43,12 +43,26 @@ def manifest(bundle, runtime):
         raise ValueError('bundle must be under this checkout build directory')
     pairs = [line.split('=', 1) for line in (bundle / 'bundle.manifest').read_text('utf-8').splitlines()]
     fields = dict(pairs)
-    if len(fields) != 7 or len(pairs) != 7 or fields.get('schema') != '1' or fields.get('contract') != 'engine-host-v1' or fields.get('policy_ipc') != 'HP2' or fields.get('mode') not in ('native', 'policy'):
+    base = {'schema', 'contract', 'policy_ipc', 'mode', 'host_sha256', 'runtime_sha256', 'policy_sha256'}
+    expected = base if fields.get('schema') == '1' else base | {'policy_executable_sha256', 'policy_build_receipt_sha256'}
+    if fields.get('schema') not in ('1', '2') or set(fields) != expected or len(pairs) != len(expected) or fields.get('contract') != 'engine-host-v1' or fields.get('policy_ipc') != 'HP2' or fields.get('mode') not in ('native', 'policy'):
         raise ValueError('incompatible bundle manifest')
     for name, file in [('host', bundle / 'ddskk-engine-host.exe'), ('runtime', runtime),
                        ('policy', bundle / 'repository/engine/host-policy.el')]:
         if hashlib.sha256(file.read_bytes()).hexdigest() != fields[name + '_sha256']:
             raise ValueError('incompatible bundle ' + name)
+    if fields['schema'] == '2':
+        for name, file in [('policy_executable', bundle / 'host-policy-native.exe'),
+                           ('policy_build_receipt', bundle / 'host-policy-native.build.json')]:
+            if not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != fields[name + '_sha256']:
+                raise ValueError('incompatible bundle ' + name)
+        receipt = json.loads((bundle / 'host-policy-native.build.json').read_text('utf-8'))
+        if (receipt.get('schema') != 'host-policy-native-build-v1' or receipt.get('protocol') != 'HP2'
+                or receipt.get('canonical_source_sha256') != fields['policy_sha256']
+                or receipt.get('executable_sha256') != fields['policy_executable_sha256']
+                or not re.fullmatch('[0-9a-f]{64}', receipt.get('compiler_sha256', ''))
+                or not receipt.get('compiler_revision')):
+            raise ValueError('incompatible native policy build receipt')
     return fields
 
 
@@ -108,6 +122,12 @@ class Deployment:
                        [str(transport.ROOT / 'windows/test-host/data/behavior-jisyo.utf8')] +
                        ([str(self.args.large_dictionary)] if getattr(self.args, 'large_dictionary', None) else [])))
         print('BUNDLE_DICTIONARY_FILES '+env['DDSKK_DICTIONARY_FILES'], flush=True)
+        # Each immutable bundle chooses its policy route independently of the
+        # invoking shell. An empty selector restores the interpreted route.
+        env['DDSKK_HOST_POLICY_EXECUTABLE'] = str(bundle / 'host-policy-native.exe') if fields['schema'] == '2' else ''
+        if getattr(self.args, 'persistent_policy', False):
+            env.pop('DDSKK_HOST_POLICY_EXECUTABLE', None)
+            env.pop('DDSKK_HOST_BUNDLE_MANIFEST', None)
         for switch in ('SOURCES', 'CACHE', 'RESTART', 'PUBLICATION', 'LEARNING'):
             env['DDSKK_HOST_POLICY_' + switch] = '1' if fields['mode'] == 'policy' else '0'
         # An optional private pressure fixture supplies only this owned stack's environment.
@@ -182,7 +202,7 @@ class Deployment:
                         if transport.wait(handle, 0) != 0:
                             remaining.append(pid)  # still owned/alive: do not advance
                         continue
-                    if Path(path.value).name.lower() in ('ddskk-engine-host.exe', 'nelisp.exe'):
+                    if Path(path.value).name.lower() in ('ddskk-engine-host.exe', 'nelisp.exe', 'host-policy-native.exe'):
                         remaining.append(pid)
                 finally:
                     transport.close(handle)

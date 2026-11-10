@@ -25,6 +25,7 @@ def startup_case(args, manifest, original, field, old, incompatible):
             DDSKK_SKKSERV_ENABLE='0', NELISP_IME_ENGINE='ddskk', DDSKK_HOST_POLICY_SHADOW='1')
         for switch in ('SOURCES', 'CACHE', 'RESTART', 'PUBLICATION', 'LEARNING'):
             env['DDSKK_HOST_POLICY_' + switch] = '1'
+        env['DDSKK_HOST_POLICY_EXECUTABLE'] = str(args.bundle / 'host-policy-native.exe') if (args.bundle / 'host-policy-native.exe').is_file() else ''
         deployment.host = deployment.job.spawn([str(args.bundle / 'ddskk-engine-host.exe'),
             str(args.runtime), str(args.bundle / 'repository')], env, args.state / 'stderr.log')
         bundle.time.sleep(args.cold_load_sleep_sec)
@@ -53,6 +54,8 @@ def main():
     cases = [('policy_ipc', 'HP1'), ('contract', 'engine-host-v999'),
              ('policy_sha256', '0' * 64), ('runtime_sha256', '0' * 64),
              ('host_sha256', '0' * 64), ('schema', '999')]
+    if fields['schema'] == '2':
+        cases += [('policy_executable_sha256', '0' * 64), ('policy_build_receipt_sha256', '0' * 64)]
     rejected = 0
     try:
         for key, value in cases:
@@ -97,7 +100,10 @@ def main():
         if args.startup:
             # Bypass the script-side rejection to test the real startup fallback.
             state = args.state
-            for field, incompatible in [('policy_ipc','HP1'),('policy_sha256','0' * 64)]:
+            startup_cases = [('policy_ipc','HP1'),('policy_sha256','0' * 64)]
+            if fields['schema'] == '2':
+                startup_cases += [('policy_executable_sha256','0' * 64), ('policy_build_receipt_sha256','0' * 64)]
+            for field, incompatible in startup_cases:
                 args.state = state / field
                 args.state.mkdir()
                 startup_case(args, manifest, original, field, fields[field], incompatible)

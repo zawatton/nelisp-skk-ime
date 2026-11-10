@@ -20,6 +20,10 @@ class ShadowPolicy {
   bool Enabled() const { return enabled_; }
   void Reject() { ++dropped_; }
   void Start(const std::wstring& runtime, const std::wstring& repository, HANDLE job) {
+    policy_executable_ = SelectedExecutable();
+    const bool safe_selection = policy_executable_.empty() || ValidExecutable(policy_executable_);
+    LogEvent("policy-route selected=" + std::string(policy_executable_.empty() ? "interpreted" : "native-hp2") +
+        " executable=" + PathLabel(policy_executable_.empty() ? runtime : policy_executable_));
     wchar_t enabled[8]{};
     enabled_ = GetEnvironmentVariableW(L"DDSKK_HOST_POLICY_SHADOW", enabled, 8) == 1 && enabled[0] == L'1';
     const wchar_t* names[] = {L"SOURCES", L"CACHE", L"RESTART", L"PUBLICATION", L"LEARNING"};
@@ -34,8 +38,9 @@ class ShadowPolicy {
       switches_[i] = length ? length == 1 && value[0] == L'1' : flag == 1;
       enabled_ = enabled_ || switches_[i];
     }
-    if (!policy_bundle::Compatible(runtime, repository)) {
+    if (!safe_selection || !policy_bundle::Compatible(runtime, repository, policy_executable_)) {
       enabled_ = false; switches_.fill(false);
+      if (!safe_selection) LogEvent("policy-fallback native reason=invalid-policy-executable-path executed=none");
     }
     if (!enabled_) return;
     runtime_ = runtime; repository_ = repository; job_ = job;
@@ -103,6 +108,25 @@ class ShadowPolicy {
     });
   }
  private:
+  static std::wstring SelectedExecutable() {
+    return policy_bundle::SelectedPath(L"DDSKK_HOST_POLICY_EXECUTABLE", L"HostPolicyExecutable");
+  }
+  static bool ValidExecutable(const std::wstring& value) {
+    if (value.empty() || std::any_of(value.begin(), value.end(),
+        [](wchar_t ch) { return ch < 32 || ch == L'"'; })) return false;
+    const std::filesystem::path path(value);
+    auto extension = path.extension().wstring();
+    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+    return path.is_absolute() && extension == L".exe";
+  }
+  static std::string PathLabel(const std::wstring& value) {
+    std::string result;
+    for (wchar_t ch : value) {
+      if (ch >= 32 && ch < 127) result += static_cast<char>(ch);
+      else { char escaped[16]; std::snprintf(escaped, sizeof(escaped), "\\u%04x", unsigned(ch)); result += escaped; }
+    }
+    return result;
+  }
   bool enabled_ = false;
   std::array<bool, 5> switches_{};
   std::array<std::atomic<uint64_t>, 13> used_{}, fallback_{};
@@ -175,7 +199,7 @@ class ShadowPolicy {
   std::atomic<uint64_t> completed_{0};
   std::mutex mutex_; std::condition_variable changed_;
   std::deque<Observation> queue_; std::thread worker_;
-  std::wstring runtime_, repository_; HANDLE job_ = nullptr;
+  std::wstring runtime_, repository_, policy_executable_; HANDLE job_ = nullptr;
   HANDLE process_ = nullptr, input_ = nullptr, output_ = nullptr;
   uint64_t epoch_ = 0, request_ = 0;
   static std::string Digits(uint64_t value, size_t width) {
@@ -240,20 +264,29 @@ class ShadowPolicy {
     si.StartupInfo.hStdOutput = out_write;
     si.StartupInfo.hStdError = out_write;
     PROCESS_INFORMATION pi{};
-    std::wstring command = L"\"" + runtime_ + L"\" --load engine/host-policy.el";
-    const bool started = updated && CreateProcessW(nullptr, command.data(), nullptr, nullptr,
+    const auto& executable = policy_executable_.empty() ? runtime_ : policy_executable_;
+    std::wstring command = L"\"" + executable + L"\"";
+    if (policy_executable_.empty()) command += L" --load engine/host-policy.el";
+    const bool started = updated && CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr,
         TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW |
         BELOW_NORMAL_PRIORITY_CLASS, nullptr, repository_.c_str(), &si.StartupInfo, &pi);
+    const DWORD launch_error = started ? ERROR_SUCCESS : GetLastError();
     DeleteProcThreadAttributeList(si.lpAttributeList);
     Close(in_read); Close(out_write);
-    if (!started) { Retire(); return false; }
+    if (!started) {
+      LogEvent("policy-launch-failed selected=" + std::string(policy_executable_.empty() ? "interpreted" : "native-hp2") +
+          " executed=none error=" + std::to_string(launch_error));
+      Retire(); return false;
+    }
     if (!AssignProcessToJobObject(job_, pi.hProcess)) {
       TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
       Retire(); return false;
     }
     process_ = pi.hProcess; ++epoch_;
     ResumeThread(pi.hThread); CloseHandle(pi.hThread);
-    LogEvent("policy-start pid=" + std::to_string(pi.dwProcessId) + " epoch=" + std::to_string(epoch_));
+    LogEvent("policy-start pid=" + std::to_string(pi.dwProcessId) + " epoch=" + std::to_string(epoch_) +
+        " executed=" + (policy_executable_.empty() ? "interpreted" : "native-hp2") +
+        " executable=" + PathLabel(executable));
     return true;
   }
   bool Line(std::string& line, DWORD timeout) {

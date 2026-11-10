@@ -34,13 +34,17 @@ if ($record.schema -ne 1 -or
 }
 
 $nativeImeKey = 'HKCU:\Software\NativeIME'
+$policyGate = $null
+try {
 $components = @(Get-NativeImeRollbackComponents -Record $record)
+$policyRollback = @($components | Where-Object { $_.component -in @('HostPolicyExecutable','HostPolicyBundleManifest') }).Count -gt 0
+if ($policyRollback) { $policyGate = Enter-NativeImePolicySwitch -RegisteredHost (Get-NativeImePointer $nativeImeKey 'EngineHost') -DryRun:$DryRun }
 $restored = @(Restore-NativeImeComponents -Components $components -DryRun:$DryRun -Force:$Force)
-$restartHost = @($restored | Where-Object { $_.component -in @('EngineHost', 'Repository') }).Count -gt 0
+$restartHost = @($restored | Where-Object { $_.component -in @('EngineHost', 'Repository', 'EngineExecutable', 'HostPolicyExecutable', 'HostPolicyBundleManifest') }).Count -gt 0
 $restartIndicator = @($restored | Where-Object { $_.component -eq 'Indicator' }).Count -gt 0
 if ($DryRun) {
   if ($restartHost) {
-    Stop-DdskkLiveHost -LiveRoot (Join-Path $env:LOCALAPPDATA 'DDSKK') -DryRun
+    if (-not $policyRollback) { Stop-DdskkLiveHost -LiveRoot (Join-Path $env:LOCALAPPDATA 'DDSKK') -DryRun }
     Write-Host '[DRYRUN] would start host using the resulting EngineHost/Repository and verify STATUS on \\.\pipe\ddskk-ime-v1'
   }
   if ($restartIndicator) { Write-Host '[DRYRUN] would restart sumi-skk-ui.exe using the resulting SettingsExe' }
@@ -48,9 +52,11 @@ if ($DryRun) {
 }
 
 if ($restartHost) {
-Stop-DdskkLiveHost -LiveRoot (Join-Path $env:LOCALAPPDATA 'DDSKK')
+if ($policyGate) { $policyGate.ReleaseMutex(); $policyGate.Dispose(); $policyGate = $null }
+else { Stop-DdskkLiveHost -LiveRoot (Join-Path $env:LOCALAPPDATA 'DDSKK') }
 foreach ($name in 'DDSKK_PIPE_NAME','DDSKK_USER_JISYO',
-                  'DDSKK_USER_JISYO_SAVE_BATCH_SIZE','DDSKK_ENGINE_IDLE_GC_MS') {
+                  'DDSKK_USER_JISYO_SAVE_BATCH_SIZE','DDSKK_ENGINE_IDLE_GC_MS','NATIVEIME_REGISTRY_KEY',
+                  'DDSKK_HOST_POLICY_EXECUTABLE','DDSKK_HOST_BUNDLE_MANIFEST') {
   Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
 }
 
@@ -104,3 +110,6 @@ if ($settingsExe -and (Test-Path -LiteralPath $settingsExe)) {
 
 Write-Host 'ROLLBACK: PASS'
 Write-Host 'NOTE: restart applications that already loaded ddskk-ime.dll.'
+} finally {
+  if ($policyGate) { $policyGate.ReleaseMutex(); $policyGate.Dispose() }
+}

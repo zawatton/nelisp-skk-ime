@@ -4,6 +4,7 @@ param(
   [Parameter(Mandatory)][string]$BundleDirectory,
   [Parameter(Mandatory)][string]$Runtime,
   [string]$HostPath,
+  [string]$PolicyExecutable,
   [string]$Repository = (Join-Path $PSScriptRoot '../..'),
   [string]$SubstrateSource,
   [ValidateSet('native','policy')][string]$Mode = 'policy',
@@ -29,6 +30,18 @@ if ($Action -eq 'Pack') {
   $Repository = (Resolve-Path -LiteralPath $Repository).Path
   if (-not $SubstrateSource) { $SubstrateSource = Join-Path $Repository '../nelisp/src' }
   $SubstrateSource = (Resolve-Path -LiteralPath $SubstrateSource).Path
+  if ($PolicyExecutable) {
+    $PolicyExecutable = (Resolve-Path -LiteralPath $PolicyExecutable).Path
+    $policyReceipt = [IO.Path]::ChangeExtension($PolicyExecutable, '.build.json')
+    if (-not (Test-Path -LiteralPath $policyReceipt)) { throw 'Native policy build receipt required' }
+    $receipt = Get-Content -Raw -LiteralPath $policyReceipt | ConvertFrom-Json
+    if ($receipt.schema -ne 'host-policy-native-build-v1' -or $receipt.protocol -ne 'HP2' -or
+        $receipt.canonical_source_sha256 -ne (Get-FileHash -LiteralPath (Join-Path $Repository 'engine/host-policy.el')).Hash.ToLowerInvariant() -or
+        $receipt.executable_sha256 -ne (Get-FileHash -LiteralPath $PolicyExecutable).Hash.ToLowerInvariant() -or
+        $receipt.compiler_sha256 -notmatch '^[0-9a-f]{64}$' -or -not $receipt.compiler_revision) {
+      throw 'Incompatible native policy build receipt'
+    }
+  }
   if (Test-Path -LiteralPath $BundleDirectory) { throw 'Bundle must be a new immutable directory' }
   if ($DryRun) {
     Write-Output "DRYRUN Pack host=$HostPath repository=$Repository mode=$Mode destination=$BundleDirectory"
@@ -42,10 +55,18 @@ if ($Action -eq 'Pack') {
   }
   [void](New-Item -ItemType Directory -Path (Join-Path $BundleDirectory 'nelisp'))
   Copy-Item -LiteralPath $SubstrateSource -Destination (Join-Path $BundleDirectory 'nelisp') -Recurse
-  $manifest = @('schema=1','contract=engine-host-v1','policy_ipc=HP2',"mode=$Mode",
+  $schema = if ($PolicyExecutable) { '2' } else { '1' }
+  $manifest = @("schema=$schema",'contract=engine-host-v1','policy_ipc=HP2',"mode=$Mode",
     ('host_sha256=' + (Get-FileHash -LiteralPath (Join-Path $BundleDirectory 'ddskk-engine-host.exe')).Hash.ToLowerInvariant()),
     ('runtime_sha256=' + (Get-FileHash -LiteralPath $Runtime).Hash.ToLowerInvariant()),
     ('policy_sha256=' + (Get-FileHash -LiteralPath (Join-Path $BundleDirectory 'repository/engine/host-policy.el')).Hash.ToLowerInvariant()))
+  if ($PolicyExecutable) {
+    Copy-Item -LiteralPath $PolicyExecutable -Destination (Join-Path $BundleDirectory 'host-policy-native.exe')
+    Copy-Item -LiteralPath $policyReceipt -Destination (Join-Path $BundleDirectory 'host-policy-native.build.json')
+    $manifest += @(
+      ('policy_executable_sha256=' + (Get-FileHash -LiteralPath $PolicyExecutable).Hash.ToLowerInvariant()),
+      ('policy_build_receipt_sha256=' + (Get-FileHash -LiteralPath $policyReceipt).Hash.ToLowerInvariant()))
+  }
   [IO.File]::WriteAllLines((Join-Path $BundleDirectory 'bundle.manifest'), $manifest, [Text.UTF8Encoding]::new($false))
   Write-Output "PACK bundle=$BundleDirectory mode=$Mode files=host,repository,manifest"
   return

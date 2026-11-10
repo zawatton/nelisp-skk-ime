@@ -17,11 +17,15 @@ function New-NativeImeDeploymentComponents {
   param([string]$RegistryKey, [string]$ClsidKey, [string]$RunKey,
         [string]$RunName = 'NeLisp IME Sumi',
         [string]$Dll, [string]$CoreDll, [string]$EngineHost,
-        [string]$Repository, [string]$Indicator)
+        [string]$Repository, [string]$Indicator, [string]$EngineExecutable,
+        [string]$HostPolicyExecutable, [string]$HostPolicyBundleManifest)
   $writes = @(
     @('DLL', $ClsidKey, '(default)', $Dll),
     @('CoreDll', $RegistryKey, 'CoreDll', $CoreDll),
     @('EngineHost', $RegistryKey, 'EngineHost', $EngineHost),
+    @('EngineExecutable', $RegistryKey, 'EngineExecutable', $EngineExecutable),
+    @('HostPolicyExecutable', $RegistryKey, 'HostPolicyExecutable', $HostPolicyExecutable),
+    @('HostPolicyBundleManifest', $RegistryKey, 'HostPolicyBundleManifest', $HostPolicyBundleManifest),
     @('Repository', $RegistryKey, 'Repository', $Repository),
     @('Indicator', $RegistryKey, 'SettingsExe', $Indicator),
     @('Sumi', $RunKey, $RunName, $(if ($Indicator) { '"' + $Indicator + '"' } else { $null }))
@@ -64,6 +68,12 @@ function Restore-NativeImeComponents {
   [CmdletBinding()]
   param([object[]]$Components, [switch]$DryRun, [switch]$Force)
   foreach ($entry in $Components) {
+    if (($entry.component -in @('HostPolicyExecutable', 'HostPolicyBundleManifest') -or $entry.name -in @('HostPolicyExecutable', 'HostPolicyBundleManifest')) -and
+        ($entry.name -cne $entry.component -or $entry.path -notmatch '^HKCU:\\Software\\NativeIME(?:-test-[A-Za-z0-9-]+)?$')) {
+      throw 'Policy rollback component must name its exact NativeIME registry value'
+    }
+  }
+  foreach ($entry in $Components) {
     $live = Get-NativeImePointer $entry.path $entry.name
     $liveLabel = Format-NativeImePointer $live
     $label = "$($entry.path)\$($entry.name)"
@@ -89,6 +99,73 @@ function Restore-NativeImeComponents {
     }
     $entry
   }
+}
+
+# Policy artifacts are data-bound to the selected host/runtime/source. No child
+# is launched and no registry value is changed by these preparation helpers.
+function Get-NativeImePolicyInputs {
+  param([Parameter(Mandatory)][string]$Executable, [string]$Receipt,
+        [Parameter(Mandatory)][string]$HostExecutable,
+        [Parameter(Mandatory)][string]$RuntimeExecutable,
+        [Parameter(Mandatory)][string]$Repository)
+  $Executable = (Resolve-Path -LiteralPath $Executable).Path
+  if (-not $Receipt) { $Receipt = [IO.Path]::ChangeExtension($Executable, '.build.json') }
+  $Receipt = (Resolve-Path -LiteralPath $Receipt).Path
+  $HostExecutable = (Resolve-Path -LiteralPath $HostExecutable).Path
+  $RuntimeExecutable = (Resolve-Path -LiteralPath $RuntimeExecutable).Path
+  $source = Join-Path $Repository 'engine/host-policy.el'
+  $hashes = @{}
+  foreach ($pair in @(@('host',$HostExecutable),@('runtime',$RuntimeExecutable),@('policy',$source),@('policy_executable',$Executable),@('policy_build_receipt',$Receipt))) {
+    $hashes[$pair[0]] = (Get-FileHash -LiteralPath $pair[1] -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  $record = Get-Content -LiteralPath $Receipt -Raw | ConvertFrom-Json
+  if ($record.schema -cne 'host-policy-native-build-v1' -or $record.protocol -cne 'HP2' -or
+      $record.canonical_source_sha256 -cne $hashes.policy -or $record.executable_sha256 -cne $hashes.policy_executable -or
+      $record.compiler_sha256 -notmatch '^[0-9a-f]{64}$' -or -not $record.compiler_revision) {
+    throw 'Native policy executable/source/compiler receipt mismatch'
+  }
+  $image = [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($HostExecutable))
+  foreach ($marker in 'DDSKK_HOST_POLICY_EXECUTABLE','HostPolicyBundleManifest') {
+    if (-not $image.Contains($marker)) { throw "Host does not advertise native policy selection: $marker" }
+  }
+  [pscustomobject]@{ Executable=$Executable; Receipt=$Receipt; Hashes=$hashes }
+}
+
+function Copy-NativeImePolicy {
+  param([Parameter(Mandatory)]$Inputs, [Parameter(Mandatory)][string]$Directory, [switch]$DryRun)
+  $Directory = [IO.Path]::GetFullPath($Directory)
+  if (Test-Path -LiteralPath $Directory) { throw 'Policy directory must be new and immutable' }
+  $executable = Join-Path $Directory 'host-policy-native.exe'
+  $receipt = Join-Path $Directory 'host-policy-native.build.json'
+  $manifest = Join-Path $Directory 'bundle.manifest'
+  $lines = @('schema=2','contract=engine-host-v1','policy_ipc=HP2','mode=policy')
+  foreach ($name in 'host','runtime','policy','policy_executable','policy_build_receipt') { $lines += ($name + '_sha256=' + $Inputs.Hashes[$name]) }
+  if ($DryRun) {
+    Write-Host "[DRYRUN] would copy verified native policy executable/receipt and schema2 manifest to $Directory"
+  } else {
+    New-Item -ItemType Directory -Path $Directory -ErrorAction Stop | Out-Null
+    foreach ($pair in @(@($Inputs.Executable,$executable,'policy_executable'),@($Inputs.Receipt,$receipt,'policy_build_receipt'))) {
+      Copy-Item -LiteralPath $pair[0] -Destination $pair[1]
+      if ((Get-FileHash -LiteralPath $pair[1]).Hash.ToLowerInvariant() -cne $Inputs.Hashes[$pair[2]]) { throw 'Copied policy hash mismatch' }
+    }
+    [IO.File]::WriteAllLines($manifest, $lines, [Text.UTF8Encoding]::new($false))
+  }
+  [pscustomobject]@{ Executable=$executable; Manifest=$manifest }
+}
+
+function Enter-NativeImePolicySwitch {
+  param([string]$PipeName = 'ddskk-ime-v1', [string]$RegisteredHost, [switch]$DryRun)
+  # This is the host's existing real singleton name, not a new native flag.
+  # Never kill a running host to manufacture an idle boundary.
+  $name = 'Local\ddskk-engine-host-' + ('\\.\pipe\' + $PipeName).Replace('\','_')
+  if ($DryRun) { Write-Host "[DRYRUN] would require idle host and acquire singleton $name before publication"; return $null }
+  $gate = [Threading.Mutex]::new($false, $name)
+  try {
+    $owned = $false
+    try { $owned = $gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (-not $owned) { throw "Policy switch blocked by the existing host singleton $name; stop registered host [$RegisteredHost] at an independently established idle boundary. No live handover API exists; no process was stopped" }
+    return $gate
+  } catch { $gate.Dispose(); throw }
 }
 
 function Publish-NativeImeCore {

@@ -43,10 +43,14 @@
                 runtime directory, update SettingsExe, and restart the
                 resident Sumi process on the default pipe.
 
-  All four switches are independently combinable. -HostExe and -Engine share
+    -Runtime    Copy a verified executable and both matching startup
+                companions, prewarm against the existing snapshot, then
+                update EngineExecutable and restart the existing host.
+
+  All five switches are independently combinable. Host/runtime/engine share
   a single restart-and-verify step at the end, so passing both together
   restarts the live host exactly once, already pointed at both the new
-  exe and the new snapshot. Running with none of the four switches prints
+  exe and the new snapshot. Running with none of the five switches prints
   usage and does nothing.
 
   -DryRun prints every action this script would take -- file copies,
@@ -87,6 +91,34 @@
   Print every action without performing it. Required test vehicle for
   this script; see README.md. No live-system dependency in this mode.
 
+.PARAMETER Runtime
+  Update the complete NeLisp runtime while preserving the installed engine,
+  host, DLL, UI and dictionary settings.
+
+.PARAMETER PolicyExecutable
+  Deploy a verified native HP2 executable and its build receipt. Requires an
+  independently established idle boundary: a running live host is never killed.
+  The default-pipe singleton is held during publication to prevent auto-relaunch.
+
+.PARAMETER PolicyBuildReceipt
+  Native build receipt; defaults to the executable stem plus .build.json.
+
+.PARAMETER RuntimeExecutable
+  Explicit runtime source; otherwise NELISP_BIN or sibling ../nelisp is used.
+
+.PARAMETER RuntimeManifest
+  Optional runtime.json with the expected SHA-256 of all three runtime files.
+
+.PARAMETER RuntimeSha256
+  Optional expected executable SHA-256 from the independently verified build.
+
+.PARAMETER RuntimeRevision
+  Independently verified runtime source revision, stored in runtime.json.
+
+.PARAMETER PreparedRepository
+  Immutable copy of the existing frozen engine with required compatibility
+  fixes only. Requires -Runtime, excludes -Engine, and is prewarmed before use.
+
 .PARAMETER RepoRoot
   Path to the nelisp-skk-ime repository. Defaults to the repository this
   script lives in (two levels above windows/scripts).
@@ -118,6 +150,14 @@ param(
   [string]$BuildDirectory,
   [switch]$HostExe,
   [switch]$Engine,
+  [switch]$Runtime,
+  [string]$RuntimeExecutable,
+  [string]$RuntimeManifest,
+  [string]$RuntimeSha256,
+  [string]$RuntimeRevision,
+  [string]$PreparedRepository,
+  [string]$PolicyExecutable,
+  [string]$PolicyBuildReceipt,
   [switch]$Indicator,
   [switch]$DryRun,
   [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
@@ -130,11 +170,23 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'live-host-processes.ps1')
 . (Join-Path $PSScriptRoot 'core-deployment.ps1')
+. (Join-Path $PSScriptRoot 'runtime-bundle.ps1')
+
+if ($PreparedRepository) {
+  if (-not $Runtime -or $Engine) { throw '-PreparedRepository requires -Runtime and excludes -Engine' }
+  $PreparedRepository = (Resolve-Path -LiteralPath $PreparedRepository).Path
+  $unifiedRepository = (Test-Path -LiteralPath (Join-Path $PreparedRepository 'framework/nelisp-ime-unified')) -and
+    (Test-Path -LiteralPath (Join-Path $PreparedRepository 'framework/nelisp-ime-stdio.el')) -and
+    (Test-Path -LiteralPath (Join-Path $PreparedRepository 'packages/nelisp-skk-ime/engine/ddskk-engine-stdio.el'))
+  if (-not $unifiedRepository -and -not (Test-Path -LiteralPath (Join-Path $PreparedRepository 'engine/ddskk-engine-stdio.el'))) {
+    throw 'prepared repository has no DDSKK engine runner'
+  }
+}
 
 # Core-only mode has its own narrow path: never reads COM registration,
 # starts/stops a process, or opens the engine pipe.
 if ($Core) {
-  if ($Dll -or $HostExe -or $Engine -or $Indicator) { throw '-Core is core-only; use a separate deployment for other components.' }
+  if ($Dll -or $HostExe -or $Engine -or $Indicator -or $Runtime -or $PolicyExecutable) { throw '-Core is core-only; use a separate deployment for other components.' }
   if (-not $BuildDirectory) { $BuildDirectory = Join-Path $RepoRoot 'windows\build\Release' }
   $settingsKey = if ($env:NATIVEIME_REGISTRY_KEY) { 'HKCU:\' + $env:NATIVEIME_REGISTRY_KEY } else { 'HKCU:\Software\NativeIME' }
   Publish-NativeImeCore -Source (Join-Path $BuildDirectory 'ddskk-ime-core.dll') `
@@ -161,11 +213,20 @@ $LiveRoot = Join-Path $env:LOCALAPPDATA 'DDSKK'
 $BinDir = Join-Path $LiveRoot $Stamp
 $SnapshotRoot = Join-Path $LiveRoot "live-$Stamp"
 $NativeImeKey = 'HKCU:\Software\NativeIME'
+if ($env:NATIVEIME_REGISTRY_KEY) {
+  if ($env:NATIVEIME_REGISTRY_KEY -notmatch '^Software\\NativeIME-test-[A-Za-z0-9-]+$') { throw 'Only explicit bounded private registry overrides are accepted' }
+  if (-not $DryRun) { throw 'Private registry overrides are supported only for deployment dry runs; private publication uses the dedicated bundle harness' }
+  $NativeImeKey = 'HKCU:\' + $env:NATIVEIME_REGISTRY_KEY
+}
 $UserRunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $SumiRunValue = 'NeLisp IME Sumi'
 $ClsidKey = 'HKCU:\Software\Classes\CLSID\{80B44B14-B866-4EF4-A394-4FF1D87D5185}\InprocServer32'
 $DllSrc = Join-Path $RepoRoot 'windows\build\Release\ddskk-ime.dll'
 $HostSrc = Join-Path $RepoRoot 'windows\build\Release\ddskk-engine-host.exe'
+if ($BuildDirectory) {
+  $HostSrc = Join-Path $BuildDirectory 'ddskk-engine-host.exe'
+  $DllSrc = Join-Path $BuildDirectory 'ddskk-ime.dll'
+}
 $IndicatorExe = Join-Path $RepoRoot 'sumi-ui\target\sumi-skk-ui.exe'
 $LivePipeName = 'ddskk-ime-v1'
 
@@ -183,7 +244,16 @@ $EnvVarsToClear = @(
   'DDSKK_PIPE_NAME',
   'DDSKK_USER_JISYO',
   'DDSKK_USER_JISYO_SAVE_BATCH_SIZE',
-  'DDSKK_ENGINE_IDLE_GC_MS'
+  'DDSKK_ENGINE_IDLE_GC_MS',
+  'NATIVEIME_REGISTRY_KEY'
+  'DDSKK_HOST_POLICY_EXECUTABLE'
+  'DDSKK_HOST_BUNDLE_MANIFEST'
+  'DDSKK_HOST_POLICY_SOURCES'
+  'DDSKK_HOST_POLICY_CACHE'
+  'DDSKK_HOST_POLICY_RESTART'
+  'DDSKK_HOST_POLICY_PUBLICATION'
+  'DDSKK_HOST_POLICY_LEARNING'
+  'DDSKK_HOST_POLICY_SHADOW'
 )
 
 # ---------------------------------------------------------------------------
@@ -215,13 +285,12 @@ function Copy-Deployed {
 }
 
 # Read-only registry lookup used for narration and for filling in values
-# this script did not itself just deploy (e.g. EngineExecutable, which is
-# never written by this script). Under -DryRun this never touches the
+# this script did not itself just deploy. Under -DryRun this never touches the
 # registry -- it returns a placeholder string so every downstream action
 # can still be narrated without any live-system dependency.
 function Get-NativeImeValue {
   param([Parameter(Mandatory = $true)][string]$Name)
-  if ($DryRun) { return "<$Name from $NativeImeKey>" }
+  if ($DryRun -and -not $PolicyExecutable) { return "<$Name from $NativeImeKey>" }
   $value = (Get-ItemProperty -Path $NativeImeKey -ErrorAction SilentlyContinue).$Name
   if (-not $value) {
     throw "$NativeImeKey\$Name is not set; configure it (e.g. via the settings UI) before deploying."
@@ -268,15 +337,12 @@ function Start-EngineHost {
     Write-Step "would start `"$HostExe`" `"$NelispExe`" `"$RepositoryDir`" (cwd=$RepositoryDir)"
     return $null
   }
-  $psi = [Diagnostics.ProcessStartInfo]::new()
-  $psi.FileName = $HostExe
-  # ProcessStartInfo.ArgumentList is unavailable in the Windows PowerShell
-  # 5.1 used by this machine.  These are both paths, so quote each argument
-  # explicitly for the compatible Arguments property instead.
-  $psi.Arguments = '"{0}" "{1}"' -f $NelispExe, $RepositoryDir
-  $psi.WorkingDirectory = $RepositoryDir
-  $psi.UseShellExecute = $false
-  $proc = [Diagnostics.Process]::Start($psi)
+  # The host outlives this deployment command. Start-Process detaches its
+  # standard handles instead of retaining a redirected caller's output pipe.
+  # Keep both path arguments quoted for Windows PowerShell 5.1 compatibility.
+  $arguments = '"{0}" "{1}"' -f $NelispExe, $RepositoryDir
+  $proc = Start-Process -FilePath $HostExe -ArgumentList $arguments `
+    -WorkingDirectory $RepositoryDir -WindowStyle Hidden -PassThru
   Write-Host "START : pid=$($proc.Id) $HostExe"
   return $proc
 }
@@ -310,7 +376,8 @@ function Send-PipeCommand {
     # would otherwise happily no-op on it -- caught by this script's own
     # -DryRun validation run.
     $Pipe,
-    [Parameter(Mandatory = $true)][string]$Command
+    [Parameter(Mandatory = $true)][string]$Command,
+    [int]$TimeoutSeconds = 60
   )
   if ($DryRun) {
     Write-Step "would send `"$Command`" on the connected pipe"
@@ -321,7 +388,12 @@ function Send-PipeCommand {
   $Pipe.Write($bytes, 0, $bytes.Length)
   $Pipe.Flush()
   $buf = [byte[]]::new(4096)
-  $n = $Pipe.Read($buf, 0, $buf.Length)
+  $read = $Pipe.ReadAsync($buf, 0, $buf.Length)
+  if (-not $read.Wait($TimeoutSeconds * 1000)) {
+    $Pipe.Dispose()
+    throw "pipe command timed out after ${TimeoutSeconds}s: $Command"
+  }
+  $n = $read.GetAwaiter().GetResult()
   $reply = [Text.Encoding]::UTF8.GetString($buf, 0, $n).Trim()
   Write-Host ("{0,-8}: {1} ms [{2}]" -f $Command, $sw.ElapsedMilliseconds, $reply)
   return $reply
@@ -330,12 +402,45 @@ function Send-PipeCommand {
 # ---------------------------------------------------------------------------
 # Main.
 # ---------------------------------------------------------------------------
-if (-not ($Dll -or $HostExe -or $Engine -or $Indicator)) {
-  Write-Host 'Nothing to do: pass at least one of -Dll -HostExe -Engine -Indicator (add -DryRun to preview).'
+if (-not ($Dll -or $HostExe -or $Engine -or $Indicator -or $Runtime -or $PolicyExecutable)) {
+  Write-Host 'Nothing to do: pass at least one of -Dll -HostExe -Engine -Indicator -Runtime (add -DryRun to preview).'
   return
 }
 
 Write-Host "=== deploy-live.ps1 $(if ($DryRun) { '(DRY RUN -- nothing will be changed)' }) stamp=$Stamp ==="
+
+# Validate every policy input before any copying or process action. The guard
+# stays owned until publication, and is released even on a failed private boot.
+$policyInputs = $null; $policySelection = $null; $policySwitch = $null
+if ($PolicyExecutable) {
+  if ($Dll -or $Indicator) { throw 'Policy publication excludes DLL/UI changes; deploy them separately' }
+  if ($Runtime -and -not $RuntimeExecutable) {
+    $RuntimeExecutable = if ($env:NELISP_BIN) { $env:NELISP_BIN } else { Join-Path (Split-Path -Parent $RepoRoot) 'nelisp/target/nelisp.exe' }
+  }
+  $policyHostSource = if ($HostExe) { $HostSrc } else { Get-NativeImeValue 'EngineHost' }
+  $policyRuntimeSource = if ($Runtime) { $RuntimeExecutable } else { Get-NativeImeValue 'EngineExecutable' }
+  $policyRepository = if ($PreparedRepository) { $PreparedRepository } elseif ($Engine) { $RepoRoot } else { Get-NativeImeValue 'Repository' }
+  $policyInputs = Get-NativeImePolicyInputs -Executable $PolicyExecutable -Receipt $PolicyBuildReceipt `
+    -HostExecutable $policyHostSource -RuntimeExecutable $policyRuntimeSource -Repository $policyRepository
+  $BinDir += '-' + [guid]::NewGuid().ToString('N')
+  $SnapshotRoot += '-' + [guid]::NewGuid().ToString('N')
+} elseif (($HostExe -or $Runtime -or $Engine) -and (Get-NativeImePointer $NativeImeKey 'HostPolicyBundleManifest')) {
+  throw 'A bound native policy requires -PolicyExecutable when changing host/runtime/repository'
+}
+try {
+
+# Preserve explicit runtime selection; the normal source layout shares ../nelisp.
+$runtimeDest = $null
+if ($Runtime) {
+  if (-not $RuntimeExecutable) {
+    $RuntimeExecutable = if ($env:NELISP_BIN) { $env:NELISP_BIN } else {
+      Join-Path (Split-Path -Parent $RepoRoot) 'nelisp/target/nelisp.exe'
+    }
+  }
+  $runtimeDest = Copy-NativeImeRuntime -Executable $RuntimeExecutable `
+    -Directory (Join-Path $BinDir 'runtime') -Manifest $RuntimeManifest `
+    -ExpectedSha256 $RuntimeSha256 -SourceRevision $RuntimeRevision -DryRun:$DryRun
+}
 
 # 1. DLL: independent of everything else below; never touches the running
 #    host process. The registry switch is deferred until after rollback.json
@@ -375,7 +480,7 @@ if ($Indicator) {
 # 3. Engine snapshot: robocopy + sibling file + PREWARM, all before
 #    anything live is touched. See README.md for why the prewarm step
 #    exists.
-$snapshotDir = $null
+$snapshotDir = if ($PreparedRepository) { $PreparedRepository } else { $null }
 if ($Engine) {
   Write-Host '--- ENGINE SNAPSHOT ---'
   $snapshotDir = Join-Path $SnapshotRoot 'nelisp-skk-ime'
@@ -391,7 +496,14 @@ if ($Engine) {
     Write-Host "SNAP  : $snapshotDir"
   }
 
+}
+
+if ($PolicyExecutable) {
+  $policySelection = Copy-NativeImePolicy -Inputs $policyInputs -Directory (Join-Path $BinDir 'policy') -DryRun:$DryRun
+}
+if ($Engine -or $Runtime -or $PolicyExecutable) {
   Write-Host '--- ENGINE PREWARM ---'
+  $prewarmRepository = if ($snapshotDir) { $snapshotDir } else { Get-NativeImeValue 'Repository' }
   # Pre-warm the fresh snapshot on a PRIVATE pipe, with a private/temp user
   # dictionary, before switching the live IME to it: the first boot of a
   # freshly copied tree pays antivirus real-time scanning of every file it
@@ -400,44 +512,82 @@ if ($Engine) {
   # step pays that cost off to the side so the live restart in step 5
   # below never exposes the user to it.
   $prewarmHostExe = if ($hostDest) { $hostDest } else { Get-NativeImeValue 'EngineHost' }
-  $nelispExe = Get-NativeImeValue 'EngineExecutable'
+  $nelispExe = if ($runtimeDest) { $runtimeDest } else { Get-NativeImeValue 'EngineExecutable' }
   $prewarmPipeName = "ddskk-prewarm-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
   if ($DryRun) {
     Write-Step "would set env DDSKK_PIPE_NAME=\\.\pipe\$prewarmPipeName and DDSKK_USER_JISYO=<temp jisyo> for the prewarm child only"
-    Write-Step "would start `"$prewarmHostExe`" `"$nelispExe`" `"$snapshotDir`" and wait up to $PrewarmTimeoutMinutes min for it to answer STATUS"
+    Write-Step "would start `"$prewarmHostExe`" `"$nelispExe`" `"$prewarmRepository`" and wait up to $PrewarmTimeoutMinutes min for it to answer STATUS"
     Write-Step 'would send SHUTDOWN to the prewarm child, then clear the prewarm-only env vars'
   } else {
-    $prewarmJisyo = Join-Path $env:TEMP 'deploy-live-prewarm-jisyo.utf8'
-    $env:DDSKK_PIPE_NAME = "\\.\pipe\$prewarmPipeName"
-    $env:DDSKK_USER_JISYO = $prewarmJisyo
+    $prewarmJisyo = Join-Path $env:TEMP "$prewarmPipeName.jisyo.utf8"
+    $prewarmEnv = @{}
+    foreach ($name in @('DDSKK_PIPE_NAME','DDSKK_USER_JISYO','LOCALAPPDATA','NATIVEIME_REGISTRY_KEY','DDSKK_HOST_POLICY_EXECUTABLE','DDSKK_HOST_BUNDLE_MANIFEST','DDSKK_HOST_LOG','DDSKK_HOST_POLICY_SHADOW') + @('SOURCES','CACHE','RESTART','PUBLICATION','LEARNING' | ForEach-Object { 'DDSKK_HOST_POLICY_' + $_ })) {
+      $prewarmEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
     $prewarmProc = $null
     $prewarmPipe = $null
     try {
-      $prewarmProc = Start-EngineHost -HostExe $prewarmHostExe -NelispExe $nelispExe -RepositoryDir $snapshotDir
+    $env:DDSKK_PIPE_NAME = "\\.\pipe\$prewarmPipeName"
+    $env:DDSKK_USER_JISYO = $prewarmJisyo
+    $env:NATIVEIME_REGISTRY_KEY = "Software\NativeIME-test-$prewarmPipeName"
+    $prewarmLog = Join-Path $BinDir 'policy-prewarm.log'
+    if ($policySelection) {
+      $prewarmData = Join-Path $env:TEMP ($prewarmPipeName + '-state')
+      New-Item -ItemType Directory -Path $prewarmData -ErrorAction Stop | Out-Null
+      $env:LOCALAPPDATA = $prewarmData
+      $prewarmJisyo = Join-Path $prewarmData 'user.jisyo'
+      $env:DDSKK_USER_JISYO = $prewarmJisyo
+      $env:DDSKK_HOST_POLICY_EXECUTABLE = $policySelection.Executable
+      $env:DDSKK_HOST_BUNDLE_MANIFEST = $policySelection.Manifest
+      $env:DDSKK_HOST_LOG = $prewarmLog
+      $env:DDSKK_HOST_POLICY_SHADOW = '1'
+      foreach ($kind in 'SOURCES','CACHE','RESTART','PUBLICATION','LEARNING') { [Environment]::SetEnvironmentVariable(('DDSKK_HOST_POLICY_' + $kind), '1') }
+    }
+      $prewarmProc = Start-EngineHost -HostExe $prewarmHostExe -NelispExe $nelispExe -RepositoryDir $prewarmRepository
       $sw = [Diagnostics.Stopwatch]::StartNew()
       $prewarmPipe = Connect-LivePipe -PipeName $prewarmPipeName -TimeoutSeconds ($PrewarmTimeoutMinutes * 60)
-      Send-PipeCommand -Pipe $prewarmPipe -Command 'STATUS' | Out-Null
+      $status = Send-PipeCommand -Pipe $prewarmPipe -Command 'STATUS' -TimeoutSeconds ($PrewarmTimeoutMinutes * 60)
+      if (-not $status.StartsWith('STATE ')) { throw "unexpected prewarm STATUS: $status" }
+      if ($policySelection) {
+        $deadline = (Get-Date).AddSeconds(65)
+        do {
+          $policyLog = if (Test-Path -LiteralPath $prewarmLog) { Get-Content -LiteralPath $prewarmLog -Raw } else { '' }
+          if ($prewarmProc.HasExited) { throw 'Private policy prewarm host exited' }
+          if ($policyLog.Contains('policy-ready') -and $policyLog.Contains('executed=native-hp2') -and $policyLog.Contains('policy-compare match')) { break }
+          Start-Sleep -Milliseconds 50
+        } while ((Get-Date) -lt $deadline)
+        if (-not $policyLog.Contains('policy-ready') -or -not $policyLog.Contains('executed=native-hp2') -or -not $policyLog.Contains('policy-compare match') -or $policyLog.Contains('policy-compare mismatch') -or $policyLog.Contains('incompatible-bundle')) { throw 'Native policy prewarm did not qualify the selected bundle' }
+      }
       Write-Host ("PREWARM: first boot {0:n0} ms" -f $sw.ElapsedMilliseconds)
       try { Send-PipeCommand -Pipe $prewarmPipe -Command 'SHUTDOWN' | Out-Null } catch {}
     } finally {
       if ($prewarmPipe) { $prewarmPipe.Dispose() }
       if ($prewarmProc -and -not $prewarmProc.WaitForExit(5000)) { $prewarmProc.Kill() }
       Remove-Item -Force -ErrorAction SilentlyContinue $prewarmJisyo
-      Remove-Item Env:\DDSKK_PIPE_NAME -ErrorAction SilentlyContinue
-      Remove-Item Env:\DDSKK_USER_JISYO -ErrorAction SilentlyContinue
+      foreach ($name in $prewarmEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $prewarmEnv[$name])
+      }
     }
   }
 }
 
+# Complete immutable preparation and private prewarm before requiring the short
+# idle publication boundary. Hold the native singleton through every pointer write.
+if ($PolicyExecutable) {
+  $policySwitch = Enter-NativeImePolicySwitch -RegisteredHost (Get-NativeImePointer $NativeImeKey 'EngineHost') -DryRun:$DryRun
+}
 # 4. Save exact old pointers before any registry write. The manifest lives
 #    inside this deployment's immutable directory.
-$manifestDir = if ($Dll -or $HostExe -or $Indicator) { $BinDir } else { $SnapshotRoot }
+$manifestDir = if ($Dll -or $HostExe -or $Indicator -or (Get-Variable Runtime -ValueOnly -ErrorAction SilentlyContinue) -or (Get-Variable PolicyExecutable -ValueOnly -ErrorAction SilentlyContinue)) { $BinDir } else { $SnapshotRoot }
+$runtimeDest = Get-Variable runtimeDest -ValueOnly -ErrorAction SilentlyContinue
 $manifestPath = Join-Path $manifestDir 'rollback.json'
 $coreDest = if ($dllDest) { Join-Path $BinDir 'ddskk-ime-core.dll' } else { $null }
 $components = @(New-NativeImeDeploymentComponents -RegistryKey $NativeImeKey `
   -ClsidKey $ClsidKey -RunKey $UserRunKey -RunName $SumiRunValue `
   -Dll $dllDest -CoreDll $coreDest -EngineHost $hostDest `
-  -Repository $snapshotDir -Indicator $indicatorDest)
+  -Repository $snapshotDir -Indicator $indicatorDest -EngineExecutable (Get-Variable runtimeDest -ValueOnly -ErrorAction SilentlyContinue) `
+  -HostPolicyExecutable $(if (Get-Variable policySelection -ValueOnly -ErrorAction SilentlyContinue) { $policySelection.Executable }) `
+  -HostPolicyBundleManifest $(if (Get-Variable policySelection -ValueOnly -ErrorAction SilentlyContinue) { $policySelection.Manifest }))
 if ($DryRun) {
   Write-Step "would save components $($components.component -join ', ') to $manifestPath"
   foreach ($entry in $components) {
@@ -448,7 +598,7 @@ if ($DryRun) {
   $manifest = [ordered]@{
     schema = 1
     created_at = (Get-Date).ToString('o')
-    deployed_bin = if ($Dll -or $HostExe -or $Indicator) { $BinDir } else { $null }
+    deployed_bin = if ($Dll -or $HostExe -or $Indicator -or (Get-Variable Runtime -ValueOnly -ErrorAction SilentlyContinue) -or (Get-Variable PolicyExecutable -ValueOnly -ErrorAction SilentlyContinue)) { $BinDir } else { $null }
     deployed_snapshot = if ($Engine) { $SnapshotRoot } else { $null }
     components = $components
   }
@@ -463,7 +613,12 @@ if ($dllDest) {
   Set-NativeImeValue -Name 'CoreDll' -Value (Join-Path $BinDir 'ddskk-ime-core.dll')
 }
 if ($hostDest) { Set-NativeImeValue -Name 'EngineHost' -Value $hostDest }
+if ($runtimeDest) { Set-NativeImeValue -Name 'EngineExecutable' -Value $runtimeDest }
 if ($snapshotDir) { Set-NativeImeValue -Name 'Repository' -Value $snapshotDir }
+if (Get-Variable policySelection -ValueOnly -ErrorAction SilentlyContinue) {
+  Set-NativeImeValue -Name 'HostPolicyExecutable' -Value $policySelection.Executable
+  Set-NativeImeValue -Name 'HostPolicyBundleManifest' -Value $policySelection.Manifest
+}
 if ($indicatorDest) {
   Set-NativeImeValue -Name 'SettingsExe' -Value $indicatorDest
   $runCommand = '"' + $indicatorDest + '"'
@@ -477,9 +632,13 @@ if ($indicatorDest) {
 
 # 6. Restart the live host if its exe or its snapshot changed, then verify
 #    it over the live pipe.
-if ($HostExe -or $Engine) {
+if ($HostExe -or $Engine -or $Runtime -or $PolicyExecutable) {
   Write-Host '--- RESTART LIVE HOST ---'
-  Stop-LiveHost
+  if ($policySelection) {
+    # No old host ran while the real singleton gate was owned. Do not kill
+    # other deployments or processes under the live directory.
+    if ($policySwitch) { $policySwitch.ReleaseMutex(); $policySwitch.Dispose(); $policySwitch = $null }
+  } else { Stop-LiveHost }
   Clear-DdskkEnv
   $liveHostExe = if ($hostDest) { $hostDest } else { Get-NativeImeValue 'EngineHost' }
   $liveNelispExe = Get-NativeImeValue 'EngineExecutable'
@@ -541,3 +700,6 @@ if (-not $DryRun) {
 # through as apparent failure). Reaching this line means every step above
 # either succeeded or threw.
 exit 0
+} finally {
+  if ($policySwitch) { $policySwitch.ReleaseMutex(); $policySwitch.Dispose() }
+}
