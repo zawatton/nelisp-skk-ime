@@ -1,0 +1,39 @@
+#+TITLE: Batch inline caret geometry after command completion
+#+DATE: 2026-10-28
+
+* Change
+The inline helper now separates pairing/overlay refresh from GUI caret geometry.
+post-self-insert-hook runs the cheap refresh; post-command-hook runs the full
+update once. PREEDIT/CLEAR, connection, focus, window selection, resize and buffer
+change paths retain full updates. The coalescer's event queue and 50 ms fallback
+are unchanged. No layout cache or throttling timer was introduced.
+
+Existing-listener migration replaces the global hook in its original slot,
+preserving coalescer order even when the current buffer has local hooks.
+Stop removes both legacy and new insertion hooks. Reload migration does not
+restart or disconnect the listener.
+
+* Qualification
+The calibrated old path fails two geometry-count assertions. Genuine private
+TCP and insertion tests reduce single-character geometry from two to one call,
+and a seven-character coalesced commit from eight to one. Pairing and overlay
+refresh still occur per insertion and at command completion. These are call
+counts with instrumented geometry, not a measured real-GUI latency percentage.
+
+Coordinator runs after integration: main 38/38, inline 44/44, focused 7/7 PASS.
+The coordinator also repeated the old-source negative control, exit 1.
+Worker qualification additionally validated applying the form to an old-source
+connected listener, byte compilation and unchanged top-level forms.
+
+Only the main helper and one focused test changed. Source SHA-256 is
+550d4fb41ba6e90f8d091078936e0102e757bb50f9d1702ab0111c4649250868.
+The reviewed function definitions and hook migration were adopted by existing
+GUI Emacs 31.1. Server, client, token, overlay and Evil state remained identical.
+No native build, user-buffer edit, runtime replacement, host restart or WSL.
+
+* Evidence and limits
+target/caret-batch-20261028/qualification.json binds the coordinator test logs,
+old control, worker receipt and live response. Receipt commands are reproducible
+using a caller-selected native GNU Emacs 31.1 executable. The user's experienced
+new-conversion delay is a separate investigation; this change does not claim
+that dictionary lookup, candidate latency or all input stalls are resolved.

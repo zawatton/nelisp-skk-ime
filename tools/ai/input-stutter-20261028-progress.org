@@ -1,0 +1,9 @@
+#+TITLE: Investigate intermittent Emacs input stutter
+
+* S1 Measured bottleneck investigation
+** S1.1 Capture bounded live Emacs and IME load measurements
+evidence: target/input-stutter-20261028/live-geometry.json sha256=6ed14a430cd048ebc7b754053548b48dd24b66ac93661d9dc180da4792a3b9ef
+** S1.2 Attribute suspected costs with focused measurements and controls
+evidence: target/input-stutter-20261028/evidence.json sha256=b7800ff513dc98a1ed9bcecf2353d3bbc0a9ddfeadaa576e1ca5955413cdcc2f
+** S1.3 Deliver a source-linked investigation with verified limits and priorities
+cmd: python -c 'import pathlib,json; p=pathlib.Path("tools/ai/input-stutter-20261028.org"); d=json.load(open("target/input-stutter-20261028/evidence.json")); assert p.is_file() and d["live_status"] == "PASS" and d["attribution_status"] == "PASS" and d["source_unchanged"], d'

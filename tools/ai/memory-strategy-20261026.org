@@ -1,0 +1,179 @@
+#+TITLE: NeLisp IME memory reduction strategy
+#+DATE: 2026-10-26
+#+STATUS: Strategy and bounded feasibility probe; production implementation pending
+
+* Recommendation
+First qualify a dedicated, NeLisp-AOT-compiled HP2 policy executable. Keep
+the process boundary, policy semantics, bounded IPC and native ownership
+contracts. Then reduce eager commitment in the general runtime, followed by
+advice-provider startup and retained-heap work in the conversion engine.
+Do not begin by translating DDSKK into the low-level AOT grammar or removing
+advice behavior. These are distinct workloads with different requirements.
+
+All runtime-memory figures below come from the preceding installed-3f audit.
+Current planning and probes change no deployed component or user dictionary.
+
+* What existing AOT actually provides
+standalone/build.el in ../emacs-skkserv reads a program as data, transforms
+Sumi forms, calls nelisp-aot-compile-to-object with :format coff, and links
+it with a Win32 ABI shim and libraries. The program is explicitly written
+in the low-level AOT source grammar (seq, defun, raw integers, data-blob and
+extern-call). This is evidence for an existing Windows native object route,
+not evidence that ordinary DDSKK Elisp can be packaged without its evaluator.
+The earlier general description of the server as embedding a Lisp runtime
+was too broad; the server's actual build is a specialized AOT program.
+
+* New feasibility result
+The probe read host-policy-decision directly from engine/host-policy.el.
+It removed its docstring for the raw grammar, supplied a two-integer min
+helper in that grammar, and emitted a public policy_probe wrapper. No C
+implementation of a decision rule was written. The C driver only supplied
+inputs, printed results and measured its own process counters.
+
+| Property | Observed result |
+|----------+-----------------|
+| Compiler source revision | 3f82929d3ef475682c413ea442353286a7b26cd2 |
+| COFF object | 1,962 bytes |
+| Test executable, including CRT driver | 476,184 bytes |
+| GNU Emacs versus native decisions | All 1,486 cases equal |
+| Deliberately wrong expected result | Rejected |
+| Resident memory at measurement | 3,833,856 bytes, approximately 3.66 MiB |
+| Private commitment at measurement | 589,824 bytes, approximately 0.56 MiB |
+| Imported DLLs | KERNEL32.dll and msvcrt.dll |
+
+Cases cover every policy kind, invalid kinds, zero/one/two combinations,
+cache/restart thresholds and deterministic bounded random inputs. They are
+not exhaustive over all possible inputs. This is a numeric kernel test:
+HP2 framing, partial I/O, actual host authority, queues, fallback, process
+recovery and sustained memory remain unqualified. Its memory is not a
+prediction or acceptance result for a complete policy server.
+
+Evidence: target/memory-strategy-20261026/numeric-probe.json, cases.json,
+gnu-expected.txt, native-results.txt and native-memory.json. Reusable probe
+sources are under windows/test-host/probe-policy-aot-strategy.el and
+policy-aot-strategy-driver.c. This avoids a full runtime rebuild for the
+next policy-code-generation experiment.
+
+* P1 Dedicated policy executable
+The current live policy runtime had approximately 111 MiB resident and
+265.5 MiB private commitment. A private repeated-kind test had approximately
+56/236 MiB. Much of the fixed cost is unnecessary for bounded numeric
+decisions and fixed-size frames; this is the strongest isolated opportunity.
+
+Implementation boundaries:
+- Generate the numeric rules from the existing canonical Lisp definition.
+  Reject unsupported forms rather than silently changing their meaning.
+- Implement the existing HP2 byte contract with fixed bounded buffers and
+  integer operations. Keep framing and correlation IDs byte-for-byte
+  compatible. Include the genuine 23-byte request and decision encoding.
+- Retain a separate process. Preserve native handles, storage/publication
+  ownership, queue saturation, nonblocking callbacks and timeout behavior.
+- Select a separate policy executable explicitly. Do not repurpose
+  EngineExecutable, which also selects the actual conversion engine.
+- Version the bundle schema and bind host, generated executable, source,
+  compiler and protocol identities. Existing private bundle tools require
+  exactly seven fields, so merely appending fields would break validation.
+- Keep the current interpreted route selectable for rollback and comparison.
+  An unavailable native image must follow the established fallback contract
+  and report which route executed; it must never masquerade as policy use.
+
+Proposed acceptance, not yet implemented or passed:
+- Every HP2 kind, saturation/threshold edges and malformed/truncated frames
+  match the current interpreter and GNU decision oracle. Keep independent
+  wrong-decision and corrupt-frame controls.
+- Exercise partial reads/writes, child death, pipe timeout, backpressure,
+  stale/cross-epoch responses, bundle mismatch and recovery in private jobs.
+- Run existing native-boundary qualification and full private host/TSF
+  conversion/commit/learning checks with policy enabled; a numeric unit pass
+  cannot qualify a host deployment.
+- Initial policy-only budgets: resident <=20 MiB and private commit <=32 MiB
+  after warmup and sustained traffic. These are proposed engineering targets,
+  not measured complete-server results. Preserve latency ceilings and examine
+  tails; do not disable GC or existing checks to obtain a pass.
+
+* P2 General runtime commitment
+This benefits the conversion engine and other consumers when independently
+updated. Commitment and resident memory must be measured separately.
+
+| Owner | Current committed allocation | Safe direction | Required proof |
+|-------+------------------------------+----------------+----------------|
+| nl_frame_stack_new | 64.004 MiB | Reserve stable capacity, commit before frame growth | Push/pop, deep recursion, unwind, GC roots, concurrency and allocation failure |
+| nl_intern_region_init | 64 MiB | Commit the hash table and used name pages only | Random bucket access, symbol insertion, name growth, image relocation and OOM |
+| nl_cold_grow_chunk0 | 87.688 MiB in installed image | Commit restored data and active scratch; retain work slack as reservation | Cold restore, relocations, parser/load buffers, freelists, growth and failure |
+
+Do not just lower capacities or decommit arbitrary pages. The symbol hash
+uses nonsequential accesses; reserved Windows pages do not commit themselves
+when touched. Cold initialization must commit before metadata writes and
+must preserve pre-restore argv/path allocations. Root scanning and image
+dump/load must never read uncommitted memory. Process-wide and thread-owned
+state need their existing ownership rules.
+
+Start with one owner and validate on the same executable/profile pair.
+Measure fresh startup and steady state across repeated private runs, using
+private commitment, private resident pages where available, total working
+set and peak values. Lower commitment alone must not be reported as an
+equivalent physical-memory saving. Run focused allocation/GC/cold-image
+tests first, then required NeLisp gates and all three consumer checks before
+publishing a new shared runtime.
+
+* P3 Conversion-provider startup and heap retention
+Resolving advice-add raised a provider-boundary probe from approximately
+74 to 172 MiB resident. The actual provider supplies genuine GNU gv,
+oclosure and nadvice/class support. DDSKK installs real advice; the provider
+cannot simply be replaced with no-ops or omitted.
+
+Next perform an allocation/live-object census around this provider load,
+collection and compaction. Distinguish live definitions and bytecode from
+reader/macroexpansion temporaries, evaluator caches and pinned free chunks.
+Test precompiled provider loading or a clean provider-only image to reduce
+parse peaks. A preload image can increase the baseline, so compare rather
+than assuming it is smaller. Never snapshot user dictionaries, native
+handles, learned/session state, process IDs or active publication jobs.
+
+Windows currently releases eligible completely empty heap chunks, but its
+nl_os_discard_free_pages hook does nothing for free pages in retained
+chunks. A later partial-page reclamation change must preserve block headers,
+freelist links, alignment, images and recommit-before-reuse. Instrumented
+loads varied approximately 203-259 MiB versus approximately 267 MiB for
+simple staged loads, so layout sensitivity and fragmentation require
+measurement before a broad allocator change.
+
+The optional optimization-guard startup regression is still unresolved.
+The low-level COFF route above works without that development module; this
+does not qualify general native artifact loading. Validate each selected
+artifact/image route on the exact installed runtime instead of assuming
+all AOT mechanisms have the same availability.
+
+* Full DDSKK AOT and other processes
+Treat a fully specialized conversion engine as a later exploration. DDSKK
+and its adapters use dynamic function calls, source loading, macros, advice,
+buffer locals and mutation. A closed numeric object does not implement
+these semantics. Retain the interpreter where needed and investigate a
+mixed compiled/interpreted image before a whole-engine replacement.
+
+Dictionary indexing is already a separate local/native concern; repeating
+CorvusSKK's dictionary architecture does not address the measured tiny-
+dictionary startup cost. GTK/Sumi and the dictionary server have their own
+resident footprints. Anvil uses another runtime and separate connection
+instances; do not terminate or update them as an implicit IME optimization.
+
+* Shared acceptance and publication
+Use the installed source/compiler/hash manifest as the baseline. Reuse the
+private memory probe, host/session/learning tail probes, 32 buffer-local
+bridge checks, wire/framing tests and software TSF text confirmation.
+Measure short conversion and heavy candidate/replay latency alongside
+memory. Complete 10,000-key ordered input and the existing long-soak and
+failure-recovery requirements before a broad rollout; the old 768 MiB soak
+ceiling alone would not demonstrate memory reduction.
+
+Keep existing first-STATUS timeout, CANCEL and optional optimization-guard
+failures visible in their original ledgers. New success must neither erase
+them nor relax their checks. Publish a new immutable runtime/source/bundle,
+switch only after complete qualification at an idle boundary, and retain a
+verified previous selection for rollback. Keep dictionaries, settings and
+acknowledged learning intact. Physical Word behavior needs a separate real
+application check; software TSF evidence is not a pixel verification.
+
+No production implementation, installation, registry change, commit or push
+was performed by this strategy task. The completed objective is the
+investigation/strategy and bounded numeric feasibility probe.

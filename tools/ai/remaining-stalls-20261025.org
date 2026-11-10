@@ -1,0 +1,34 @@
+#+TITLE: Remaining latency after the conversion fastpath rollout
+
+* Findings
+
+The current deployed host, core and runtime were identified by SHA-256. No new large continuous stall was observed in the private native-key trace. Candidate pixels and actual Word edit-lock behavior remain unmeasured; absence of a stall in a software TSF fixture is not proof of absence in Word.
+
+| Path | Observation | Classification |
+|------+-------------+----------------|
+| Native claimed key callbacks | 84 callbacks, median0.261ms, p951.098ms, max1.385ms | Measured, trace enabled, private TSF |
+| Native index capture | median2us, max21us | Measured private phase |
+| Native observer publication | median7us, max191us | Measured private phase |
+| Edit request to execution | median6us, max104us | Measured software text-store grant; not Word |
+| TSF candidate UI publication | median2us, max3us | Measured API phase; not physical painting |
+| Same-session candidate navigation | median1.853ms, p953.608ms | Trace-off,40requests |
+| Alternating two sessions | median2.867ms, p954.551ms | Trace-off,40requests; about1ms extra median |
+| Explicit GC | 18.703-22.212ms | Three forced collections, small private fixture |
+| STATUS while GC request overlaps | 10.197-13.520ms versus ordinary1.195-1.906ms | Artificially overlapped engine requests |
+
+The trace contains twelve conversion/cancel/reading-confirmation episodes. Each ends composition; the document intentionally retains the original reading, ending with24characters. Scalar-hex IMM output validates the document without relying on console Japanese encoding. No candidate-learning commit was used for the session-switch probe. All probe hosts and dictionaries were private.
+
+* Remaining improvement candidates
+
+1. Sumi candidate rendering: main.c polls a healthy state mirror every16ms. A changed state removes/recreates up to nine candidate rows and measures the window again. Reusing rows and event-driven wakeups are plausible improvements, but timing that actual GTK path and physical paint must precede a speedup claim. Installed Sumi matches its known binary; exact source-build provenance remains incomplete.
+2. Interpreter serialization: an already-started GC keeps the interpreter transaction. The measured overlap delays provider requests; ordinary native local keys do not require that transaction. Existing code suppresses idle GC during composition and before ten seconds of idle. Old comments describing523-920ms are historical, not current measurements; the small-fixture result above does not bound a larger heap or dictionary compaction.
+3. Conditional waits: edit/mirror failures retain50ms retries; provider/settings recovery can retain200ms retries; provider dictionary lookup can wait200ms before fallback. These are source-identified paths, not observed steady-state delays in this trace. Slow external dictionaries, failed settings application or Word refusing an edit lock could make them visible.
+4. Sumi explicit operations: bootstrap, registration and menu actions still call synchronous pipe transactions on its UI thread, with300ms per-I/O wait settings. A healthy mapped mirror skips ordinary synchronous STATUS polling. Missing-mirror fallback uses500ms or2000ms intervals. The configured waits are not measured live stalls or guaranteed whole-operation deadlines.
+
+Background durable spooling and learning IPC run off the input thread. Disk flushes were not found on the ordinary native key callback. Outage/full-queue behavior and real storage contention were not newly stress-tested.
+
+The next useful measurement is Sumi mirror-receipt-to-layout-to-paint latency, followed by conditional retry frequency in Word. No production source, executable, settings or dictionary changes were made in this investigation.
+
+* Evidence
+
+Source paths/line anchors/hashes: target/remaining-stalls-20261025/source-inventory.json. Measurements and trace summaries share that artifact directory. The progress ledger binds their hashes. Anvil worklog stores the investigation record; unavailable context/index APIs were replaced by bounded source inspection, without restarting a shared server.

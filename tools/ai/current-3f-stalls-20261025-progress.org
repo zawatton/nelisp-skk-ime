@@ -1,0 +1,12 @@
+#+TITLE: Current 3f82929d3 remaining stall audit
+
+* S1 Current-runtime measurements
+** S1.1 Capture active component identities and isolate all probes
+evidence: target/current-3f-stalls-20261025/audit-validation.json sha256=5a96f32f0657896cd63a4720c5fc3b97f58a49595d7ce43ad85ebe1aa5c812f8
+** S1.2 Measure current replay, candidate payload and repeated-request tails
+evidence: target/current-3f-stalls-20261025/session-summary.json sha256=d09b92da4de350883ed166a4203338d54dbacf1bdf9fc674f198f9b8b62138c9
+** S1.3 Verify private maintenance and learning end-to-end, retaining health failures
+#+NOTE: Learning semantics pass. Actual CANCEL and first-STATUS timeout remain known-red checks; the failed attempt is not replaced by the successful retry. Criterion wording now explicitly includes both failures; denominator remains three.
+evidence: target/current-3f-stalls-20261025/learning/receipt.json sha256=64dbf0f778994d4f65b28b1c13c56bc856053cb2e4f0856e1db0df95400617cd
+cmd: python windows/test-host/test-session-tail-audit.py --verify-cancel target/current-3f-stalls-20261025/sessions/replay-1/result.json
+cmd: python -c "import json; from pathlib import Path; assert json.loads(Path('target/current-3f-stalls-20261025/sessions/repeat/result.json').read_text())['passed']"

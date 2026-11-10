@@ -1,0 +1,85 @@
+#+TITLE: Emacs registration popup investigation: entry state remains unconfirmed
+#+DATE: 2026-10-28
+
+* Current status
+No product defect has been authenticated and no registration behavior was
+changed. The private installed-core/Sumi path displays registration successfully.
+In the user's reported missing-popup interval, the actual host and Emacs client
+entered candidate states but never entered registration. The next required
+information is the reading and the exact operation, including candidate
+exhaustion versus the first Space press.
+
+* Private control
+The actual installed d773 core, d45 runtime and installed Sumi binary were used
+with a private pipe, registry hive, dictionary and GNU Emacs inline listener.
+The unknown synthetic reading reached provider registration in approximately
+125 ms. The real owned Sumi candidate HWND became visible during the target
+registration cluster (sequence 30), remained visible, and hid after Ctrl+g.
+The separate bootstrap registration transient at sequence 4 was excluded.
+
+This is a positive old-product control, not a repaired negative. Five visibility
+assertions passed. Deliberately mutated hidden-window data failed the verifier;
+that only calibrates the instrument. All owned processes exited. The listener
+was batch Emacs, so actual GUI focus/user-init behavior is outside this control.
+Placement used foreground/cursor fallback, not a certified private Emacs caret.
+An initial fixture launch incorrectly treated the resident log label as an
+argument; the corrected no-argument Sumi launch is the qualified run.
+
+* Live reported interval
+The initial 120-second read-only capture had 1,166 samples, all Latin with no
+registration. After the user reported the symptom active, a separate 45-second
+capture obtained 853 samples with no UNKNOWN acquisitions. Its transitions were:
+
+| Mirror and Emacs client mode | Candidate count | Real Sumi HWND |
+| preedit | 0 | hidden |
+| candidate | 4 | visible |
+| hiragana | 0 | hidden |
+| preedit | 0 | hidden |
+| candidate | 1 | visible |
+| hiragana | 0 | hidden |
+| preedit | 0 | hidden |
+| hiragana | 0 | hidden |
+
+Mirror/client modes agreed. No registration state was observed. Read-only GUI
+Emacs metadata showed Evil Insert/local mode enabled. The candidate window was
+not minimized or DWM-cloaked and retained TOPMOST/NOACTIVATE. This does not prove
+why registration entry was absent; no input text or key sequence was recorded.
+
+* Routing facts
+TextService::UpdateCandidateUI closes the TSF candidate element for empty
+candidates. Sumi registration visibility is independent: its parsed registration
+state makes the registration row/window visible even with no candidates.
+Once the shared mirror is mapped, resident Sumi consumes it instead of repeatedly
+querying STATUS. A raw provider reply alone cannot prove popup visibility.
+
+For a reading with candidates, local exhaustion hands raw keys and the visible
+candidate count to the provider. The worker advances candidate conversion until
+registration or the remaining provider candidates. Therefore first Space on a
+reading with candidates does not itself imply word registration.
+
+The custom focus guard can classify empty registration as idle, but native
+ApplyRequestedInlineMode explicitly defers mode requests during registration
+and other active input. No immediate registration reset was demonstrated, so
+the focus/native code was not patched speculatively.
+
+* Diagnostic tool and limits
+windows/test-host/observe-candidate-ui.py is read-only. It accepts explicit
+process IDs, a private pipe or --pipe default for the unsuffixed production
+mirror, duration at most 120 seconds, optional client registry metadata and a
+new output path. It records mode enum, candidate count, sequence, candidate HWND
+visibility/rectangle/foreground, cloaking, iconic/owner/style metadata and stable
+client mode/open/composing fields. It never launches, stops, activates or sends
+input/control messages. Raw state lines, readings and arbitrary titles are not
+written. Missing/unstable information stays UNKNOWN; idle hidden windows are
+never diagnosed as failures. V1 snapshots/receipts were preserved before v2.
+
+Owned mapping/nonactivating-window controls passed; missing mapping and PID
+returned UNKNOWN/exit 1. The coordinator repeated the missing-PID control.
+Windows Computer Use list_apps failed with native pipe error 2 after the
+documented retry/reset procedure. No GUI input or working-buffer editing occurred.
+
+Evidence is under target/emacs-registration-20261028/: private receipts,
+live-observation-1.jsonl, live-summary.json, live-reported-missing.jsonl,
+reported-missing-summary.json, live-placement-v2.jsonl, and checkpoint.json.
+Sixteen original product/test files remain unchanged. The only maintained
+addition is the diagnostic collector. No WSL, deployment or production restart.

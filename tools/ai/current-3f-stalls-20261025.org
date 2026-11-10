@@ -1,0 +1,68 @@
+#+TITLE: Remaining stalls with the installed 3f82929d3 runtime
+#+DATE: 2026-10-25
+
+* Scope
+The private probes used the currently registered runtime (SHA-256
+52dceb09da7bbcda23d209e8bd842a5b6097adecd5c9539e23e8ec094e9e21c5),
+host, and buffer-local compatibility bridge. They used isolated pipes,
+sessions, dictionaries, and process jobs. No production settings or source
+implementation were changed. Results are synthetic workload measurements,
+not Word input-to-pixel measurements. No external model was used.
+
+Evidence root: target/current-3f-stalls-20261025/.
+Component identities and source hashes: components.json and scope.json.
+
+* Measured remaining stalls
+| Workload | Observed latency | Interpretation |
+|----------+------------------+----------------|
+| Ordinary short conversion, 400 requests | median 8.26 ms; p95 10.80 ms; max 43.77 ms | No continuous stall in this successful run |
+| Forced provider replay, reading length 48, eight requests | median 73.22 ms; max 102.35 ms | Reading replay remains expensive |
+| Forced provider replay, reading length 256, eight requests | median 389.80 ms; max 399.60 ms | An overlapping other-session STATUS waited 351.55 ms |
+| STATUS with six ordinary candidates | switching median 2.18 ms | Ordinary session switching is inexpensive |
+| STATUS with 256 long candidates, 44,333-byte response | median approximately 47 ms, including same-session calls | Full snapshot/payload processing is a stronger lead than switching alone |
+| COMPACT, synthetic 2,048-row user dictionary | 146.86 ms; concurrent STATUS 143.38 ms | Maintenance contends with requests |
+| Idle GC plus COMPACT, private 300 ms interval | overlapping STATUS 177.73 ms | Combined maintenance window; not GC alone |
+| Explicit GC with 32 heavy sessions, three requests | median 46.12 ms; max 59.81 ms | Larger retained session state increases collection cost |
+
+The replay/session/maintenance batch recorded 277 checks and 1,663 requests
+across nine successful scenarios. One additional attempt failed on its
+first STATUS before recording a request. The read uses a 30-second deadline;
+the failure was "pipe IO cancelled and drained". A fresh repeat scenario
+passed. The initial failure remains recorded; its cause is unresolved.
+All private host jobs were closed, including the failed attempt.
+See session-summary.json and sessions/repeat/result.json.
+
+* Learning and publication
+Four cases covered synthetic 2,000- and 5,000-row dictionaries, each with
+normal publication and deliberately delayed publication. All 168 semantic
+checks passed, including acknowledgement identity, restart persistence,
+and candidate ordering. Corrupted candidate and receipt controls failed.
+
+Normal native acknowledgement medians were 11.77 ms (2,000 rows) and
+8.98 ms (5,000 rows). The latter had a 117.60 ms outlier and a real
+LEARNING_IO retry log. The precise underlying I/O error is not recorded.
+This is background durability latency, not evidence of a blocked input UI.
+During deliberately delayed publication, other-session STATUS medians
+remained approximately 2.9 ms and conversions approximately 8 ms.
+
+These learning probes intentionally disable cold preparation and set idle
+GC to 600,000 ms. Their first-status waits of approximately 6 seconds for
+2,000 rows and 11 seconds for 5,000 rows, and first conversion after restart
+of 233-287 ms, are diagnostic configuration results. They must not be
+presented as the deployed cold-prepared runtime's startup latency.
+See learning/receipt.json and learning/5000-normal/stderr-1.log.
+
+* Priorities and limitations
+1. Profile and reduce full candidate snapshot construction, serialization,
+   transport, and parsing. The current measurements do not separate these
+   phases; showing only nine candidates does not establish a smaller payload.
+2. Reduce monopolization during long provider replay and maintenance.
+   Evaluate request fairness while retaining session and dictionary ordering.
+3. Record the actual learning I/O failure and investigate the first-STATUS
+   timeout before assigning either to the new runtime.
+
+The previously known CANCEL retained-marker failure remains reproducible.
+The optional optimization-guard failure from the adoption report is also
+unresolved; it was not rerun here. Neither is hidden by the successful
+performance samples. No fixes, installation changes, commit, or push were
+performed by this audit.

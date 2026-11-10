@@ -1,0 +1,9 @@
+#+TITLE: Diagnose and repair Fukuyama reading conversion stall
+
+* S1 Exact-reading conversion responsiveness
+** S1.1 Capture the reported reading and identify a measured stall boundary
+evidence: target/fukuyama-metadata-20261028/ready-capture/boundary.json sha256=ce5510745c34a0b1fd6b3e3590ec22ceee4149e1bd262d455411ea808b400986
+** S1.2 Repair the measured cause and pass an old-path control plus regressions
+pending
+** S1.3 Qualify the adopted exact-reading conversion end-to-end
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/engine-open2-negotiation-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['registration_applied'] and r['visible_on_emacs'], 'Actual unregistered-reading conversion remains broken'"

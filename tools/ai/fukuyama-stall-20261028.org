@@ -1,0 +1,59 @@
+#+TITLE: Exact reading conversion stall in GUI Emacs 31.1
+
+* Observed report
+- Reading: ふくやましない; expected text: 福山市内; one Space.
+- The user reports that conversion stops and no registration popup appears.
+
+* Verified boundaries
+- Private production-tuple backend controls enter registration in 135.00 ms without the SKK server and 203.24 ms with the configured server.
+- Both configured dictionaries miss the exact reading. No learning write or commit occurred in the private controls.
+- Private native TSF controls reach registration. These controls do not reproduce actual GUI Emacs delivery.
+- Actual GUI cause remains UNDETERMINED; backend timings do not establish a fix.
+
+* Diagnostic qualification defect
+- The first metadata tracer used WM_APP+96, already assigned to the server-ready notification. The earlier handler swallowed post-activation trace refresh.
+- Fresh private tests preconfigured the lease before activation, so they missed this defect. No enabled header was captured in the actual GUI; absent control records cannot be interpreted.
+- The first lease expired, prior trace settings were restored, and the temporary Evil watcher was stopped. The published CoreDll pointer was rolled back to the prior qualified core without restarting applications.
+- The corrected tracer uses WM_APP+97 and a compile-time collision guard. The same genuine post-activation test fails on the first tracer and passes on the correction, including header, heartbeat and Space through registration.
+- Corrected CoreDll SHA256: 711fac307d4324eefb19b263cf8676e4a2cf98972f2ed32dea8fb1dea68a2ea4. Published only CoreDll; actual PID 10980 produced the enabled header and heartbeats.
+- The second 120-second actual capture contained only sequence-zero heartbeats and no Space receipt. No user reproduction was correlated with this lease. The prior trace settings were restored and the Evil watcher was stopped; zero state transitions were recorded. The actual conversion cause remains unresolved.
+- Diagnostic qualification is 75.0% of four defined criteria: three PASS, one pending actual Space capture. One uniqueness criterion was added after the collision was found; the denominator changed from three to four. Run the meter with native MSYS tools first in PATH to avoid Windows timeout.exe shadowing GNU timeout.
+
+* Artifacts
+- target/fukuyama-stall-backend/server-on-comparison.json
+- target/fukuyama-metadata-20261028/deployment.json
+- target/fukuyama-metadata-20261028/checkpoint.json
+- tools/ai/fukuyama-stall-20261028-progress.org
+- tools/ai/fukuyama-metadata-20261028-progress.org
+
+* Next boundary
+The readiness-coordinated capture obtained actual Space receipt and the user reported the stop during this lease. First control sequence40 was claimed and dispatched, but engine lookup returned E_FAIL in31ms. The UI applied its local fallback and retained preedit. Sequence41, 3.89seconds later, returned hiragana in32ms; no registration was applied. Do not infer the cause of the extra native control event from metadata alone. No records were dropped. The Evil watcher recorded only explicit evil-append entering insert state, with no spontaneous mode exit. Trace settings were restored and the watcher stopped after capture.
+
+The measured boundary is a missing provider state, not a long-running conversion. E_FAIL is synthesized from an empty optional state; it is not a transport HRESULT. The same worker can attempt conversion and then registration, so the final result does not distinguish those attempts. Next classify their responses separately without recording user text or resetting the production session. Preserve pending user input and do not restart Emacs.
+
+The private reset-based backend controls do not cover the actual persistent V2 prepared-session route. A successful fresh CONTROL CONVERT-KEYS must not be treated as proof that SPACE2 preparation/session recovery is correct.
+
+* Qualified reply classifier
+Added fixed response categories for conversion and registration separately, with a sanitized atomic word retaining initial/final request family and first wire reply across internal session recovery. Early failures without a wire reply use not-attempted, avoiding stale last-response interpretation. No conversion/retry behavior changed.
+
+Native controls: 30 PASS. Independent native V2 controls: full/prepared positives, forced NOT_PREPARED with full retry, forced LOST with replay, diagnostic preservation through RegisterLocal, and seven privacy labels PASS. The fresh exact native V2 route emits state-valid then registration; this does not reproduce the actual failure.
+
+Published only CoreDll SHA256 44b5b95aa478f91b5aa1ba74bf098bd779e472bd71d166307b7f8785ea90d9c2; actual Emacs loaded the new module. No restart. Trace settings remain off while awaiting coordinated readiness for the next actual capture. The original failure is not repaired yet.
+
+Evidence: target/fukuyama-replyclass-20261028/receipt.json SHA256 8c952806ad75388782a4bda7795ac1d397a181dbfc4babb3e964ae479b9f5301; backend-receipt.json SHA256 0cccbd159bbf31306228cb4af7fc1652d9158b73893d0b90864530cee7d49e28.
+
+* Actual classified capture
+The coordinated 13:55 capture emitted convert-reply not-attempted with flags00000015 (connected, V2 full initial/final family2, no first conversion-wire reply), then register-reply none with connected flag1. Family selection completed, but Transact returned before the conversion-body send/record point. The tight source fit is resync RESET/history preflight; none does not establish that the host sent an empty packet, because early returns do not update last_response. No records were dropped.
+
+A later control returned state-valid/hiragana, not registration. The user additionally reports delayed popup presentation below other windows; popup identity and actual native stacking are being investigated separately. The trace lease was restored and the observer exited. Original cause remains unfixed.
+
+Evidence: target/fukuyama-replyclass-20261028/capture-20261028-135532/summary.json SHA256 9cd1826d4df161661858985f694e4be0bba7754b9f04491a966a5583f1157180.
+
+* Adopted repairs and current manual verification
+- OPEN2 now accepts only exact OK OPEN 2 or explicit legacy ERR REQUEST. An unexpected complete reply drops the ambiguous channel and permits one fresh negotiation within the original deadline. Editing operations are not retried by this repair.
+- Old source allowed ERR SESSION and unexpected STATE to authorize an editing body; the same strict acceptance fails on old source and passes on the repair. Native30, existing isolated engine-client tests, and independent7negotiation+4V2+3preflight+7privacy controls pass. Core SHA256: 4f43171140ce972cd6748dcdfa7b20878f306a79a75e5b1122260e4435d02cbf.
+- Registration visibility/stacking reconciliation uses a verified editor HWND/PID, stays outside state dedup, preserves NOACTIVATE, skips unrelated apps and avoids repeated raises/layouts. Actual App/AOT ABI and full Sumi link pass. Hidden-desktop production-path control has5baseline failures/0candidate failures;1000unchanged polls cause0extra positioning calls. Sumi SHA256: 9b21816aa47df1f14e9be229e60628031f8505b83812e2a7a39e5ba7d60dbd3e.
+- User explicitly approved restarting only Sumi. It was replaced from PID38268 to4512. Emacs10980, host42292 and runtime40572 continued. Only CoreDll, SettingsExe and Sumi's corresponding startup pointer changed.
+- The first post-adoption manual reading used local conversion and found one candidate; it did not exercise registration or provider negotiation. The user correctly suspected this was a candidate popup rather than registration. Current user-jisyo has an entry for ふくやましない; no claim is made about who wrote it. User dictionary data was not modified by this work.
+- A fresh reading, みとうろくかくにんそらねこ, is absent from all three configured dictionary files. Public server calibration finds にほん with UTF8 and misses the fresh reading. EUC query missed the known control and was not used for acceptance. The first printed Japanese receipt was misdecoded by the console; result booleans and the later native dictionary scan establish the checks.
+- Next manual confirmation must use the fresh reading, observe the registration label/stacking, avoid entering or confirming a word, and cancel afterward. Actual registration timing/focus validation remains pending. No claim that the original intermittent cause is fully proven.

@@ -1,0 +1,40 @@
+#+TITLE: Candidate delivery, selection and cold-conversion improvement
+
+* S1 Candidate completion and selection
+
+** S1.1 Candidate completion notification preserves cancellation and stale-result safety
+evidence: windows/src/local_conversion.cpp sha256=c3bc89859b484d667c460f38b6f6a4859ba4b8fd03e4023706da0c8741f21703
+evidence: windows/src/local_conversion.h sha256=793910a6f807c42229a2148acfc2acf2e5101c86784c4e1768c86307cf7fe4f1
+evidence: target/sumi-candidate-fastpath-20261025/native-tests.log sha256=a949ffc5fa36376c8c6b7d3da173f647bcadfafbd8c30cddbb0f3831173312cc
+
+** S1.2 Provider candidate selection avoids synchronous per-step application-thread IPC
+evidence: windows/src/text_service.cpp sha256=5c04da20ae5e549fe8cd1f4aa7b07c4e0bc6a1610e64802db48564085125f1a6
+evidence: windows/src/text_service.h sha256=bad90adad5122d17eb745cf182e9d88bad160e2d274c764e30970348e51be340
+evidence: windows/src/engine_client.cpp sha256=cffc78bbba7686129a30b201d4897e284a5b71cdf4815e0caf1e31b4d4ebacca
+evidence: windows/src/engine_client.h sha256=84a8219e104c11bdee639df19175067706a2daba3061f9eedc12434f489e29d9
+evidence: target/conversion-fastpath-20261025/core-evidence/candidate-control-test.log sha256=8feec1fdefda3da0e8e429612c32af577b28e165787b959c8979b18e6d313f3f
+evidence: target/sumi-candidate-fastpath-20261025/native-tests.log sha256=a949ffc5fa36376c8c6b7d3da173f647bcadfafbd8c30cddbb0f3831173312cc
+
+** S1.3 End-to-end candidate publication and switching pass correctness and latency checks
+evidence: target/sumi-candidate-fastpath-20261025/native-tests.log sha256=a949ffc5fa36376c8c6b7d3da173f647bcadfafbd8c30cddbb0f3831173312cc
+evidence: target/sumi-candidate-fastpath-20261025/installed-tsf.log sha256=c5b53cd4c127fd1cb2019aefc1bb58d44a1fcbf29169e02a63d070e48e79048d
+
+* S2 First conversion and deployment
+
+** S2.1 First-conversion preparation is measured and does not alter learning or active sessions
+evidence: engine/ddskk-engine.el sha256=4d4be5698719439a31d710232e4ebd7bd8437634b56b15a8bdd447919dd09b8d
+evidence: engine/ddskk-engine-stdio.el sha256=18e9891e5189e5165c259c83abfdd98f24ff2623d2d5af469dcaf8cd20ad8250
+evidence: target/conversion-fastpath-20261025/host-evidence/host-fastpath-final-timing-summary.json sha256=e9a8cadfe0c3b169b0519b67d672c5eaf41043f05bd7113502fc56f46b49f2f2
+evidence: target/conversion-fastpath-20261025/host-evidence/host-cold-invariants/output2.log sha256=009cfbc0a94c0d7ff655b015bc78e85919963f37c90de07a05de728dbffebd7d
+
+** S2.2 Host/core protocol compatibility and Word display-attribute regressions pass
+evidence: windows/host/main.cpp sha256=f44a829a8eaedb3ee669c95533fda1e08f65dc82502657be6ba03e48a113a301
+evidence: target/sumi-candidate-fastpath-20261025/native-tests.log sha256=a949ffc5fa36376c8c6b7d3da173f647bcadfafbd8c30cddbb0f3831173312cc
+evidence: target/conversion-fastpath-20261025/host-evidence/host-old-new-engine-final/result.json sha256=70a5d4672c74f203e43a7602df285b4482aee2c7efeb0f7ca429b1d6006d6e43
+evidence: target/conversion-fastpath-20261025/host-evidence/host-new-old-engine/result.json sha256=22b7f2be1ddc2a502ba84f688581e5d26f98d749aec90f6e6c8a939621d04172
+evidence: target/conversion-fastpath-20261025/host-evidence/host-wait-final/result.json sha256=9e0c8129bdca3050190a6dfe604e7449eb84db57d28c7566961e0c70f91fa687
+
+** S2.3 Installed components preserve user settings and pass actual conversion/selection requests
+evidence: target/sumi-candidate-fastpath-20261025/installed.json sha256=4d984d743119f8a20f06aa9b6451db0309a6c8a54e5f6ec370330c5cc378a3e3
+evidence: target/sumi-candidate-fastpath-20261025/actual-components-final/result.json sha256=998b2bb080acf26c0b72380be94b14b01e59d9e55f7190d010e1b9a8c440bd8f
+evidence: target/sumi-candidate-fastpath-20261025/installed-tsf.log sha256=c5b53cd4c127fd1cb2019aefc1bb58d44a1fcbf29169e02a63d070e48e79048d

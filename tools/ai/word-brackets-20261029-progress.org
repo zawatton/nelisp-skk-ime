@@ -1,0 +1,13 @@
+#+TITLE: Preserve bracket types when entering text in Word
+#+NOTE: Current Word session is reported normal; the original defect is not reproduced. No production changes or root-cause claim.
+
+* S1 Bracket fidelity
+
+** S1.1 Reproduce bracket substitution using the reported input method
+pending
+
+** S1.2 Correct the responsible mapping or candidate commit path
+pending
+
+** S1.3 Deploy and verify bracket types in Word
+pending

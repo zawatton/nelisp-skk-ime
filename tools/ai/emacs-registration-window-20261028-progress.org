@@ -1,0 +1,9 @@
+#+TITLE: Diagnose delayed registration popup and window stacking in Emacs
+
+* S1 Registration popup presentation
+** S1.1 Identify the actual popup and measure its presentation boundary
+evidence: target/emacs-registration-window-20261028/actual-boundary.json sha256=c3c5872ee6f4a14511a78c2332e6a217a66c84251150403d17000b6b90e9f7bf
+** S1.2 Repair the measured cause with an old-path control and focused regression checks
+pending
+** S1.3 Verify the adopted popup timing and stacking end-to-end
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/engine-open2-negotiation-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['registration_applied'] and r['visible_on_emacs'] and not r['owner_above_visible_popup'], 'Actual registration popup is not qualified'"

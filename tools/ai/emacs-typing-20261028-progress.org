@@ -1,0 +1,17 @@
+#+TITLE: Diagnose and repair typing-only latency in GUI Emacs 31.1
+
+* S1 Typing responsiveness
+** S1.1 Capture privacy-filtered timing or CPU evidence during actual typing
+evidence: target/emacs-typing-20261028/typing-20261028-171201.json sha256=f325e785e4f8bd04ae52acfc672c044f0ee15db9ef26f904c80126731375abce
+** S1.2 Repair the measured hot path and pass focused old-path and regression controls
+evidence: target/emacs-typing-20261028/health-async/actual-verification.json sha256=6a2ce647a26a78c722eb23756ddd37c47e62a758229e84e227641d524fe02150
+** S1.3 Verify actual typing is smooth and registration still works
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/emacs-typing-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['user_confirmed_smooth'] and r['registration_works'], 'Actual typing responsiveness remains unqualified'"
+
+* S2 Saving responsiveness
+** S2.1 Establish actual saving paths and reproduce live timer mismatch
+evidence: target/emacs-typing-20261028/save-path-evidence.json sha256=25e1bebf89acac98b9b2c321bc07f47b25c5d05714e1b7ef95a87b307d87ddf2
+** S2.2 Measure saving wall cost and validate a scoped correction
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/emacs-typing-20261028/save-correction.json').read_text(encoding='utf-8')); assert r['wall_cost_measured'] and r['correction_qualified'], 'Saving correction failed responsiveness qualification'"
+** S2.3 Verify normal saving preserves data and responsive Enter confirmation
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/emacs-typing-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r.get('saving_preserves_data') and r.get('saving_responsive') and r['user_confirmed_smooth'], 'Actual saving responsiveness remains unqualified'"

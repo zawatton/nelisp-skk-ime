@@ -1,0 +1,41 @@
+#+TITLE: Preserve Evil and active conversion on same-context focus return
+#+DATE: 2026-10-28
+
+* Cause and change
+The user's anonymous focus-in-hook directly forced Insert to Normal on every
+focus return, bypassing the selected-context guard added for background saves.
+Evil itself remained enabled. A separate custom focus override always requested
+Latin mode, including when a conversion was still active.
+
+The named focus hook now uses the existing selected-window/buffer guard.
+Same-context returns preserve Evil state; real context changes retain the
+existing Normal policy. The custom Latin handler tracks focus loss/gain and
+preserves same-context active composition, using a stable native composing
+snapshot with substantive inline-text fallback. Empty cursor carrier overlays
+do not count as active composition. Idle returns retain the existing Latin
+policy, and repeated focus notifications do not reassert it.
+
+* Qualification and adoption
+Genuine installed Evil, real windows and the actual inline renderer passed
+12 focused tests. GUI focus, registry publications and native mode transport
+were controlled test boundaries. The old handler failed the same desired
+Insert/candidate-return test, exit 1. The coordinator repeated both runs using
+definitions extracted from the edited actual init.el.
+
+Tests cover candidates, pending romaji without overlay, meaningful overlay
+fallback, empty preedit, other windows/buffers, intentional Emacs state and
+disabled Evil, loss without writes, and repeated/different-context gains.
+
+The actual init.el was backed up. Only its two reviewed focus blocks changed;
+scope-check.json records before/after hashes. Adoption removed exactly one
+already-installed anonymous force hook and added the named hook. Merely editing
+init.el would have left the old callback active until restart. Existing client,
+overlay and Evil state were preserved; focus snapshots were initialized without
+issuing a mode request. No whole-init reload or application restart occurred.
+
+* Evidence and limits
+target/focus-evil-20261028/qualification.json indexes actual extracted definitions,
+tests, scope check, and live adoption response. The user's actual physical app
+switch was not simulated against their working buffer. Native TSF may perform
+its own normal commit/cancel on application focus changes; this change prevents
+the additional custom Normal/Latin reset and does not override TSF lifecycle.

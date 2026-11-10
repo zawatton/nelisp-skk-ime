@@ -1,0 +1,17 @@
+#+TITLE: Diagnose and repair lag while entering kana
+
+* S1 Kana input responsiveness
+** S1.1 Capture privacy-filtered timing and resource evidence during actual lag
+pending
+** S1.2 Correct the measured blocking path and qualify old/new controls
+pending
+** S1.3 Verify actual kana entry keeps pace and conversion still works
+pending
+
+* S2 Registration confirmation responsiveness
+** S2.1 Reproduce visible replacement waiting for a separate learning metadata reply
+evidence: target/kana-input-latency-20261029/registration-baseline.log sha256=03b6176f5dccdd7649a0bcd91b93d657517915ff4d3f3377ae5eb29dfc2c7ef0
+** S2.2 Qualify early durable confirmation while preserving learning and once-only delivery
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/kana-input-latency-20261029/registration-correction.json').read_text(encoding='utf-8')); assert r['baseline_reproduced'] and r['candidate_qualified'], 'Registration confirmation correction remains unqualified'"
+** S2.3 Verify actual new-word registration replaces the reading promptly
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/kana-input-latency-20261029/registration-correction.json').read_text(encoding='utf-8')); assert r['actual_registration_user_confirmed'], 'Actual registration replacement remains unqualified'"

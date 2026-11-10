@@ -1,0 +1,55 @@
+#+TITLE: Preserve Evil insert state during background buffer notifications
+#+DATE: 2026-10-27
+
+* Problem and change
+The user's init.el buffer-list hook compared current-buffer, including temporary
+background buffers, but forced Normal in the selected window. Its window hook
+also forced Normal for unchanged notifications. These paths could terminate
+the selected buffer's Insert state without a user selection change.
+
+The two existing hook entry points now share a selected-window/buffer snapshot.
+They invoke the unchanged normal-state policy only when that actual selection
+changes, and publish the snapshot before callbacks can reenter. The snapshot
+is seeded at installation, so the first background notification is harmless.
+
+The existing force policy, SKK registration exceptions, Org source-block guard,
+focus behavior, native IME, and the user's close-as-SKK-latin advice are unchanged.
+Intentional Evil disable and Emacs-state transitions are preserved.
+
+* Verification and adoption
+Native GNU Emacs 31.1 with the installed genuine Evil provider ran ten focused
+tests. The old settings failed five; the adopted settings passed all ten.
+The coordinator repeated both runs from slices extracted from the actual
+backup and edited init.el. Genuine autosave used auto-save-visited-mode's real
+GNU timer callback and saved owned temporary files. Other checks cover
+background work, duplicate notifications, true selected-window/buffer changes,
+reentrancy, SKK counters, Org source blocks, and intentional Evil disable.
+
+The actual init.el was backed up and checked unchanged before editing. A scope
+check verifies that everything outside the reviewed hook slice is byte-content
+equivalent after decoding, and CRLF line endings were retained. The reviewed
+definitions were then installed in the existing GUI Emacs through its existing
+server, without reloading init.el or changing its current Evil state. Both hook
+registrations and the initialized snapshot were confirmed.
+
+Only one focused test was added to the repository. Existing five IME source/test
+files remain unchanged. Existing main and inline suite baselines passed 38 and
+44 tests respectively; their unchanged suites were not rerun by the coordinator.
+Offline/frame-specific invocations were not treated as passing batch suites.
+
+* Limits
+The initial autosave test had an invalid Insert-state precondition after
+set-visited-file-name; it was corrected and the earlier logs retained as invalid
+fixtures. With the corrected fixture, bare GNU autosave passes on both old and
+new code. The authentic negative controls concern background and duplicate
+notifications, not a claim that the bare GNU save callback always causes the bug.
+The user's complete intermittent autosave environment has not been reproduced.
+No live user buffer was edited for testing, and no WSL or native rebuild was used.
+
+* Evidence
+target/evil-sync-20261027/qualification.json indexes the coordinator's old/new
+test logs, actual adopted hook slice, live adoption response, scope check, and
+worker receipt with provider/source hashes. init-backup.json locates the verified
+pre-edit backup. The focused test is emacs/nelisp-ime-emacs-evil-hook-test.el;
+set NELISP_EVIL_NORMAL_HOOK_SLICE to the isolated hook slice, then run native
+GNU Emacs with -Q --batch -l that test -f ert-run-tests-batch-and-exit.

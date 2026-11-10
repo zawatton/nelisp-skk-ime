@@ -1,0 +1,12 @@
+#+TITLE: Suppress automatic saving during Emacs input
+
+* S1 Input-aware automatic saving
+
+** S1.1 Reproduce the existing five-second timer mismatch
+evidence: target/autosave-input-20261029/live-before.el sha256=d29998a218b4f1a80a8385df1e01e80fe2b8f6c77b9dcf78496e8b119b0c4ee3
+
+** S1.2 Validate the sixty-second idle and composition guards on GNU Emacs 31.1
+evidence: target/autosave-input-20261029/sixty-second-tests.log sha256=4ca120aed62051b77f8b3e6956c8f456e17903ffcf97a0409799a96bae69512d
+
+** S1.3 Apply matching configuration and verify the live sixty-second policy
+evidence: target/autosave-input-20261029/live-sixty-second.el sha256=4d2d7bce5c68a64587fab52fcc01200446728b21f370be19c5a394f36b2733b6

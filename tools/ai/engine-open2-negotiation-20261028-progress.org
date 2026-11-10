@@ -1,0 +1,9 @@
+#+TITLE: Validate engine OPEN2 responses and recover ambiguous channels safely
+
+* S1 Engine negotiation
+** S1.1 Reproduce invalid-ack legacy authorization and establish supported reply contracts
+evidence: target/engine-open2-negotiation-20261028/old-red-receipt.json sha256=39b3b0ebe5862b22c85892df3835483e256c5125e7b05cb0df8731706399bcfa
+** S1.2 Pass strict-response, bounded reconnect and compatibility regression controls
+evidence: target/engine-open2-negotiation-20261028/candidate-receipt.json sha256=587804ce840fdfc4365fa53469d9760cce211eeb1af701d48d6cc3c078675caa
+** S1.3 Verify the adopted negotiation and conversion end-to-end in GUI Emacs
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/engine-open2-negotiation-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['registration_applied'] and r['visible_on_emacs'], 'Actual fresh-reading registration is not working'"

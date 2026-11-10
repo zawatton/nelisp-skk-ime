@@ -1,0 +1,31 @@
+#+TITLE: Windows consumer adoption of NeLisp 3f82929d3
+
+* Result and exact identity
+
+The Windows environment now uses review commit3f82929d3ef475682c413ea442353286a7b26cd2. Canonical dev/nelisp is on review/gnu-speed-20261025 at that exact commit with no tracked core edits. The selected runtime was built in a clean detached worktree, using the verified64MiB-stack GNU Emacs and native Windows build,121units. Prior untracked files and both older canonical/runtime bundles were backed up before replacement. No main/eval integration or new commit/push was performed.
+
+The selected executable SHA256 is52dceb09da7bbcda23d209e8bd842a5b6097adecd5c9539e23e8ec094e9e21c5; cold image5df76a6fd12f07a1143e8dfb99defce19736cdadaac176cd9c7c3501385bca9e; native startupf1a53a81aa19ce7bc3027c82e8a3b39efc5bc81e5743b2dccd96fc4c6f52b6b8. Actual --version is NeLisp unknown and embedded source_revision is null. External clean-source/input/hash provenance and runtime.json bind the actual bundle to3f; source Git metadata alone is not treated as binary identity.
+
+* Compatibility adjustment
+
+The new core's genuine automatic buffer-local semantics exposed an existing adapter identity mismatch: native redirects used nelisp--current-buffer while the adapter tracked nelisp-buffer--current. The unchanged260-candidate navigation fixture failed under the new runtime and passed under the old runtime; fixture generation/provider parsing were correct. The consumer bridge now keeps both trackers coherent during named/record selection, nested/temp scopes, restoration and current-buffer deletion. Genuine automatic locals remain enabled. Only engine/skk-nelisp-compat.el and a new32-check fixture changed; the three prior engine files,100-check fixture and genuine vendor files are preserved.
+
+The new frozen635-file snapshot pairs canonical nelisp/src/nelisp-buffer.el with the updated compatibility bridge (SHA42bdca9c07833cc475088901ed55cd8ccc4499984f3da1f6c5ef70988587c512). The previous frozen buffer and bridge were an older coherent pair; their synchronization is not itself a d815-to3f source change. Old and new runtimes both pass the unchanged100checks with the bridge; new runtime passes32focused checks. The old runtime's missing automatic-local capability remains a recorded baseline limitation.
+
+* Consumers and validation
+
+- nelisp-ime's Windows development resolver selects the canonical new executable and passes10real protocol requests through reading/preedit/commit. Installed macOS/Linux adapters were not executed or repackaged on Windows.
+- nelisp-skk-ime uses the immutable new runtime bundle through HKCU NativeIME, with the new frozen source snapshot. Host bd12fa87, core ea6da045 and Sumi5d2f7300 remain unchanged. Both local-enabled and forced-provider private TSF paths, and a post-publication installed-component path, confirm text54c96d883048308b, length4 and FNVff967fc1db82d9bd. These are software TSF checks, not physical Word pixels.
+- emacs-skkserv was rebuilt against exact3f compiler inputs with unchanged app source. Installed executable SHA917edbf1ea5ef364783987b971fcbe98c885df3cd3b820f9e9923552120a955e, source receipt revision3f. Sixteen validation invocations,5schedulerERT,426framing cases and2816ordered scheduler replies passed. Old/new/old separate-process120sample fresh/persistent measurements have p95 around16ms and pass the existing40ms criterion; deliberately false JSON acceptance was rejected. Only the verified old PID/path was stopped and awaited; DLLs and configuration files were preserved. New normal1179endpoint passes version and Japanese dictionary-hit requests. Authenticode remains NotSigned as before.
+
+Required runtime checks pass GNU closure24, switch corpus equality, features8, native boot libraries23, exit-stash80000, live JIT guards8, Unicode varref18, multibyte12, reader23/30 and buffer unwind10. Consumer checks pass100navigation,32buffer bridge,23framing,2large reply cases,33actual over-limit recovery,121wire replies and8disk contracts. Static definition/guard/flag audits include their coverage limits; the optional DDSKK_NELISP_ENTRY=native flag path is unsupported by canonical3f and is not selected in this deployment.
+
+* Known unresolved checks
+
+Optional nelisp-native-optimization-guard-v1 admission is a real new regression: identical3fmodule/probe passes on old92d1runtime and fails on new52d runtime through nelisp-native-startup-ensure with Root evidence node/depth bound exceeded. Selected consumer entrypoints do not require this development module. It is retained as an explicit failing cmd in the six-criterion update ledger; no blanket all-tests-passed or100percent health claim is made. The custom missing-function mutant never reaches its assertion and is explicitly inconclusive. The pre-existing CANCEL marker defect remains in the earlier audit ledger and is not hidden as a new-runtime success.
+
+* Evidence and rollback
+
+Primary installed proof: target/runtime-3f82929d3-coordinator/adoption-validation.json. Exact build and audit receipts: sibling nelisp/target/runtime-3f82929d3/. Progress: sibling nelisp/tools/ai/windows-runtime-3f82929d3-progress.org. Runtime rollback manifest points to the retained prior runtime/source snapshot; server backup contains its old executable, build receipt and configs. User dictionary path/hash and unselected IME settings are preserved across publication. No shared Anvil server or unrelated process was restarted.
+
+The development-efficiency improvement is the reusable32-check buffer-local bridge fixture plus explicit paired failure/provenance receipts. It checks the state-identity contract without a repeated full native build. The two previously completed latency probes remain available with their baseline d815 labels; old timing results are not silently relabeled as3f measurements.

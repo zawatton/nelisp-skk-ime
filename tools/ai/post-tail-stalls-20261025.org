@@ -1,0 +1,51 @@
+#+TITLE: Remaining stall audit after provider tail fixes
+
+* Scope
+
+Read-only investigation of the installed immutable host, core, runtime and repository following conversion-tail-fixes-20261025. Production components, settings and user dictionaries are not changed. New bounded probes use private pipes, registry identities, local data, dictionaries and kill-on-close jobs. Current component hashes match the preceding deployment receipt.
+
+The previously measured distant vendor traversal, unhinted external lookup waits and small-fixture GC overhead are already known. They must not be relabeled as new findings. This audit targets dictionary-size learning publication, long-reading replay, retained-session switching, and larger-state maintenance contention. UI pixel timing in Word remains unmeasured.
+
+* Source hypotheses
+
+LearningQueue::Publish constructs a dictionary checkpoint and flushes it for native durable acknowledgement. A background backlog could delay durable reflection even while normal input remains responsive. Store::Capture copies and deduplicates pending learning records on native capture; its maximum256-entry queue bounds the work, but backlog UI cost is not measured by an ACK timing alone.
+
+Preedit replay now checkpoints each key to recover safely from oversized provider replies. Configurable genuine automatic-conversion triggers prevent a narrow key-only guard. The resulting replay cost may grow with reading length. Multiple retained sessions copy genuine provider checkpoints when ownership changes. Candidate snapshot/wire size is a separate cost from session switching.
+
+Idle maintenance holds one interpreter transaction across GC and COMPACT. Freshness/composition checks suppress its start during active input but cannot preempt an already-started collection when a new request arrives. Small-fixture overlap was previously measured; larger heap/dictionary state requires a new controlled measurement.
+
+* Method and limits
+
+The verify-the-verifier and implementation-delegation-brief skills guide private probes and negative controls. New measurements use fresh processes for separate scenarios; normal automatic GC remains enabled. Explicit collections, injected storage holds, warmup and startup costs are reported separately. Candidate order, commit, cancel, durable acknowledgement and restart persistence are semantic checks, not assumptions from timing output. Broken expected candidates or acknowledgements must make the verifier exit nonzero.
+
+Anvil DB access is healthy, but code-context/index/orchestrator APIs, the capability manuals and nelisp-development skill body are unavailable. Bounded exact-symbol source searches are used without restarting shared services. Two isolated gpt-6.1-sol workers author new probe files only; all57 pre-existing changed files were backed up outside the repository before dispatch.
+
+* Results
+
+Measurements below use the d815f9c4 runtime and bd12fa87 host captured in components.json, before the newly requested update to3f82929d3. They are baseline evidence, not claims about the newer runtime. No production fixes were applied during this audit.
+
+** Long replay and large state payloads
+
+Genuine provider replay (CONVERT-KEYS, normal automatic GC,8 samples per length) scales from median6.293ms for1-character reading to26.333ms for16,81.626ms for48,180.282ms for128 and372.210ms for256. The48-character p95/max was123.112ms;256 was381.283ms. An independent STATUS arriving during256-character replay waited372.552ms (one overlap). This is the forced provider replay path, not every native key callback. Genuine per-key controls and preedit recovery checkpoints are source candidates; their separate causal costs were not isolated here.
+
+A256-candidate fixture with27–29-character candidate strings produces44333-byte STATUS replies. Same-session STATUS median54.224ms and two-session switching54.376ms are essentially equal, versus normal six-candidate switching1.857ms. At32 heavy sessions, switching median58.566ms and same-session64.716ms do not establish an additional switching penalty. Snapshot/payload generation is the priority suggested by this comparator, rather than blaming session ownership alone.
+
+** Maintenance contention
+
+An actual COMPACT of a private2048-entry dictionary took173.208ms; concurrent STATUS waited168.773ms (one sample each), then COMPACT NOOP took1.276ms. A log-correlated idle GC+COMPACT window delayed STATUS214.723ms (one sample). The private idle interval was accelerated to300ms; production settings were not changed. This is a combined maintenance window, not a GC-only attribution. Prior outbox delta bytes are not journal bytes; pre-maintenance journal size was not captured. Explicit GC with32 retained heavy sessions took34.762ms median/45.834ms max (n3), with overlapping STATUS31.133ms median/42.995ms max (n3), retained RSS about284MB. Ordinary400-conversion repetition had median7.641ms, p9510.124ms, max44.366ms; its outliers have no event-correlated automatic-GC proof.
+
+** Cold readiness and background learning
+
+Fresh provider first-STATUS initial/restart times were6.062/6.802s with2000 synthetic rows (52098bytes),11.360/12.667s with5000 (130098bytes),81.118/74.065s with20000 (520098bytes). Current live dictionary shape was1637 rows/52586bytes; no contents were exported. The20k case is stress, not normal native typing. Observed child startup CPU included67.188s user and6.641s kernel. Interpreted per-character file parsing is a source hypothesis, not a proven sole cause. The first20k attempt hit a30s read deadline; subsequent readiness used an explicit120s limit while ordinary requests retained30s. One separate normal-session startup also exceeded30s without a receipt; its cause is unresolved and its failed artifact is retained.
+
+Warmed native durable ACK median was8.675ms at2k rows and10.781ms at5k (n8 each). One non-injected2k ACK reached120.357ms while provider dispatch took3.291ms, with LEARNING_IO retry logged; this is consistent with the queue's100ms retry delay. The underlying failing I/O/error code is not logged, so its cause is unresolved. Provider COMMIT median5.340/6.491ms at2k/5k remained responsive. Under deliberately held native checkpoint publication, concurrent STATUS stayed median1.293/1.309ms and max1.875/2.966ms at2k/5k (n8 each). These results establish background durability delay, not a demonstrated UI freeze.
+
+** Separate known-red cancellation contract
+
+Genuine CANCEL returns hiragana mode but retains visible candidate text, e.g. STATE hiragana3 with text hex0025bc004eee00540d (▼仮名). The source branch at engine/skk-ime-session.el:381–390 only accepts markerp while this adapter stores numeric positions. Snapshot and other controls already accept numeric positions. Minimal scoped conversion/next/previous/cancel commands reproduce it. The standalone --verify-cancel command exits1 on the actual receipt; a synthetic correct empty-state control exits0. RESET clears the retained text for later timing scenarios. The failed contract remains a failing cmd in the progress ledger; it was not removed to make the latency study green.
+
+** Validation, artifacts and checkpoint
+
+Session study:11 successful timing scenarios,1743 requests,297 named checks and11 rejected corrupted-candidate controls, all host/runtime handles reaped. Learning study:283 semantic checks across7 cases, exact order/duplicate ACK/restart preserved,34040 original synthetic rows retained. Root independently reran the learning verifier (exit0), wrong-candidate and changed-ACK controls (exit1 each), and actual/synthetic cancel controls (exit1/0). The redundant20k backlog was intentionally aborted after completed normal/restart evidence, with exact owned-process cleanup recorded. Failed calibration and timeout artifacts remain distinct from successful timings.
+
+New reusable probe files are windows/test-host/test-learning-tail-audit.py and test-session-tail-audit.py. The final session probe adds offline cancellation verification and metadata capture after timing; metadata-only addition was syntax checked without rerunning expensive runtime cases. All56 protected pre-existing changed files were preserved. No production edit, build, deployment, commit, push or shared service restart occurred. Evidence is under target/post-tail-stalls-20261025/. The ledger intentionally remains known-red on cancellation. The user subsequently requested runtime3f82929d3 adoption; next work is fetch, isolated Windows build, compatibility review and private old/new consumer checks before publication.

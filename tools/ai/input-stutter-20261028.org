@@ -1,0 +1,78 @@
+#+TITLE: Measured Emacs input stutter suspects
+#+DATE: 2026-10-28
+
+* Findings and priority
+The strongest measured optimization target is redundant GUI caret geometry in
+emacs/nelisp-ime-emacs.el:533. It calculates window-absolute-pixel-position at
+line 542 and line-pixel-height at line 548 before checking the cached caret.
+An unchanged caret suppresses transport only; it does not suppress geometry.
+The same helper runs in post-self-insert-hook and post-command-hook (700-701).
+
+In the real selected Org buffer (508,309 characters), ten read-only queries
+measured 6.318-7.751 ms for the two geometry operations combined. Separate
+five-call means were 7.399 ms for pixel position and 0.259 ms for line height.
+These are warm measurements at the current point, not a whole-buffer benchmark.
+
+A private GNU Emacs 31.1 probe loaded genuine Evil and the unchanged IME helper.
+Fake geometry counters, not fake input insertion, observed two geometry calls
+per single-character command and eight per seven-character coalesced commit.
+Across twenty repetitions, those were 40 and 160 calls, with one caret send
+per fixture. Combining counts with the GUI measurement suggests roughly
+50-62 ms of geometry work for the seven-character path, but that number is a
+projection: actual typing/commit latency during a stutter was not captured.
+
+First priority is to coalesce expensive geometry once per completed command
+or commit and avoid unchanged layout work. Preserve pairing and preedit
+updates, and account for scroll, font, window and layout changes before using
+a caret cache. Do not remove insertion hooks wholesale.
+
+* Conditional event wait
+The coalescer at lines 725-728 checks input-pending-p, tries a zero-timeout
+read, and only then falls back to read-event with a 50 ms timeout. It does
+not wait unconditionally on every Japanese character.
+
+Twenty repetitions per private condition gave:
+| Condition | p95 ms | Interpretation |
+| ASCII, empty queue | 0.011 | No read-event calls |
+| Japanese single character, empty queue | 0.022 | No read-event calls |
+| Seven queued Japanese characters | 0.102 | 120 zero-timeout reads; no fallback |
+| Same queue, private zero-only control | 0.059 | Comparison only, not a proposed shipped fix |
+| Forced pending indication with no event | 61.979 | Artificial predicate; genuine GNU wait |
+| Direct genuine empty read-event(0.05) | 63.106 | Actual timeout cost |
+
+The fallback is a credible occasional pause if its condition occurs, but no
+natural occurrence was observed. Its comment documents a Windows Emacs 31.1
+queued-event workaround; deleting the fallback requires real Windows commit
+correctness tests. It ranks below the confirmed repeated geometry cost.
+
+* Other measurements and limits
+- Eight-second process observation: Emacs and engine host each used about
+  3.3% of one CPU core, NeLisp 0%, Sumi 0.58%. This observation does not cover
+  a known stutter interval or exclude short conversion spikes.
+- A guarded 30-second CPU profile produced only 17 sparse samples, primarily
+  idle/native frames; GC count and time did not increase. The owned profiler
+  was stopped and its inactive state verified. There was insufficient typing
+  activity to rank CPU samples as the cause of the reported stutter.
+- Emacs RSS was about 1.49 GB and NeLisp RSS about 176 MB. Historical GC totals
+  were 142 collections / 44.57 seconds. These cumulative values do not prove
+  that GC caused the reported input pauses; no collection was observed here.
+- At the same GUI point, pure org-element-context took at most 0.135 ms,
+  org-at-table-p at most 0.007 ms and org-in-src-block-p at most 0.014 ms.
+  These controls are much cheaper than geometry at this point, not proof that
+  all Org parsing or rendering is cheap everywhere.
+- User my-vfc-adjust-for-org-table calls visual-fill-column-adjust after each
+  command, and toncs-update-overlay-for-link queries org-element-context.
+  Their complete hook and redisplay cost has not been measured. The IME's
+  0.1-second registry poll was inspected but not timed as a GUI workload.
+
+* Evidence and scope
+target/input-stutter-20261028/evidence.json indexes hashes for live metadata,
+CPU/process observations, actual GUI geometry and Org predicate measurements,
+plus the private probe, results and provider/source receipt. The private
+probe command is native GNU Emacs --batch -Q -l build/input-stutter/probe.el
+from its isolated worktree. Product source SHA-256 remains
+245998f5871744fb3544af0805c7bdcc428798ecf3c86c3112d9de16fe26013b.
+
+No product code, user configuration, buffer contents, registry settings,
+runtime, or host was changed. This task is a completed bottleneck investigation,
+not a claim that the intermittent stutter has been reproduced or fixed.

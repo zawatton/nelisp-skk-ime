@@ -1,0 +1,43 @@
+#+TITLE: Inline preedit Tab ownership qualification
+#+DATE: 2026-10-26
+
+* Observed mechanism
+Real GNU Emacs 31.1 displays native inline preedit as an overlay. The old
+core declined Tab while that overlay was active, so Emacs executed
+indent-for-tab-command against the preceding committed document. Exact
+reinsertion of the user's earlier word was not reproduced.
+
+* Adopted behavior
+Unmodified physical Tab is consumed while DDSKK owns live inline preedit
+or ordered deferred input during a confirmation handoff. It performs no
+provider request, confirmation, queue mutation, or state replay. An empty
+acknowledgement queue, idle Tab, modified Tab, and ordinary TSF input retain
+application ownership. This is a physical inline-input policy: genuine
+DDSKK KEY 9 inserts a literal tab and is deliberately not dispatched here.
+
+* Qualification
+- Final core SHA-256: d77316efd8f1179db4ac6e5a05437d8ee2f9bc84e41d031ffbdcd798e5a03762.
+- Independent direct-key and adopted tested-key runs both passed using a
+  private real GNU Emacs 31.1 process, real inline listener, and TSF harness.
+- Held prior confirmation with queued new input, repeated reading/candidate
+  Tab, modified Tab, subsequent confirmation, and idle Tab passed. Each
+  final held run recorded 44 callback I/O assertions with no pipe I/O or waits.
+- Worker qualification additionally passed normal burst, ordinary non-inline
+  handoff, and realtime frontend tests. The earlier core failed the same held
+  fixture and remains preserved as a negative control.
+- Core deployment/rollback helper passed nine assertions in a private key.
+- The published DLL hash matches the qualified binary. Only CoreDll changed
+  among settings; concurrent client revision/sequence telemetry is recorded
+  separately. A schema-2 rollback manifest preserves the previous core.
+
+Receipts and hashes are under target/tab-before-confirm-20261026/;
+current.json indexes the independent runs and adoption receipt. The source
+integration receipt covers exactly three existing source files and two new
+focused tests, preserving inherited changes.
+
+* Limits
+The real user's running buffer was not edited for testing. Applications
+adopt the new core at their next idle boundary. No WSL, runtime rebuild,
+host restart, real Word interaction, or unrelated gate repair was performed.
+Registration and other-engine routing were reviewed; their full integration
+suites were not rerun for this change.

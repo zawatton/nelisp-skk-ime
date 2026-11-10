@@ -1,0 +1,11 @@
+#+TITLE: Distinguish actual conversion response failures without recording text
+
+* S1 Reply classification
+** S1.1 Pass production classifier privacy and failure-category controls
+evidence: target/fukuyama-replyclass-20261028/receipt.json sha256=8c952806ad75388782a4bda7795ac1d397a181dbfc4babb3e964ae479b9f5301
+** S1.2 Qualify bounded native reply tracing without conversion behavior changes
+evidence: target/fukuyama-replyclass-20261028/receipt.json sha256=8c952806ad75388782a4bda7795ac1d397a181dbfc4babb3e964ae479b9f5301
+** S1.3 Calibrate resync preflight stage and reply class against an old-path failure
+evidence: target/fukuyama-replyclass-20261028/preflight/receipt.json sha256=1088759c6d829fbab87df13a8d6c53e640fba0d010cdc02aecf6586adb1559ce
+** S1.4 Capture the actual failing preflight stage and reply class after adoption
+evidence: target/engine-open2-negotiation-20261028/fresh-20261028-150025/summary.json sha256=38041e54153f39eb5edf4eb88bf6ccbfb2fa208f1474877e4fc86f34cd192010

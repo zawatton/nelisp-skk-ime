@@ -1,0 +1,11 @@
+#+TITLE: NeLisp IME memory reduction strategy
+
+* S1 Architecture and acceptance strategy
+** S1.1 Verify available AOT routes and source dependencies
+evidence: target/memory-strategy-20261026/numeric-probe.json sha256=36b05edff31ae363885d88c96e86952d971c838913f3e463e0efb92c6fd57cbe
+** S1.2 Rank measured opportunities with compatibility constraints
+evidence: tools/ai/memory-strategy-20261026.org sha256=625b51ed79e6abfa4718fac6280c49ad4057b6d0edb25e2c2207958c7c2b76a9
+** S1.3 Define private end-to-end acceptance and deployment safeguards
+#+NOTE: Strategy objective only. The bounded compile/link/execute/oracle pipeline passed 1,486 cases; full HP2 server, fault qualification and production memory reduction remain explicitly unimplemented. No numeric kernel result is a full host acceptance claim. Criteria count remains three.
+evidence: target/memory-strategy-20261026/strategy-validation.json sha256=4708413073b6442487b64aeb6735b4c4d0c6fd65f507399b4d6df03408d01eac
+evidence: tools/ai/memory-strategy-20261026.org sha256=625b51ed79e6abfa4718fac6280c49ad4057b6d0edb25e2c2207958c7c2b76a9

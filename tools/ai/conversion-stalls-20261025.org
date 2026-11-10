@@ -1,0 +1,145 @@
+#+TITLE: Conversion and candidate-display stall investigation
+#+DATE: <2026-10-25>
+
+* Result
+The strongest reproduced wait is the local SKK dictionary server's client
+scheduling. It services one of eight connection slots per timer callback,
+including empty slots. A diagnostic-only executable that services all eight
+slots in each callback reduced persistent-query median latency from
+126.925 ms to 15.906 ms (7.98 times), with identical replies and ordering.
+The timer interval, socket send operations, compiler and dictionaries were
+unchanged. This is a server-request improvement, not an eightfold improvement
+of the complete IME or of dictionary-search computation.
+
+Production performance code, settings and processes were not changed.
+The diagnostic server was not deployed.
+
+* Scope and provenance
+- Actual installed runtime, host, shim and core were selected explicitly.
+  Runtime SHA-256 starts 92d1ad4c; host 6306565d; core 5fb348c8;
+  installed server 8ce48900; resident Sumi UI 86be5ec0.
+- Live configuration: DDSKK, LocalConversion=1, server on127.0.0.1:1179,
+  DllDebug=0, host policy switches enabled. Server Google/MeCab are disabled.
+- Tests use the public SKK dictionary, private pipes/ports/registry/data and
+  owned processes. No personal dictionary or learning data was read/written.
+- Source files for host transport/learning match the deployed source snapshot;
+  installed imports support the high-resolution timer path. The installation
+  date alone does not establish that the host misses current optimizations.
+  An exact source-to-binary build receipt was not available for that host/UI.
+
+Full identities/configuration: [[file:../../target/perf-investigation-20261025-113510/components.json][components]]
+and [[file:../../target/perf-investigation-20261025-113510/configuration.json][configuration]].
+
+* Measured boundaries
+Times are milliseconds. Percentiles are nearest-rank; cold rows are individual
+first operations, not percentile estimates. Tracing is disabled unless noted.
+
+| Boundary | n | p50 | p95 | max |
+|----------+---+-----+-----+-----|
+| Native PREVIEW lookup | 80 | 0.020 | 0.050 | 0.076 |
+| Engine replay plus plain conversion | 80 | 14.009 | 15.998 | 42.264 |
+| Engine replay plus okuri conversion | 40 | 11.605 | 13.561 | 14.020 |
+| Server query, fresh TCP | 120 | 95.505 | 111.146 | 125.979 |
+| Server query, persistent TCP | 120 | 126.925 | 128.061 | 139.001 |
+| Eight-slot control, fresh TCP | 120 | 14.742 | 16.259 | 16.833 |
+| Eight-slot control, persistent TCP | 120 | 15.906 | 16.546 | 17.253 |
+| Local TSF plain key callback, server isolated off | 20 | 0.133 | 0.384 | 0.669 |
+| Local TSF okuri key callback, server isolated off | 20 | 0.267 | 0.895 | 0.897 |
+
+- First engine conversion without server:274.167 ms plain /275.449 ms okuri,
+  each with265.625 ms aggregate engine CPU. Startup-to-first-STATUS was
+  4.242 s /4.434 s. These are separate boundaries from runtime cold boot.
+- First conversion with the private production-server executable:394.51 ms
+  plain /314.07 ms okuri. Cache-hot replay stays around11-17 ms, but plain
+  and okuri tails reach142.795/87.273 ms alongside relay maxima127.984/76.681 ms.
+  Repeated words benefit from the cache; new/cache-missed readings can pay the
+  server wait even when the repeated-workload median is small.
+- Trace-enabled local TSF receipt-to-candidate-publication:n42,
+  p50/p95/max0.728/1.346/1.864 ms. Edit request-to-start0.007/0.014/0.018 ms.
+  This is publication, not visible Sumi/Word pixels.
+- Final local TSF runs preserve9 plain and19 okuri candidates in21 episodes
+  each,42 empty cancellations and273 claimed callbacks, with no settle errors.
+
+* Causal server control
+Source: =standalone/skkserv-sumi-app.el= in emacs-skkserv.
+=server_process_next_client= at1776 advances one index through all eight slots;
+=server_tick= at1792 calls it once at1818. The GLib timer requests2 ms at2695.
+The actual timer period was not instrumented, so the residual16 ms must not
+be presented as a directly measured GLib callback period.
+
+One source hunk replaces the final call with an eight-iteration loop. No
+socket options or reply sends changed. Both executables return identical
+results/order for six public readings across20 repetitions per connection
+mode. Baseline app source matches the installed build receipt.
+
+The delay precedes the first reply byte. The one-send VERSION control on a
+persistent connection has n20, p50/p95/max127.123/127.941/128.379 ms. Lookup
+first-byte timing is126.887/128.161/140.982 ms; trailing-byte median is0.0079 ms.
+The four-send implementation and a delayed trailing TCP segment do not explain
+the dominant measured wait in these workloads.
+
+Fresh-query batch CPU was421.875 ms baseline versus531.250 ms control; wall
+time fell from10.200 s to2.043 s. This warrants idle/concurrent-client CPU
+regression checks before deployment. Persistent-control CPU reported zero at
+Windows' roughly15.625 ms accounting resolution; it is not proof of zero cost.
+
+Control artifacts: [[file:../../target/perf-investigation-20261025-113510/measurements/scheduling.diff][one-hunk diff]],
+[[file:../../target/perf-investigation-20261025-113510/measurements/control-build.json][build receipt]],
+[[file:../../target/perf-investigation-20261025-113510/measurements/server-0444ee85/result.json][measured control]].
+
+* Candidate-display and switching map
+| Path / source | Evidence and scope |
+|---------------+--------------------|
+| =windows/src/local_index.cpp:243-255= | Indexed/binary lookup, not a per-key full dictionary scan; measured native PREVIEW is fast. |
+| =windows/src/local_conversion.cpp:235-275= | Server enrichment opens pipe transactions and polls at50 ms. |
+| =windows/src/text_service.cpp:393,3078= | Candidate timer runs50 ms; exhaustion can wait a250 ms budget. These are source constants, not a measured250 ms delay on every conversion. |
+| =windows/host/main.cpp:1139,1214,1227,1288= | 256-entry cache, positive60 s / negative2 s defaults; fresh TCP on uncached jobs; fallback can wait200 ms while retaining transaction ownership. |
+| =windows/src/text_service.cpp:2811,3494= | Async edit acceptance can precede execution; SPACE-CANDIDATE can print even when the local edit was denied/queued. Retry path has50 ms cadence. |
+| =windows/src/text_service.cpp:4237-4271= | Provider-owned UI selection/finalize/abort can use synchronous1000 ms controls; multi-step selection repeats calls. Active local candidates avoid that IPC. UI-click callbacks were not measured. |
+| =sumi-ui/indicator/main.c:1115-1137= | Healthy mirror polling requests16 ms; missing/bootstrap mirror falls back to500 ms visible /2000 ms hidden STATUS. Conditional300 ms write/read bounds exist in pipe-client.c. |
+| =sumi-ui/indicator/main.c:315-459= | Changed states rebuild candidate rows, decode strings, measure layout and reposition. Cost/first paint remains unmeasured. |
+
+The mirror header-only probe found a stable nonzero even sequence. It mapped
+only four bytes, never candidate/user text. This proves a committed snapshot
+was available, not Sumi consumption, freshness or the active polling branch.
+
+The provider-navigation test exercised asynchronous keydown, not direct UI
+SelectCandidate/Finalize calls. Engine-lookup p50/p95/max3.247/4.327/6.756 ms;
+completion-to-publication11.716/12.980/13.560 ms includes the software harness's
+15 ms pump and Sleep(1). It is not an intrinsic live-Word latency floor.
+
+Ordinary direct commits return before =ClearImeDisplayAttributes=. The recent
+underline fix therefore does not add its cleanup to every normal key. Costs
+of finishing an existing composition were not isolated further.
+
+* Measurement controls and gaps
+- The first exploratory TSF workload committed between episodes and learned
+  into its private fixture, reducing later candidates to one. It is excluded
+  from public-only comparisons. Final runs cancel/reset and verify counts.
+- Trace-on/off runs are separate. Diagnostics materially increase callback
+  cost; no cross-run baseline subtraction is used.
+- Aggregate process CPU is recorded; per-request zero deltas below the Windows
+  accounting quantum do not imply free work.
+- No Word/live Sumi GTK layout, snapshot, compositor presentation or physical
+  first paint was measured. CANDIDATEUI/PHASE prove TSF publication only.
+  The existing candidate-window observer is a STATIC stand-in, not Sumi.
+- No full long-run or production multi-client performance claim is made.
+
+* Recommended order
+1. Productize the all-slots scheduling change, then run framing, partial-send,
+   concurrent-eight-client, idle-CPU and UI-responsiveness regressions before
+   deployment. This has the strongest isolated improvement evidence.
+2. Replace50 ms candidate-enrichment polling with completion notification or
+   coalesced ready-state delivery. Preserve cancellation/ordering/fairness.
+3. Measure direct provider UI selection and live Sumi layout/presentation;
+   remove multi-step synchronous selection where that path is actually used.
+4. Investigate safe idle prewarming of first-conversion work without learning
+   or altering the user's active session. Cold CPU is distinct from server wait.
+
+* Evidence and cleanup
+[[file:../../target/perf-investigation-20261025-113510/findings.json][Compact findings]] and
+[[file:../../target/perf-investigation-20261025-113510/measurements/artifact-index.json][artifact index]]
+bind the full hashes, raw request/order receipts, phase summaries and limits.
+Private processes are gone and all12 private registry keys were removed.
+Original live host/runtime/UI/server PIDs were unchanged. Existing pending
+consumer/runtime/Word patches were preserved; no performance commit or push.

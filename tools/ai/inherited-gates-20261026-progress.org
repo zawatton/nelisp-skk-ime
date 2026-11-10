@@ -1,0 +1,10 @@
+#+TITLE: Repair inherited NeLisp verification failures
+
+* S1 Required gate repair
+** S1.1 Pass byte compilation with warnings still treated as errors
+cmd: python -c 'import json; d=json.load(open("target/inherited-gates-20261026/current.json")); assert d["checks"]["compile"]["status"] == "PASS", d["checks"]["compile"]'
+** S1.2 Pass namespace inventory without increasing its baseline
+cmd: python -c 'import json; d=json.load(open("target/inherited-gates-20261026/current.json")); assert d["checks"]["ns-inventory"]["status"] == "PASS", d["checks"]["ns-inventory"]'
+** S1.3 Run genuine Emacs 31.1 parity and the repaired gates end-to-end
+#+NOTE: User explicitly selected Emacs 31.1 only. No Emacs 30.2 extraction or installation is performed; the historic 30.x skip remains preserved. A real 31.1 oracle must run without spoofing the detected version.
+cmd: python -c 'import json; d=json.load(open("target/inherited-gates-20261026/current.json")); assert d.get("end_to_end_verified") and all(v["status"] == "PASS" for v in d["checks"].values()), d["checks"]'

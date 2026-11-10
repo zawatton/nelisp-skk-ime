@@ -1,0 +1,12 @@
+#+TITLE: Installed NeLisp memory causes
+
+* S1 Startup and heap attribution
+** S1.1 Measure isolated minimal runtime before and after collection
+evidence: target/memory-causes-20261025/headers/receipt.json sha256=c59d7ce274d7482bdfd68067eb9c10379d4da9ba4ee9e895d1f0aa1a6e60bc44
+** S1.2 Separate image, policy and conversion startup costs
+evidence: target/memory-causes-20261025/final/receipt.json sha256=8754025f32000be985cbb13f56b6b28a393194d64515a62ab26b091bbe9a4d5a
+evidence: target/memory-causes-20261025/validation.json sha256=f098c7f7944c2691a371c5b8259e20c3c75e920465e90b344eaef0dc90efdb6c
+** S1.3 Verify private end-to-end behavior and preserve production identities
+#+NOTE: Investigation completion only. Private policy server returned 1,024 semantically verified replies and exited; all production source/component/settings checks passed. No memory optimization or deployment is claimed. Existing timeout/CANCEL failures remain in their original ledger.
+evidence: target/memory-causes-20261025/traffic/receipt.json sha256=6ac91548819463ac7772de5a039cb802e6ae004e7824197d047552400f745500
+evidence: target/memory-causes-20261025/validation.json sha256=f098c7f7944c2691a371c5b8259e20c3c75e920465e90b344eaef0dc90efdb6c

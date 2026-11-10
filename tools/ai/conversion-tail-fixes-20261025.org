@@ -1,0 +1,53 @@
+#+TITLE: Provider tail fixes 2026-10-25
+
+* Acceptance contracts
+
+The implementation addresses the three concrete failures in conversion-tail-audit-20261025.org. Existing uncommitted consumer, runtime, Word attribute, asynchronous candidate and Sumi changes are the seed, not disposable baseline changes. The coordinator captured 50 changed source/document files and their hashes outside the repository before creating three detached seeded worktrees.
+
+** Complete provider reply framing
+
+The 256-candidate long Japanese response must retain every candidate and leave the following STATUS synchronized. Short 512-candidate replies must continue to work. The reader must retain complete line boundaries across bounded reads, handle split UTF-8 and CRLF, and reject oversized input without consuming the next command as reply data. V2 request handling and learning frames retain their existing contracts.
+
+** Candidate navigation
+
+Selection continues to invoke genuine DDSKK controls with the existing checkpoint, bounds and rollback behavior. Avoid constructing intermediate full candidate snapshots. Compare candidate order, final index, text, commit, learning and cancellation against legacy stepping. Measure public SKK-JISYO.L reading Kou, 239 candidates, target index 238, in paired private host runs.
+
+** External dictionary isolation
+
+Remote socket waits must not occupy the shared interpreter transaction. The interpreter lock cannot simply be released while the child awaits SERVER input. Preserve source union and order, same-session request order, cancellation, generation ownership and bounded resource use. Record the actual reachable path improved and any remaining legacy path limitation.
+
+The selected bounded design adds a host-local server preparation request before genuine conversion when the native frontend supplies an immutable reading hint. The client transaction lock spans preparation and conversion, and the original caller deadline bounds both. Source merging remains authoritative in genuine conversion. Legacy callers without a hint and additional dictionary requests not predicted by the hint retain the existing serialized fallback; universal interpreter continuations are outside this change.
+
+* Validation and integration
+
+Each lane must reproduce its old-path failure or performance cost, run focused positive and negative controls, and retain seed-relative source hashes. Integration checks the root seed hashes before applying each owned delta. The existing test baseline comprises 35 test source files with 56 ERT definitions; no tests may be removed to obtain a passing result.
+
+Use private pipes, registry identities, dictionaries, loopback servers and kill-on-close jobs. No actual Word pixel or physical display-latency claim is made by these native protocol and TSF harness checks. Deployment follows private end-to-end verification and immutable versioned component publication, with rollback records and unchanged runtime/UI/dictionary settings verified separately.
+
+* Available tooling
+
+The current Anvil connection exposes working DB worklog operations but no code-context, dependency-index or orchestration tools. Both task-boundary capability manuals and the nelisp-development skill body are absent. Scoped symbol/caller searches are the bounded fallback. Implementation uses the explicitly selected gpt-6.1-sol model through isolated sub-agents; shared servers are not restarted.
+
+* Results
+
+The stdin reader now assembles LF-terminated raw bytes across 8192-byte reads, retains following lines, strips one CR, and decodes only complete lines. Command payloads remain bounded at 8192 bytes; provider replies have a separate 1 MiB bound, including LIST escaping. Oversized input is drained to LF. A binary-coalesced fragment stack avoids unbounded argument lists under one-byte reads, and native literal newline search preserves regexp match data. The 256-long-candidate fixture now returns all candidates and a matching following STATUS. The original failing receipts remain historical evidence; the audit ledger now runs the same semantic criterion against the integrated repaired-path receipt.
+
+Selection retains genuine vendor controls and takes at most two complete snapshots. Paired runs with the same runtime, host, framed reader and public dictionary measured target238 navigation median274.487 to179.253ms (34.7% lower); reverse276.754 to189.431ms (31.6% lower); nearby selection12.311 to12.200ms. These are private provider measurements, not physical display latency. Sequential genuine vendor traversal remains approximately179ms in this fixture; bounded inspection found no equivalent genuine bulk-count entry point.
+
+The additive DICTIONARY-PREPARE envelope waits at most200ms outside the interpreter, then dispatches the unchanged genuine conversion under its normal transaction lock. An exact hinted dictionary lookup uses a nonblocking current-generation cache read, avoiding another wait. Accepted responses carry DICTIONARY-REPLY, including errors, so old-host fallback cannot replay an accepted failed conversion. Requests retain the8192-byte bound and inner replies retain the65535-byte receive capacity. The caller deadline spans connection, session recovery, preflight and conversion. Disconnect is checked after waiting and after interpreter-lock acquisition. Native source union, including an existing annotated-duplicate behavior, remains unchanged.
+
+With a350ms private server delay, seed concurrent STATUS took142.193ms; patched samples were1.915,1.297,1.849ms. The conversion itself still waits for its own dictionary attempt. Absent or mismatched reading hints, okuri and provider-computed nested keys can retain the original serialized wait. Late results do not asynchronously replace an active session. Eight sleeping cache waiters remain bounded; the ninth returned promptly in the regression fixture.
+
+Actual1054723-byte provider replies revealed partial preedit state on error, including automatic okuri and KEY32 paths. Recovery now restores the checkpoint only for the exact oversized-provider condition, without learning or registration. Configurable genuine automatic-conversion triggers require recovery points for all preedit keys. This adds three checkpoints to a Kana replay: paired same-process median5.363 to6.076ms per conversion (+0.714ms). Native ordinary typing does not enter this provider replay loop. Far-selection code is unchanged by this recovery guard.
+
+Integrated verification passed23 framing checks,100 engine checks,35 genuine dictionary concurrency/source-union checks,9 native transport controls,7 native suites,121 wire replies and8 disk-file contracts. The actual oversized-transfer suite passed33 checks and52 requests. The prepared frozen snapshot contains635 files; exactly the three reviewed engine files differ from the prior snapshot. Public-dictionary navigation and both local-enabled and forced-provider private TSF paths completed, with final text 哉消える, buffer length4 and FNVff967fc1db82d9bd. Existing35 test source files and all43 protected seed files were preserved at integration. Negative controls reproduce framing, snapshot-count and oversized preedit failures in the old paths.
+
+The reusable framing, navigation, provider-oversize and dictionary-preflight runners are the accompanying development-efficiency improvement. They accept explicit components and private artifact paths, use bounded fixtures and kill-on-close jobs, and avoid full runtime rebuilds for these questions. Newline scanning at the1MiB boundary improved from4620.83 to229.70ms in the focused development probe; these timings included other work and are diagnostic, not a user-facing latency guarantee. No shared NeLisp executable, Sumi UI or server rebuild was required.
+
+Deployment completed with private prewarm, immutable host/runtime publication and a separate versioned core publication. Host SHA is bd12fa87327aa743c903903dd4ae1bd7648dcd5c8118cac4046fb2e64400f5da; core SHA is ea6da0458777314ee694c81807223940f9ab059de7b33ec0cd26abfacb6b9f7a. Registry changes are limited to EngineHost, EngineExecutable, Repository and CoreDll. The runtime bundle remains the verified d815f9c4 build with executable SHA92d1ad4cf4f56e063d2c76b588630a56acf5e7c83246fe96fa66c93eba052dc5. All635 frozen files still match their prepared hashes after publication, including exactly the three reviewed source deltas. Installed-component private TSF verification passed with the same expected text, length and FNV. Running applications load the new core when idle; no Word pixel timing or per-application module activation is claimed.
+
+Sumi, its startup entry, server executable and all unselected settings are unchanged. The dictionary path is preserved. Its file hash changed during the task, with last write15:51:37 JST, before host publication16:04:48; it was not overwritten or restored by deployment. The receipt records this distinction instead of claiming whole-task byte identity. Live verification returned STATUS, COMPACT NOOP and the expected built-in preview. Rollback locations and exact installed identities are in target/conversion-tail-fixes-20261025/deployment-validation.json.
+
+The ledger has six defined criteria; all are now backed by integrated or installed end-to-end evidence. The former known-red audit check was retained with its original semantic assertions and redirected to the repaired-path rerun, keeping the original failing receipt as evidence. No criterion was removed and no denominator was reduced. No commit or push was performed.
+
+Implementation model usage: three isolated gpt-6.1-sol workers, with coordinator review, guarded integration and fresh validation. No external OpenRouter call was made because that connection was unavailable. Worker token/cost counters are not exposed by this interface; no usage estimate is claimed.

@@ -1,0 +1,11 @@
+#+TITLE: Resolve Emacs input stalls that prevent Ctrl+g interruption
+#+NOTE: User clarified that Emacs freezes before Ctrl+g is pressed. The three criteria now measure the underlying input stall rather than assuming cancellation routing is the cause; the denominator remains three.
+#+NOTE: Controlled input and a 120-second live observation did not reproduce the stall. Maintained read-only capture tools are qualified, but diagnostic readiness does not complete any root-cause or repair criterion.
+
+* S1 Input responsiveness
+** S1.1 Identify a measured input stall mechanism in GNU Emacs 31.1
+pending
+** S1.2 Repair the measured stall and pass regression plus old-path negative control
+pending
+** S1.3 Qualify and adopt the corrected responsive input path end-to-end
+pending

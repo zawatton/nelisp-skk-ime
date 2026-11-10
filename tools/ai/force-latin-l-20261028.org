@@ -1,0 +1,32 @@
+#+TITLE: Forced lowercase l to SKK Latin
+
+* Requested behavior
+Lowercase l during unconfirmed kana/preedit or candidate selection must perform the equivalent of cancellation followed by the existing Latin command. It consumes the mode key, discards only unconfirmed input, preserves confirmed text, and leaves SKK open in Latin mode. Subsequent l in Latin is ordinary text. Uppercase L and modified shortcuts retain existing behavior.
+
+* Scope and hazards
+- RealtimeFrontend currently permits l only when no preedit/pending input exists. TSF candidate-menu selection and provider/confirmation queues can intercept it earlier.
+- Prioritize the force command over unconfirmed conversion queues and candidate shortcuts. Fence stale provider results and retries so they cannot restore kana/candidates.
+- Preserve an Enter-confirmed insertion still in flight. Do not invalidate its edit generation or lose/duplicate confirmed text when l follows Enter quickly.
+- Preserve registration-draft semantics; the current lane excludes the registration branch from forced cancellation.
+- No synchronous engine I/O or waits in TSF key callbacks; do not call SelectInputMode's synchronous engine-control path.
+
+* Baseline and implementation lane
+- Canonical TextService source SHA25682c4a0768bb569bec4894c7524daea5002add6cf127a0269635a791981a93aba; RealtimeFrontend SHA256255c6f51bb661e2f9f97be644d695a73888c7e35c0746ef2628f5c1f5bda262e.
+- Selected implementation model: inherited gpt-6.1-sol. Fresh isolated dev/nelisp-skk-ime.wt-force-latin-l-20261028 seeded565current dirty source files, with seed.json and four exact cpp/header baselines under target/force-latin-l.
+- Canonical source remains untouched until reviewed delta, focused old-negative/new-positive tests and dedicated Release core build are accepted. No commit/push requested for this change.
+- Anvil existing broker45172 verified through an actual discovery call; code-context/dependency APIs return count0. Scoped local fallback is used; no shared server restarted.
+
+* Acceptance and adoption
+- Focused matrix: idle/pending-romaji/preedit/local-candidate/provider-candidate/provider-pending to Latin, stale result fencing, Latin literal l, modified shortcuts/uppercase L, Ctrl+g/Tab/Enter/registration regressions, and Enter followed by l with a retained pending confirmation.
+- Require the same acceptance to fail against baseline and pass against the candidate, plus callback-I/O/ABI controls.
+- Deploy only the reviewed native core through the existing core-only deployment path; retain host/runtime/Sumi. Current GUI35660 is GNU31.1, core pointer still4f43171140ce972cd6748dcdfa7b20878f306a79a75e5b1122260e4435d02cbf baseline. Live forced-mode behavior remains unqualified until adoption and user verification.
+- The independent save-diff-hl-async lane only proposes a small init setting change; it does not write C++ sources.
+
+* Reviewed result and deployment
+- Four files integrated by baseline/candidate SHA guards: two C++ implementation files, CMake test registration and a new focused frontend test. Only the new l-key decision scans the deferred queue; ordinary typing avoids a new queue scan. Internal lowercase recursion is excluded from the force policy to preserve uppercase L and custom carry behavior.
+- Existing/new frontend CTest2/2 passed; logical14-case same frontend control old20failed assertions/new0. Old/new private logs both retain an outdated cases=12 display label after two uppercase/carry controls were added; both rows are present in both logs. The current source test prints14. Full receipt SHA256ac6f18596bd918f8e8e4487dd65eacf703afbab2badc17f25b2cb5e8fc97be8d records native4/4, exports/ABI and callback timing.
+- Native real OnTestKeyDown/OnKeyDown matrix: prefix/localcandidate cancellation, modifier passthrough, registration-draft preservation,400ms delayed provider cancellation and stale result fencing, delayed Enter then l then x preserving the word/following Latin text exactly once. Maximum sampled l callback total1.936ms. No synchronous engine I/O added.
+- Canonical seeded-source crosscheck verified563expected hashes and two known root-authored diagnostic-report changes; no compiled source mismatch. Headers/ABI/host/UI remained unchanged. Core export remains NativeImeGetCoreApi only.
+- Published core-only through the existing deployment script to immutable core-20261028-214436-b76f69dba1e048ef8c4c05c7f34df12b/ddskk-ime-core.dll SHA2567f137ba5ed748a87d0337085075b2eabf95310a5f68eef06b2bf5951a452be04. Other host/runtime/repository/UI/policy pointers unchanged, rollback manifest retained. New core is loaded in GUI35660; no app/host restart.
+- User confirmed both unconfirmed-kana and candidate-display cases switch to Latin, then separately confirmed subsequent l inserts literal l. All three live checks are true in actual-e2e.json.
+- Saving remains separate: the proposed built-in diff-hl thread setting failed real event-loop progress and was not adopted. Stock synchronous VC/diff handling needs a process-based completion design before a correction can qualify.

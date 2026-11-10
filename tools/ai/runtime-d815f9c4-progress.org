@@ -1,0 +1,36 @@
+#+TITLE: nelisp-skk-ime adoption of NeLisp d815f9c4
+
+* S1 Updated runtime adoption
+
+** S1.1 Default runtime or compiler selection uses the requested NeLisp
+cmd: python3 -c 'import json,hashlib; r=json.load(open("target/runtime-d815f9c4-coordinator/live-adoption.json",encoding="utf-8")); assert r["passed"] and r["runtime_sha256"]=="92d1ad4cf4f56e063d2c76b588630a56acf5e7c83246fe96fa66c93eba052dc5"; assert hashlib.sha256(open(r["runtime"],"rb").read()).hexdigest()==r["runtime_sha256"]'
+evidence: engine/ddskk-engine.el sha256=763d06ec8fc28477ac99c5b43d44b82c436176871ba3b0a7571caa8bdef8bc10
+evidence: engine/skk-nelisp-compat.el sha256=f5d911c43898c8711d7ba9774d3ae1e3fb4a979211055b41c7e3839e4e9c40a1
+
+** S1.2 Entry points preserve explicit overrides and identify the selected runtime
+#+NOTE: Bundle verification passed15 cases (hash/companion rejection, overrides, private registry rollback and dry run). Runtime deploy captures rollback before changing EngineExecutable/Repository and restarts only the owned live host. Word core is deployed separately without restarting applications.
+cmd: grep -q 'PASS runtime bundle checks=15' target/runtime-d815f9c4-coordinator/bundle-tests.log
+evidence: windows/scripts/runtime-bundle.ps1 sha256=8e4c7f54362b68d7d1d53c1957c614d5dd609e701c50e639f55a5cdf98f8f840
+
+** S1.3 Real conversion or server request succeeds with the updated runtime
+#+NOTE: Original face/advice/marker/gap compatibility failures fixed without changing vendor rules. Actual maintained checkout and prepared live snapshot both pass repeated conversion/reset/commit cycles. Frozen635-file snapshot has exactly two changed compatibility files; old runtime also passes. Live host38132 uses the new runtime for both engine/policy children and returns real kana dictionary candidates. Only EngineExecutable, Repository and the separately updated CoreDll settings changed.
+cmd: python3 -c 'import json; r=json.load(open("target/runtime-d815f9c4-coordinator/runtime-e2e.json",encoding="utf-8")); assert r["passed"] and r["requests"]>=16; a=json.load(open("target/runtime-d815f9c4-coordinator/live-adoption.json",encoding="utf-8")); assert a["passed"] and len(a["runtimePids"])>=1 and set(a["changedSettings"])=={"EngineExecutable","Repository","CoreDll"}'
+evidence: target/runtime-d815f9c4-coordinator/runtime-e2e.json sha256=c0f5fb50f34fbf3ea14a44867804f988fc31e2edfc691ecda7892579e4f8f183
+evidence: target/runtime-d815f9c4-coordinator/live-adoption.json sha256=c2d247c16fd09fd0a174aae32094e93dd9ff39f14da12f8093990fd44c386d55
+
+* S2 Word committed-text underline
+
+** S2.1 Regression reproduces retained TSF attributes after commit on the original code
+cmd: grep -q 'IME underline property remained AFTER commit' target/runtime-d815f9c4-coordinator/word-baseline-regression.log && grep -q 'PASS composition-attributes cases=12 real-tsf=1' target/word-underline/build/Testing/Temporary/LastTest.log
+
+** S2.2 Commit and termination clear only IME-owned display attributes
+#+NOTE: Twelve real-TSF cases cover commits, preedit, failed text/EndComposition, delayed acknowledgments, app termination, settle/cancel and ownership-clipped/unknown-atom preservation. Existing settle/cancel denial policy is unchanged. Published core matches the maintained-root tested build; configured fonts/explicit underline are not reset.
+cmd: grep -q '100% tests passed, 0 tests failed out of 2' target/runtime-d815f9c4-coordinator/core-test.log && python3 -c 'import json,hashlib; r=json.load(open("target/runtime-d815f9c4-coordinator/live-adoption.json",encoding="utf-8")); assert hashlib.sha256(open(r["core"],"rb").read()).hexdigest()==r["coreSha256"]'
+evidence: windows/src/display_attribute.cpp sha256=6e81cc864ed5225f0e79bb66aae882cbd13fcda2d47269b9ed9b0a763cbfa90d
+evidence: windows/src/text_service.cpp sha256=4ae029215d89a619e0fae92338e047097ef5f74d51c3fc6b5b45aa5852b0581b
+evidence: target/runtime-d815f9c4-coordinator/core-test.log sha256=dd289d656e84778ab4d7d41ae04303652aa7ed817f90cd0c683214d6170b7644
+
+** S2.3 Word input is confirmed to retain no IME underline after commit
+#+NOTE: Native UI automation remains unavailable (missing native pipe). After publication, the user manually tested a new Word document and explicitly confirmed that the underline disappears after commit. This is user confirmation, not an automated Word observation.
+cmd: python3 -c 'import json; r=json.load(open("target/runtime-d815f9c4-coordinator/word-user-confirmation.json",encoding="utf-8")); assert r["passed"] and r["verification"]=="user-confirmed-in-Word-new-document"'
+evidence: target/runtime-d815f9c4-coordinator/word-user-confirmation.json sha256=63be874a6789a3b470ab5e777c5118925f4132308daa6530d7b7d8268a54caff

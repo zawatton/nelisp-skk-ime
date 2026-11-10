@@ -1,0 +1,25 @@
+#+TITLE: Confirm composition before switching to Latin with lowercase l
+
+* S1 Confirm and switch
+
+** S1.1 Reproduce text loss on the previous implementation
+evidence: target/latin-confirm-20261029/old-frontend.log sha256=58245a83b16747a6662be9c29fab94d840fe2d87716170b8dfbbb6bfb2ab5942
+
+** S1.2 Preserve confirmed text and validate conversion and queue cases
+cmd: python -c 'import json; assert json.load(open("target/latin-confirm-20261029/qualification.json"))["tests_qualified"]'
+evidence: target/latin-confirm-20261029/receipt.json sha256=ac10b5d7580e92ccda70b8b54264e09f950e3cd689b5fb4ae662f451094f35b3
+
+** S1.3 Deploy the qualified core and verify actual Emacs behavior
+cmd: python -c 'import json; r=json.load(open("target/latin-confirm-20261029/qualification.json")); assert r["actual_emacs_confirmed"] and r["live_emacs_swapped"]'
+
+* S2 Scoped publication
+
+** S2.1 Isolate the feature and its required prior mode-switch logic
+evidence: target/latin-confirm-20261029/publication.json sha256=bcab282f9658119d126511fdde41dcad663bc59e13dd8ca5d42cbde48b41d4eb
+
+** S2.2 Build and test the isolated commit contents
+evidence: target/latin-confirm-20261029/commit-ctest.log sha256=9be2ed0f78c3bc649e3a72dbd5cafb6dad5648277ac7d44aa2075a551a67441b
+evidence: target/latin-confirm-20261029/commit-native.log sha256=a3fcefc86abf6c9d5ca98d53fa01cdccf6641db7f72aa75b2dc19eb023d3170b
+
+** S2.3 Commit and verify the remote branch
+cmd: python -c 'import json; r=json.load(open("target/latin-confirm-20261029/publication.json")); assert r["verified"] and r["commit"] == r["remote_commit"]'

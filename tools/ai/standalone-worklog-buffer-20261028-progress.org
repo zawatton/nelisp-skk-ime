@@ -1,0 +1,9 @@
+#+TITLE: Restore worklog API through NeLisp-only Anvil
+
+* S1 Coherent buffer provider
+** S1.1 Calibrate temporary-buffer failure on the owned NeLisp runtime
+pending
+** S1.2 Qualify a coherent provider correction with focused controls
+pending
+** S1.3 Add and read back one genuine worklog through standalone MCP
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/standalone-worklog-buffer-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['standalone_only'] and r['worklog_added'] and r['read_back'], 'NeLisp-only worklog API remains unqualified'"

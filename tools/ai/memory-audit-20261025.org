@@ -1,0 +1,67 @@
+#+TITLE: Installed NeLisp memory attribution
+#+DATE: 2026-10-25
+
+* Live observations
+Read-only process counters and VirtualQueryEx mappings were captured in
+target/memory-audit-20261025/. MiB means 1,048,576 bytes.
+
+| Role | PID | Resident MiB | Private commit MiB |
+|------+-----+--------------+--------------------|
+| IME conversion, ddskk-engine-stdio.el | 14264 | 270.7 | 403.4 |
+| IME host policy, host-policy.el | 43612 | 111.0 | 265.5 |
+| IME host | 17036 | 74.6 | 42.0 |
+| Candidate/settings UI | 38268 | 184.9 | 135.4 |
+| Dictionary server | 7340 | 241.9 | 180.9 |
+| Anvil MCP bootstrap | 8996 | 427.8 | 475.8 |
+| Anvil MCP bootstrap | 6232 | 421.7 | 469.7 |
+
+Resident counters include shared pages, so adding them is not a measurement
+of unique physical RAM. Private commit is backing-store commitment, not
+proof that these pages are currently resident or written to the pagefile.
+Virtual size is neither of these quantities.
+
+* Attribution
+Both IME NeLisp processes use the installed 3f runtime, SHA-256 prefix
+52dceb09da7bbcda. Both Anvil processes use another runtime, prefix
+32cf0cc08ef0baff, launched by separate anvil-runtime mcp serve wrappers.
+Their roughly 850 MiB combined resident counters must not be attributed to
+the IME update. Their separate wrappers establish identities, not that either
+instance is redundant or safe to stop.
+
+The policy process is intentional: windows/host/native_adapter.h launches
+the runtime with engine/host-policy.el over isolated standard-I/O handles.
+Its 265.5 MiB private commitment is a substantial second runtime cost and
+a useful optimization target. This audit does not establish which Lisp
+objects, startup images, or allocator pools account for that commitment.
+
+The virtual maps contain approximately 5.1-5.2 GiB of reserved address space
+in each NeLisp process. Reserved ranges are not committed RAM. A roughly
+4 GiB reserved range also occurs in the non-NeLisp host, server and UI;
+its owner was not identified and must not be called a NeLisp heap.
+Each NeLisp process also has a roughly 1 GiB reserved range and a 64 MiB
+committed region. The checked-in Windows standalone arena constant is
+64 MiB (scripts/nelisp-standalone-build.el), consistent with the mapping;
+this is not proof of ownership of every mapped region.
+
+* Retained-state evidence
+The immediately preceding isolated tests used the same IME runtime and
+bridge. Their successful fresh conversion engines started at approximately
+267.2 MiB resident. After 400 short conversions this was 268.9 MiB.
+Populating 32 sessions with 256 long candidates each raised resident memory
+to 272.7 MiB, ending at 272.5 MiB. A 256-character replay ended at 271.1 MiB.
+See target/current-3f-stalls-20261025/session-summary.json.
+
+These bounded results point first to startup/runtime baseline and multiple
+resident processes, rather than demonstrating unbounded candidate retention.
+They do not exclude a long-running leak, allocator retention, or dictionary
+size effects. No live garbage collection, trimming, process restart, duplicate
+termination, or settings change was performed. Reducing resident counters
+by trimming alone would not establish reduced private commitment.
+
+* Next measurement
+Measure the policy runtime at startup, after its first request, and after
+collection in a private harness; compare its complete image/prelude against
+the definitions it actually needs. Separately attribute conversion runtime
+startup, dictionaries, retained sessions and GC pools using private commit
+as well as resident counters. Keep Anvil runtime version and instance count
+as a separate investigation. No implementation change was made here.

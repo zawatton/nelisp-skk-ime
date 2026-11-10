@@ -1,0 +1,50 @@
+#+TITLE: Sumi candidate rendering and wakeup rollout
+
+* Result
+
+The resident Sumi, host and core were updated in immutable versioned directories. Candidate updates now wake the registry-scoped Sumi endpoint asynchronously after a completed state-mirror write. The receiver coalesces wakeups into one GTK idle reading the latest snapshot. Existing16ms polling remains a compatibility/recovery fallback.
+
+The candidate view retains11labels: registration, nine candidate rows and overflow. Warm index changes update two texts and two heading classes without creating widgets. Actual GTK measurements and the original unconditional non-activating HWND_TOPMOST placement remain intact; no layout or placement savings are claimed. App2896-byte ABI, shared8196-byte mirror layout, core ABI, selection order and registration behavior are preserved.
+
+* Measurements
+
+Final comparison:12alternating private runs,528samples,480actual GTK frame completions and48hidden/no-op samples. The same source instrumentation, phase delays0/3/7/11/17/23ms, GTK/toolchain and18common objects were used in all four groups. The baseline restores the original reconstruction function; it is a rebuilt source control, not the unproven installed old executable.
+
+| Warm measurement | Original polling | Reuse plus notification |
+|------------------+------------------+-------------------------|
+| Publish-to-apply queue median | 15.648ms | 0.139ms |
+| Publish-to-GTK-after-paint median | 17.495ms | 3.552ms |
+| Publish-to-GTK-after-paint p95 | 34.787ms | 18.272ms |
+
+Notification accounts for the main latency reduction. Pooling alone reduced notification-path apply median0.615to0.498ms; its frame latency and p95 did not show an improvement worth claiming. The original renderer created125labels over the fixture, versus11persistent labels in the fixed process. No saving from omitted native placement calls is claimed; that optimization was removed to retain original topmost-raise behavior.
+
+The actual native publisher notification benchmark measured cached-alive median16.1us/p9520.6us, missing endpoint median0.3us and restarted discovery60.2us. This is a best-effort nonblocking wakeup, not a real-time bound; scheduling tails reached about1ms. Identity checks, bounded16-window discovery pages,250ms lookup backoff, destroyed/restarted handles and same-process fallback are covered.
+
+GTK after-paint is a software frame-completion measurement. It does not establish compositor presentation, physical pixels, Word's full input-to-display time or visual font fidelity. Both Computer Use entrypoints failed with missing native pipe(os error2); no alternative desktop capture or user-window automation was used. Font descriptions, row contents, styles and natural sizes were compared with the original-layout oracle.
+
+* Verification
+
+- Coordinator maintained-source build and7native CTest suites passed17.17seconds, including30notification cases,243local-conversion checks,12Word display-attribute cases, asynchronous candidate actions and enrichment.
+- Removing only the real host/core Notify calls makes the matched30-case control fail7checks. The original renderer fails43reuse checks per44fixture cases while preserving semantic/font/layout checks. Coordinator independently ran this negative control and the maintained44-case positive probe.
+- Existing focused Sumi gates passed135checks: settings9, text35, rules41, editor41, hidden settings9. They were not repeated after restoring the unrelated candidate placement call or changing only the verifier's process handling.
+- A native source-based host plus the maintained real Sumi observed hiragana->candidate->hiragana with candidate-index1selection on private settings/pipe/files. Administrative RESET was initially used incorrectly as a UI input; it deliberately suppresses observer publication during composition. The corrected probe uses CONTROL CANCEL, preserves that production behavior and reaps both processes.
+- The actual installed shim/core/host/runtime/snapshot passed the private software-TSF input/selection/commit test. Final document scalar hex54c96d883048308b, length4, FNVff967fc1db82d9bd and composition end matched the existing receipt.
+- Windows PowerShell5.1 and PowerShell7 both reject the wrong private identity with exact exit2 and complete44valid fixtures. The new verifier now retains its native process handle and drains stdout/stderr concurrently; it does not accept a missing exit code as success.
+
+* Build, deployment and preservation
+
+Sumi requires the documented f32 AOT compiler. The deployed d815runtime compiler lacks that optional build helper, so the existing read-only nelisp-f32 source was used for Sumi only. Its stale Git worktree metadata was not repaired or treated as a known revision. Fingerprints bind171actual loaded files(including.elc),11toolchain/runtime files and18common objects;276f32source files remained unchanged. The coordinator also validated frozen loaded/toolchain hashes before and after its full rebuild.
+
+Installed Sumi SHA256:5d2f7300287c4d3f2fa3a6560148861c237ee057e6c9507a64ae91f9bc9e661a.
+Installed host SHA256:14828bd927f333d1b78f115239c6c0d97a3c1025a3fc6a7d53dd1ced974f5255.
+Installed core SHA256:87dccf338fed7652cfa78c6bf6f16ffd328bfa96794fd8a8242a99a863d85c8a.
+
+Only the exact verified old resident PID was stopped. SettingsExe/autostart and the selected host/core pointers were updated with rollback receipts. The user dictionary and all unselected settings remain unchanged. NeLisp runtime92d1ad4c... and emacs-skkserv989a6012... remain byte-identical. Existing applications load the new core at idle.
+
+The39-file pre-task seed is backed up outside the repository.34files remain byte-identical,3code files received reviewed notification changes, and2derived progress ledgers were updated. Additional reviewed UI/test files were previously clean or new. No user changes were reset, stashed, committed or pushed. Generated receipts are under target/sumi-candidate-fastpath-20261025/; Anvil DB holds the worklog.
+
+* Development loop improvement
+
+The new candidate verifier gives a repeatable bounded44-case private GTK probe and same-instrumentation renderer control. A guarded C-only variant relink reuses the verified common objects instead of rebuilding all AOT modules; the maintained full build was still run before deployment. It checks source/dependency hashes and does not weaken semantic, reuse, frame-completion or process-ownership assertions.
+
+A Windows PowerShell5.1 compatibility defect was reproduced before repair: Start-Process reported HasExited=true with ExitCode=null after native rejection had succeeded. Owning the Process handle and asynchronous output tasks restores exact exit-code evidence in both supported shells without changing production behavior.

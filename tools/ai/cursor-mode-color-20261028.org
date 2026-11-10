@@ -1,0 +1,25 @@
+#+TITLE: Native cursor colors matched to current popup colors
+
+* Behavior
+The input caret follows native IME modes while retaining the existing Evil cursor shape. A cached public accessor lets the legacy DDSKK color writer use the native color; focused polling repairs external color drift without redundant writes, added timers or per-key registry reads.
+
+* Palette
+| Mode | Caret and current Sumi popup |
+| Hiragana | #c02020 |
+| Katakana | #1b7f3b |
+| Halfwidth | #808080 |
+| Wide Latin | #1e5aa8 |
+| SKK Latin | #00a6c8 |
+| Abbrev | #6a2c91 |
+
+The five configured popup color overrides were absent. These values snapshot the current popup palette; later registry customization is not automatically synchronized. Halfwidth matches Sumi's current unknown-mode gray fallback; the unused native indicator instead falls back to Kana/red. No popup/native C++ change is included in this color work.
+
+* Scope and validation
+- Helper/test source hashes:43ca4a5804f21e3b92ddd586808503f2fd7938ad45bd8efe81993f34a7caf4b3 and2cce01a4fc2662ab4f0b84e29e4904c3f54e3a8d026f58190a44983a8bbc962d.
+- Only my-skk-current-color and the existing theme function's twelve color assignments were changed in both actual init.el and capture/init.org. Other concurrent configuration edits and CRLF/LF were preserved. No full tangle or full init load occurred.
+- Old legacy writer/drift controls fail; candidate42/42GNU31 tests and both themes/all-six palette checks pass. Root's first test package lacked its source/emacs fixture directory; packaging was corrected before tests ran. Palette activation generation initially used Windows default text decoding; explicitUTF8 corrected it before live evaluation.
+- Definitions-only activation in GUI35660 kept timer identity, text modification tick/flag and Evil state unchanged. No app or service restart occurred.
+- User confirmed kana/Latin mode color changes. Actual live six-mode resolver matches the palette, and the open Latin client's frame color is #00a6c8. Verification artifact SHA256ee4a91a826c487b7a64fe877c0f611e9305783ee09a77741580c8c2b6b817ef3.
+
+* Other active work
+Registration reading visibility and unit candidate stepping are being corrected in an isolated C++ lane. The additional persistent GUI child32692 is eat-dev, a separate terminal-development daemon; no stop request has been given. Anvil operations use only the owned NeLisp-backed connection; its worklog temporary-buffer substrate defect is still unresolved, and no Emacs Anvil API fallback is used.
