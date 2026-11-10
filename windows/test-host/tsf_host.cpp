@@ -40,6 +40,7 @@
 //   S0..S9        Shift + digit
 //   SPACE         VK_SPACE
 //   ENTER         VK_RETURN
+//   TAB           VK_TAB (application key unless the TIP claims it)
 //   BS            VK_BACK
 //   ESC           VK_ESCAPE
 //   CTRLJ         Ctrl+J (skk-kakutei-key)
@@ -454,6 +455,7 @@ class DocumentStore final : public ITextStoreACP,
                                     ULONG cch, TS_TEXTCHANGE* pChange) override {
     if (pchText == nullptr && cch > 0) return E_INVALIDARG;
     if (!locked_ || !IsReadWriteLocked()) return TS_E_NOLOCK;
+    if (fail_next_set_text_) { fail_next_set_text_ = false; return E_FAIL; }
     const LONG len = static_cast<LONG>(buffer_.size());
     LONG start = std::clamp(acpStart, 0L, len);
     LONG end = (acpEnd < 0) ? len : std::clamp(acpEnd, 0L, len);
@@ -660,6 +662,7 @@ class DocumentStore final : public ITextStoreACP,
   void RefuseNextWrite() { refuse_next_write_ = true; }
   void RefuseWrites(DWORD ms) { refuse_write_until_ = GetTickCount64() + ms; }
   void DenyNextWrite() { deny_next_write_ = true; }
+  void FailNextSetText() { fail_next_set_text_ = true; }
   void DenyWrites(DWORD ms) { deny_write_until_ = GetTickCount64() + ms; }
   void ApplicationClear() {
     const LONG previous = static_cast<LONG>(buffer_.size());
@@ -722,6 +725,7 @@ class DocumentStore final : public ITextStoreACP,
 
   bool async_writes_ = false;
   bool refuse_next_write_ = false;
+  bool fail_next_set_text_ = false;
   ULONGLONG refuse_write_until_ = 0;
   bool deny_next_write_ = false;
   ULONGLONG deny_write_until_ = 0;
@@ -827,6 +831,8 @@ struct KeyEvent {
   UINT vk;
   bool shift;
   bool ctrl;
+  bool alt = false;
+  UINT win = 0;
 };
 
 bool TokenToKey(const std::wstring& token, KeyEvent* out) {
@@ -853,6 +859,12 @@ bool TokenToKey(const std::wstring& token, KeyEvent* out) {
   if (token == L"PGDN") { *out = KeyEvent{VK_NEXT, false, false}; return true; }
   if (token == L"SPACE") { *out = KeyEvent{VK_SPACE, false, false}; return true; }
   if (token == L"ENTER") { *out = KeyEvent{VK_RETURN, false, false}; return true; }
+  if (token == L"TAB") { *out = KeyEvent{VK_TAB, false, false}; return true; }
+  if (token == L"STAB") { *out = KeyEvent{VK_TAB, true, false}; return true; }
+  if (token == L"CTRLTAB") { *out = KeyEvent{VK_TAB, false, true}; return true; }
+  if (token == L"ALTTAB") { *out = KeyEvent{VK_TAB, false, false, true}; return true; }
+  if (token == L"WINTAB") { *out = KeyEvent{VK_TAB, false, false, false, VK_LWIN}; return true; }
+  if (token == L"RWINTAB") { *out = KeyEvent{VK_TAB, false, false, false, VK_RWIN}; return true; }
   if (token == L"BS") { *out = KeyEvent{VK_BACK, false, false}; return true; }
   if (token == L"ESC") { *out = KeyEvent{VK_ESCAPE, false, false}; return true; }
   if (token == L"CTRLJ") {
@@ -1027,6 +1039,8 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
   BYTE state[256]{};
   if (key.shift) state[VK_SHIFT] = state[VK_LSHIFT] = 0x80;
   if (key.ctrl) state[VK_CONTROL] = state[VK_LCONTROL] = 0x80;
+  if (key.alt) state[VK_MENU] = state[VK_LMENU] = 0x80;
+  if (key.win) state[key.win] = 0x80;
   const auto install_script_state = [&] {
     BYTE observed[256]{};
     if (!SetKeyboardState(state) || !GetKeyboardState(observed) ||
@@ -1384,6 +1398,75 @@ HRESULT SetKeyboardOpen(ITfThreadMgr* thread_mgr, TfClientId client_id,
 #include "inline_context_alias.h"
 #include "../src/state_mirror.h"
 
+std::string MethodTestRequest(const char* request) {
+  wchar_t name[512]{};
+  GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", name, _countof(name));
+  if (!name[0] || std::wstring(name) == L"\\\\.\\pipe\\ddskk-ime-v1") std::exit(1);
+  HANDLE pipe = INVALID_HANDLE_VALUE;
+  const ULONGLONG deadline = GetTickCount64() + 10000;
+  while (pipe == INVALID_HANDLE_VALUE && GetTickCount64() < deadline) {
+    pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) PumpMessages(20);
+  }
+  if (pipe == INVALID_HANDLE_VALUE) std::exit(1);
+  DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT, written = 0, count = 0;
+  if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) std::exit(1);
+  const std::string line = std::string(request) + "\n";
+  if (!WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &written, nullptr)) std::exit(1);
+  char buffer[8192]{};
+  while (GetTickCount64() < deadline) {
+    if (ReadFile(pipe, buffer, sizeof(buffer)-1, &count, nullptr) && count) break;
+    if (GetLastError() != ERROR_NO_DATA) std::exit(1);
+    PumpMessages(20);
+  }
+  CloseHandle(pipe);
+  std::string reply(buffer, count);
+  while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) reply.pop_back();
+  return reply;
+}
+
+void SwitchTestMethod(const std::wstring& token) {
+  wchar_t path[1024]{};
+  GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", path, _countof(path));
+  if (!std::wstring(path).starts_with(L"Software\\NativeIME-test-")) std::exit(1);
+  const std::string old = MethodTestRequest("DIAG CHILD-PID");
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) std::exit(1);
+  auto write = [](HKEY target, const wchar_t* name, const std::wstring& value) {
+    if (RegSetValueExW(target, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                      static_cast<DWORD>((value.size()+1)*sizeof(wchar_t))) != ERROR_SUCCESS) std::exit(1);
+  };
+  std::wstring method;
+  if (token == L"METHODSTAGE") {
+    wchar_t stage[32768]{}, selected[256]{};
+    GetEnvironmentVariableW(L"NATIVEIME_TEST_METHOD_STAGE", stage, _countof(stage));
+    DWORD bytes = sizeof(selected);
+    if (!stage[0] || RegQueryValueExW(key, L"InputMethod", nullptr, nullptr,
+        reinterpret_cast<BYTE*>(selected), &bytes) != ERROR_SUCCESS) std::exit(1);
+    method = selected;
+    HKEY scoped = nullptr;
+    const std::wstring subkey = std::wstring(path) + L"\\Engines\\quail";
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                       nullptr, &scoped, nullptr) != ERROR_SUCCESS) std::exit(1);
+    write(scoped, L"Repository", stage);
+    write(scoped, L"EngineExecutable", std::wstring(stage) + L"\\runtime\\nelisp.exe");
+    RegCloseKey(scoped);
+  } else { method = token.substr(7); write(key, L"InputMethod", method); }
+  static unsigned generation = 0;
+  write(key, L"InputMethodGeneration", std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++generation));
+  RegCloseKey(key);
+  const std::string expected = "METHOD " + std::string(method.begin(), method.end());
+  const ULONGLONG deadline = GetTickCount64() + 60000;
+  while (GetTickCount64() < deadline) {
+    if (MethodTestRequest("METHOD CURRENT") == expected && MethodTestRequest("DIAG CHILD-PID") != old) {
+      std::printf("METHOD_PUBLISHED %s\n", expected.c_str());
+      return;
+    }
+    PumpMessages(100);
+  }
+  std::fprintf(stderr, "Input method publication timed out\n"); std::exit(1);
+}
+
 void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
                ITfThreadMgr* thread_mgr, TfClientId client_id,
                ITfContext* const contexts[2], DocumentStore* const stores[2],
@@ -1598,6 +1681,8 @@ void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
       RegCloseKey(key);
       if (written != ERROR_SUCCESS) std::exit(1);
       std::printf(debug ? "SETTINGS_REFRESH debug=1\n" : "SETTINGS_REFRESH scale=90\n");
+    } else if (token.starts_with(L"METHOD:") || token == L"METHODSTAGE") {
+      SwitchTestMethod(token);
     } else if (token.starts_with(L"ENGINE:")) {
       wchar_t path[1024]{};
       GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", path, _countof(path));
@@ -1667,6 +1752,16 @@ void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
       stores[active]->DenyNextWrite();
     } else if (token == L"APPCLEAR") {
       stores[active]->ApplicationClear();
+    } else if (token == L"APPENDCOMPOSITION") {
+      ITfContextOwnerCompositionServices* services = nullptr;
+      HRESULT hr = contexts[active]->QueryInterface(
+          IID_ITfContextOwnerCompositionServices,
+          reinterpret_cast<void**>(&services));
+      if (SUCCEEDED(hr)) {
+        hr = services->TerminateComposition(nullptr);
+        services->Release();
+      }
+      PrintHr("ApplicationEndComposition", hr);
     } else if (token == L"CTX1" || token == L"CTX2") {
       active = token == L"CTX1" ? 0 : 1;
       const HRESULT hr = thread_mgr->SetFocus(documents[active]);
@@ -1759,6 +1854,19 @@ int wmain(int argc, wchar_t** argv) {
     return 2;
   }
   SetConsoleOutputCP(CP_UTF8);
+  wchar_t metadata_test[16]{};
+  GetEnvironmentVariableW(L"NATIVEIME_TEST_METADATA_TRACE", metadata_test, _countof(metadata_test));
+  const auto arm_metadata_trace = [&]() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, private_key, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+      const DWORD pid = GetCurrentProcessId();
+      const ULONGLONG until = GetTickCount64() + 30000;
+      RegSetValueExW(key, L"MetadataTracePid", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&pid), sizeof(pid));
+      RegSetValueExW(key, L"MetadataTraceUntil", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&until), sizeof(until));
+      RegCloseKey(key);
+    }
+  };
+  if (wcscmp(metadata_test, L"1") == 0) arm_metadata_trace();
   // Join every argument: callers (notably PowerShell's Start-Process) may
   // deliver the space-separated script as one argv entry per token.
   std::wstring script;
@@ -1972,6 +2080,13 @@ int wmain(int argc, wchar_t** argv) {
       if (FAILED(hr)) break;
     } else {
       std::printf("KEY_ROUTE direct=key_sink\n");
+    }
+    if (wcscmp(metadata_test, L"after") == 0) {
+      // Exercise real watcher/message dispatch after the dormant service is active.
+      PumpMessages(500);
+      arm_metadata_trace();
+      PumpMessages(1500);
+      std::printf("METADATA_AFTER_ACTIVATE armed=1 pumped_ms=2000\n");
     }
     std::fflush(stdout);
     if (!script.empty()) {

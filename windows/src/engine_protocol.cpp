@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "engine_protocol.h"
+#include "background_dispatcher.h"
 
 #include <charconv>
 #include <sstream>
@@ -202,6 +203,60 @@ std::optional<EngineState> ParseStateResponse(const std::string& line) {
       return std::nullopt;
   }
   return state;
+}
+
+std::string EncodePollRequest() { return "POLL\n"; }
+std::string EncodePublishRequest(uint64_t token) {
+  return token ? "PUBLISH " + std::to_string(token) + "\n" : std::string{};
+}
+std::string EncodeDiscardRequest(uint64_t token) {
+  return token ? "DISCARD " + std::to_string(token) + "\n" : std::string{};
+}
+
+namespace {
+// Strict canonical decimal: 1..20 digits, no sign/space/leading zero, fits uint64.
+bool ParseStrictUint64(const std::string& text, uint64_t* value) {
+  if (text.empty() || text.size() > 20 || (text.size() > 1 && text[0] == '0')) return false;
+  for (char c : text)
+    if (c < '0' || c > '9') return false;
+  const auto result = std::from_chars(text.data(), text.data() + text.size(), *value);
+  return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+}
+}  // namespace
+
+// Canonical producer form: the normal STATE line followed by lowercase keyed
+// `proposal=N` and `pending=0|1` tokens (POLL only). Keys appear at most once
+// each; any other `key=value` tail token is a protocol error. PUBLISH/DISCARD
+// replies are plain STATE lines (has_proposal/has_pending stay false).
+std::optional<BackgroundReply> ParseBackgroundStateResponse(const std::string& line) {
+  BackgroundReply reply;
+  std::string state_line = line;
+  while (!state_line.empty() && (state_line.back() == '\n' || state_line.back() == '\r' ||
+                                 state_line.back() == ' '))
+    state_line.pop_back();
+  for (;;) {
+    const size_t space = state_line.rfind(' ');
+    if (space == std::string::npos) break;
+    const std::string token = state_line.substr(space + 1);
+    const size_t equals = token.find('=');
+    if (equals == std::string::npos) break;
+    const std::string key = token.substr(0, equals), value = token.substr(equals + 1);
+    if (key == "proposal") {
+      if (reply.has_proposal || !ParseStrictUint64(value, &reply.proposal)) return std::nullopt;
+      reply.has_proposal = true;
+    } else if (key == "pending") {
+      if (reply.has_pending || (value != "0" && value != "1")) return std::nullopt;
+      reply.has_pending = true;
+      reply.pending = value == "1";
+    } else {
+      return std::nullopt;
+    }
+    state_line.erase(space);
+  }
+  reply.state = ParseStateResponse(state_line);
+  if (!reply.state) return std::nullopt;
+  reply.ok = true;
+  return reply;
 }
 
 bool DeriveKanaMode(const EngineState& state) { return state.mode != L"latin"; }

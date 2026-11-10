@@ -2,6 +2,8 @@
 #include "local_conversion.h"
 #include "engine_client.h"
 #include "state_mirror.h"
+#include "state_mirror_notify.h"
+#include "registry_settings.h"
 #include <cstring>
 #include <bcrypt.h>
 #include <algorithm>
@@ -11,6 +13,7 @@
 
 namespace ddskk::local {
 struct MirrorMapping {
+  NativeStateMirrorNotifier notifier{NativeImeRegistryKey()};
   HANDLE map = nullptr, owner_map = nullptr, writer = nullptr;
   NativeStateMirror* view = nullptr;
   NativeStateOwner* owner = nullptr;
@@ -63,7 +66,8 @@ void Store::Start() {
     worker_.join(); // OS thread already ended; this cannot wait for I/O.
   }
   if (server_worker_.joinable() && WaitForSingleObject(server_worker_.native_handle(), 0) != WAIT_OBJECT_0) {
-    stopping_ = true; wake_.notify_all(); return; // Restart after I/O has unwound, never join on input.
+    stopping_ = true; wake_.notify_all(); if (server_wake_) SetEvent(server_wake_);
+    return; // Restart after I/O has unwound, never join on input.
   }
   if (client_.empty()) {
     client_ = Identity();
@@ -74,8 +78,10 @@ void Store::Start() {
     const auto captured = Capture();
     restart_pending_.assign(captured.pending.begin(), captured.pending.end());
   }
-  stopping_ = true; wake_.notify_all();
+  stopping_ = true; wake_.notify_all(); if (server_wake_) SetEvent(server_wake_);
   if (server_worker_.joinable()) server_worker_.join();
+  if (!server_wake_) server_wake_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!server_wake_) throw std::runtime_error("server worker event");
   stopping_ = false;
   server_worker_ = std::thread([this] { RunServer(); });
   worker_ = std::thread([this] { Run(); });
@@ -84,7 +90,7 @@ bool Store::PrepareHandoff() {
   if (!worker_.joinable()) return true;
   if (WaitForSingleObject(worker_.native_handle(), 0) == WAIT_OBJECT_0 &&
       persisted_.load() != written_.load()) Start();
-  stopping_ = true; wake_.notify_all();
+  stopping_ = true; wake_.notify_all(); if (server_wake_) SetEvent(server_wake_);
   return (!server_worker_.joinable() || WaitForSingleObject(server_worker_.native_handle(), 0) == WAIT_OBJECT_0) &&
          WaitForSingleObject(worker_.native_handle(), 0) == WAIT_OBJECT_0 &&
          persisted_.load() == written_.load();
@@ -92,6 +98,7 @@ bool Store::PrepareHandoff() {
 void Store::Stop() {
   stopping_ = true;
   wake_.notify_all();
+  if (server_wake_) SetEvent(server_wake_);
   if (worker_.joinable()) worker_.join();
   if (server_worker_.joinable()) server_worker_.join();
 }
@@ -175,8 +182,11 @@ bool Store::PublishState(const EngineState& state, bool claim) {
   if (!TryOwnStateMirror(mapped->view, &sequence, mapped->writer)) return false;
   if (mapped->owner->requested_owner != mirror_cookie_) { ReleaseStateMirror(mapped->view, sequence, mapped->writer); return true; }
   mapped->owner->local_owner = owner;
+  const bool changed = std::memcmp(mapped->view->line, line.data(), line.size()) != 0 ||
+      mapped->view->line[line.size()] != '\0';
   memcpy(mapped->view->line, line.c_str(), line.size() + 1);
   ReleaseStateMirror(mapped->view, sequence, mapped->writer);
+  if (changed) mapped->notifier.Notify();
   return true;
 }
 void Store::ReleaseState() {
@@ -222,11 +232,24 @@ void Store::RequestServer(std::wstring reading, std::wstring okuri) {
   auto previous = server_request_.load();
   if (previous && previous->reading == reading && previous->okuri == okuri) return;
   server_reply_.store(nullptr);
-  server_request_.store(std::make_shared<ServerReply>(ServerReply{std::move(reading), std::move(okuri)}));
+  auto query = std::make_shared<ServerReply>();
+  query->reading = std::move(reading); query->okuri = std::move(okuri);
+  query->generation = ++server_generation_;
+  server_request_.store(std::move(query));
+  if (server_wake_) SetEvent(server_wake_);
   wake_.notify_all();
 }
 void Store::CancelServer() {
+  ++server_generation_;
   server_request_.store(nullptr); server_reply_.store(nullptr); wake_.notify_all();
+  if (server_wake_) SetEvent(server_wake_);
+}
+void Store::SetServerNotification(HWND window, UINT message) {
+  server_notification_.store(std::make_shared<ServerNotification>(ServerNotification{window, message}));
+}
+bool Store::IsServerNotification(WPARAM generation, LPARAM cookie) const {
+  return cookie == mirror_cookie_ && static_cast<uint64_t>(generation) == server_generation_.load() &&
+      server_request_.load() != nullptr;
 }
 std::shared_ptr<const ServerReply> Store::Server(std::wstring_view reading, std::wstring_view okuri) const {
   auto reply = server_reply_.load();
@@ -235,9 +258,19 @@ std::shared_ptr<const ServerReply> Store::Server(std::wstring_view reading, std:
 void Store::RunServer() {
   wchar_t value[256]{}; DWORD n = GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", value, 256);
   const std::wstring pipe = n && n < 256 ? value : LR"(\\.\pipe\ddskk-ime-v1)";
+  bool legacy = false;
   while (!stopping_) {
+    ResetEvent(server_wake_);
+    if (stopping_) break;
     auto query = server_request_.load();
+    const auto wait_started = GetTickCount64();
+    DWORD retry = INFINITE;
     if (query) {
+      const auto existing = server_reply_.load();
+      if (existing && existing->generation == query->generation && existing->ready) {
+        WaitForSingleObject(server_wake_, INFINITE); continue;
+      }
+      retry = 50; // Connection failure / legacy-host compatibility only.
       HANDLE file = CreateFileW(pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
       if (file != INVALID_HANDLE_VALUE) {
         DWORD mode = PIPE_READMODE_MESSAGE; SetNamedPipeHandleState(file, &mode, nullptr, nullptr);
@@ -246,16 +279,19 @@ void Store::RunServer() {
           OVERLAPPED operation{}; operation.hEvent = event; ResetEvent(event);
           BOOL ok = write ? WriteFile(file, bytes, size, &count, &operation) : ReadFile(file, bytes, size, &count, &operation);
           if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(event, 100) == WAIT_OBJECT_0) ok = GetOverlappedResult(file, &operation, &count, FALSE);
+            HANDLE events[] = {event, server_wake_};
+            if (WaitForMultipleObjects(2, events, FALSE, write || legacy ? 100 : 1650) == WAIT_OBJECT_0)
+              ok = GetOverlappedResult(file, &operation, &count, FALSE);
             else { CancelIoEx(file, &operation); GetOverlappedResult(file, &operation, &count, TRUE); }
           }
           return ok != FALSE;
         };
-        std::string request = "LOCAL SERVER " + ScalarHex(query->reading) + " " + (query->okuri.empty() ? "-" : ScalarHex(query->okuri));
+        std::string request = std::string(legacy ? "LOCAL SERVER " : "LOCAL SERVER-WAIT ") + ScalarHex(query->reading) + " " + (query->okuri.empty() ? "-" : ScalarHex(query->okuri));
         std::array<char, 65536 + 16> bytes{}; DWORD count = 0;
         if (event && transfer(true, request.data(), static_cast<DWORD>(request.size()), count) && count == request.size() &&
             transfer(false, bytes.data(), static_cast<DWORD>(bytes.size()), count)) {
           std::string_view response(bytes.data(), count);
+          if (!legacy && (response == "ERR REQUEST" || response == "ERR LOCAL")) { legacy = true; retry = 0; }
           if (response.starts_with("SERVER ")) {
             response.remove_prefix(7); auto result = std::make_shared<ServerReply>(*query);
             result->ready = response != "PENDING";
@@ -265,14 +301,26 @@ void Store::RunServer() {
                   CertifyEntry(query->reading, query->okuri, "", response.substr(1), 3);
               if (result->supported) result->candidates = std::move(parsed.candidates);
             }
-            if (server_request_.load() == query) server_reply_.store(std::move(result));
+            if (server_request_.load() == query) {
+              const bool ready = result->ready;
+              server_reply_.store(std::move(result));
+              if (ready) {
+                if (auto destination = server_notification_.load())
+                  PostMessageW(destination->window, destination->message,
+                      static_cast<WPARAM>(query->generation), static_cast<LPARAM>(mirror_cookie_));
+                retry = INFINITE;
+              } else if (!legacy) {
+                // A saturated host may reject a wait immediately. Back off
+                // that response instead of spinning fresh pipe connections.
+                retry = GetTickCount64() - wait_started < 1000 ? 50 : 0;
+              }
+            }
           }
         }
         if (event) CloseHandle(event); CloseHandle(file);
       }
     }
-    std::unique_lock lock(wait_mutex_);
-    wake_.wait_for(lock, std::chrono::milliseconds(50), [&] { return stopping_.load() || server_request_.load() != query; });
+    if (!stopping_ && server_request_.load() == query) WaitForSingleObject(server_wake_, retry);
   }
 }
 void Store::Run() {

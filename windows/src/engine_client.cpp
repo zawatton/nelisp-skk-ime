@@ -14,6 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "engine_client.h"
+#include "local_index.h"
 
 #include <algorithm>
 #include <array>
@@ -180,10 +181,51 @@ HRESULT EngineClient::RestoreCoreSession(const char* session, bool resync, HANDL
 
 
 std::optional<std::string> EngineClient::Transact(const std::string& request,
-                                                  DWORD timeout_ms) {
+                                                  DWORD timeout_ms,
+                                                  const std::wstring& dictionary_reading) {
   std::lock_guard<std::recursive_mutex> transaction_lock(transaction_mutex_);
+  const auto deadline = GetTickCount64() + timeout_ms;
+  const auto remaining = [&]() -> DWORD {
+    const auto now = GetTickCount64();
+    return now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+  };
+  std::string reading_hex;
+  if (local::LocalReading(dictionary_reading)) {
+    constexpr char digits[] = "0123456789abcdef";
+    for (size_t n = 0; n < dictionary_reading.size(); ++n) {
+      uint32_t scalar = dictionary_reading[n];
+      if (IS_HIGH_SURROGATE(scalar) && n + 1 < dictionary_reading.size() &&
+          IS_LOW_SURROGATE(dictionary_reading[n + 1])) {
+        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (dictionary_reading[++n] - 0xdc00);
+      } else if (IS_HIGH_SURROGATE(scalar) || IS_LOW_SURROGATE(scalar)) {
+        reading_hex.clear(); break;
+      }
+      for (int shift = 20; shift >= 0; shift -= 4) reading_hex += digits[(scalar >> shift) & 15];
+    }
+  }
+  bool prepared_response = false;
+  const auto send = [&](const std::string& wire, bool prepare = false) -> std::optional<std::string> {
+    prepared_response = false;
+    if (!remaining()) return std::nullopt;
+    // A wrapper owns one request only. Keep recovery history unwrapped and
+    // wrap the actual conversion again after an explicit session-loss reply.
+    const std::string envelope = "DICTIONARY-PREPARE " + reading_hex + " " + wire;
+    if (!prepare || reading_hex.empty() || envelope.size() > 8192)
+      return RawTransact(wire, remaining());
+    auto reply = RawTransact(envelope, remaining());
+    constexpr std::string_view prefix = "DICTIONARY-REPLY ";
+    if (reply && reply->starts_with(prefix)) {
+      prepared_response = true;
+      return reply->substr(prefix.size());
+    }
+    // Accepted wrappers always wrap even errors. Only this unwrapped reply
+    // proves an old host rejected the envelope without dispatching its body.
+    if (reply && *reply == "ERR REQUEST" && remaining()) return RawTransact(wire, remaining());
+    if (reply) { Disconnect(); needs_resync_ = true; }
+    return std::nullopt;
+  };
   last_response_.clear();
-  if (!Connect(timeout_ms)) {
+  if (!remaining() || !Connect(remaining())) {
     needs_resync_ = true;
     if (connection_failure_) connection_failure_();
     return std::nullopt;
@@ -199,9 +241,12 @@ std::optional<std::string> EngineClient::Transact(const std::string& request,
     // is confirmed to have gone through -- if it fails too, RawTransact()
     // has already disconnected us again and the flag stays set for the
     // next attempt.
-    if (!sessions_checked_ && !OpenPersistentSession(timeout_ms)) return std::nullopt;
-    const auto reset = RawTransact(SessionRequest("RESET"), timeout_ms);
-    if (!reset || !ParseStateResponse(*reset)) return std::nullopt;
+    if (!sessions_checked_ && (!remaining() || !OpenPersistentSession(remaining()))) return std::nullopt;
+    const auto reset = send(SessionRequest("RESET"));
+    if (!reset || !ParseStateResponse(*reset)) {
+      RecordConversionPreflightFailure(2, reset);
+      return std::nullopt;
+    }
     if (!abandon_context_.exchange(false) && recovery_safe_) {
       for (auto previous : recovery_requests_) {
         if (!sessions_v2_) {
@@ -209,18 +254,24 @@ std::optional<std::string> EngineClient::Transact(const std::string& request,
           else if (previous.starts_with("CONVERT-LIVE 2 ")) previous.replace(0, 15, "CONTROL CONVERT-KEYS ");
           else if (previous.starts_with("SPACE 2")) previous = "CONTROL CONVERT";
         }
-        const auto restored = RawTransact(SessionRequest(sessions_v2_ ? "V2 " + previous : previous), timeout_ms);
-        if (!restored || !ParseStateResponse(*restored)) return std::nullopt;
+        const auto restored = send(SessionRequest(sessions_v2_ ? "V2 " + previous : previous));
+        if (!restored || !ParseStateResponse(*restored)) {
+          RecordConversionPreflightFailure(3, restored);
+          return std::nullopt;
+        }
       }
     } else { recovery_requests_.clear(); }
     needs_resync_ = false;
   }
   const bool editing = request.starts_with("KEY ") || request.starts_with("CONTROL ") ||
+      request.starts_with("SELECT-CANDIDATE ") ||
       request.starts_with("PREPARE 2 ") || request.starts_with("CONVERT-LIVE 2 ") ||
       request.starts_with("RESET") || request.starts_with("SPACE 2");
-  auto response = RawTransact(SessionRequest(sessions_v2_ && editing ? "V2 " + request : request), timeout_ms);
+  auto response = send(SessionRequest(sessions_v2_ && editing ? "V2 " + request : request), true);
+  if (request.starts_with("CONVERT-LIVE 2 ") || request.starts_with("CONTROL CONVERT-KEYS ") || request == "SPACE 2")
+    RecordConversionReply(response);
   if (response && *response == "ERR SESSION LOST") {
-    if (!OpenPersistentSession(timeout_ms)) return std::nullopt;
+    if (!remaining() || !OpenPersistentSession(remaining())) return std::nullopt;
     // Only uncommitted requests are retained. Never repeat an acknowledged
     // commit or learning operation when an engine/session disappears.
     const bool full_reading = request.starts_with("PREPARE 2 ") ||
@@ -231,16 +282,22 @@ std::optional<std::string> EngineClient::Transact(const std::string& request,
     }
     if (!full_reading) {
       for (const auto& previous : recovery_requests_) {
-        const auto restored = RawTransact(SessionRequest("V2 " + previous), timeout_ms);
+        const auto restored = send(SessionRequest("V2 " + previous));
         if (!restored || !ParseStateResponse(*restored)) return std::nullopt;
       }
     }
-    response = RawTransact(SessionRequest("V2 " + request), timeout_ms);
+    response = send(SessionRequest("V2 " + request), true);
+    RecordConversionReply(response);
   }
-  if (response && *response == "ERR REQUEST" && sessions_v2_) {
+  if (response && *response == "ERR REQUEST" && sessions_v2_ && !prepared_response &&
+      !request.starts_with("SELECT-CANDIDATE ")) {
     // An old engine can be published behind an existing pipe during hot swap.
     // Version 1 does not understand V2; use the complete reading fallback.
     sessions_v2_ = false;
+    if (conversion_diagnostic_active_) {
+      conversion_diagnostic_.fetch_or(1u << 17);
+      SetConversionFamily(1);
+    }
     if (!recovery_safe_ && !request.starts_with("PREPARE 2 ") && !request.starts_with("CONVERT-LIVE 2 ")) {
       MarkNeedsResync(); return std::nullopt;
     }
@@ -250,17 +307,18 @@ std::optional<std::string> EngineClient::Transact(const std::string& request,
     else if (fallback.starts_with("PREPARE 2 "))
       fallback.replace(0, 10, "CONTROL SYNC-KEYS ");
     if (!request.starts_with("PREPARE 2 ") && !request.starts_with("CONVERT-LIVE 2 ")) {
-      const auto reset = RawTransact(SessionRequest("RESET"), timeout_ms);
+      const auto reset = send(SessionRequest("RESET"));
       if (!reset || !ParseStateResponse(*reset)) return std::nullopt;
       for (auto previous : recovery_requests_) {
         if (previous.starts_with("PREPARE 2 ")) previous.replace(0, 10, "CONTROL SYNC-KEYS ");
         else if (previous.starts_with("CONVERT-LIVE 2 ")) previous.replace(0, 15, "CONTROL CONVERT-KEYS ");
           else if (previous.starts_with("SPACE 2")) previous = "CONTROL CONVERT";
-        const auto restored = RawTransact(SessionRequest(previous), timeout_ms);
+        const auto restored = send(SessionRequest(previous));
         if (!restored || !ParseStateResponse(*restored)) return std::nullopt;
       }
     }
-    response = RawTransact(SessionRequest(fallback), timeout_ms);
+    response = send(SessionRequest(fallback), true);
+    RecordConversionReply(response);
     recovery_requests_.clear();
   }
   if (response && editing && sessions_v2_) {
@@ -296,6 +354,10 @@ std::optional<std::string> EngineClient::RawTransact(const std::string& request,
   const HANDLE pipe = pipe_.load(std::memory_order_acquire);
   if (pipe == INVALID_HANDLE_VALUE) return std::nullopt;
   const auto started = GetTickCount64();
+  const auto remaining = [&]() -> DWORD {
+    const auto elapsed = GetTickCount64() - started;
+    return elapsed < timeout_ms ? static_cast<DWORD>(timeout_ms - elapsed) : 0;
+  };
   OVERLAPPED overlapped{};
   overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (overlapped.hEvent == nullptr) return std::nullopt;
@@ -338,7 +400,7 @@ std::optional<std::string> EngineClient::RawTransact(const std::string& request,
   // Whether WriteFile completed synchronously or is still pending, the
   // event is signaled on completion either way, so waiting here is safe
   // (and returns immediately in the synchronous case).
-  const DWORD write_wait = WaitForSingleObject(overlapped.hEvent, timeout_ms);
+  const DWORD write_wait = WaitForSingleObject(overlapped.hEvent, remaining());
   if (write_wait != WAIT_OBJECT_0 ||
       !GetOverlappedResult(pipe, &overlapped, &written, FALSE) ||
       written != request.size()) {
@@ -354,15 +416,19 @@ std::optional<std::string> EngineClient::RawTransact(const std::string& request,
   }
 
   ResetEvent(overlapped.hEvent);
-  std::array<char, 65536> response{};
+  // Preserve the existing 64 KiB inner-response capacity when a host adds
+  // the bounded acknowledgement prefix. No candidate/source truncation.
+  std::array<char, 65536 + sizeof("DICTIONARY-REPLY ") - 1> response{};
+  const DWORD response_limit = request.starts_with("DICTIONARY-PREPARE ")
+      ? static_cast<DWORD>(response.size() - 1) : 65535;
   DWORD read = 0;
-  if (!ReadFile(pipe, response.data(), static_cast<DWORD>(response.size() - 1),
+  if (!ReadFile(pipe, response.data(), response_limit,
                &read, &overlapped) &&
       GetLastError() != ERROR_IO_PENDING) {
     fail_immediately();
     return std::nullopt;
   }
-  const DWORD read_wait = WaitForSingleObject(overlapped.hEvent, timeout_ms);
+  const DWORD read_wait = WaitForSingleObject(overlapped.hEvent, remaining());
   if (read_wait != WAIT_OBJECT_0 ||
       !GetOverlappedResult(pipe, &overlapped, &read, FALSE)) {
     const DWORD error = read_wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
@@ -388,16 +454,52 @@ std::optional<EngineState> EngineClient::SendKey(char32_t codepoint,
 }
 
 bool EngineClient::OpenPersistentSession(DWORD timeout_ms) {
-  if (!Connect(timeout_ms)) {
+  const auto started = GetTickCount64();
+  const auto remaining = [&]() -> DWORD {
+    const auto elapsed = GetTickCount64() - started;
+    return elapsed < timeout_ms ? static_cast<DWORD>(timeout_ms - elapsed) : 0;
+  };
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const auto budget = remaining();
+    if (!budget || !Connect(budget)) {
+      if (!attempt) RecordOpenNegotiation(7);
+      needs_resync_ = true;
+      if (connection_failure_) connection_failure_();
+      return false;
+    }
+    const auto read_budget = remaining();
+    if (!read_budget) {
+      if (!attempt) RecordOpenNegotiation(7);
+      return false;
+    }
+    const auto response = RawTransact(SessionRequest("OPEN 2"), read_budget);
+    const bool v2 = response && *response == "OK OPEN 2";
+    const bool legacy = response && *response == "ERR REQUEST";
+    if (!attempt) {
+      DWORD reason = 7;
+      if (v2) reason = 1;
+      else if (legacy) reason = 2;
+      else if (response && !response->empty()) {
+        const auto kind = ClassifyMetadataReply(*response, false, IsConnected());
+        reason = kind == MetadataReplyKind::state_malformed ? 4 :
+            kind == MetadataReplyKind::err_session_other || kind == MetadataReplyKind::err_session_keys ||
+            kind == MetadataReplyKind::err_session_lost || kind == MetadataReplyKind::err_session_not_prepared ? 3 :
+            response->starts_with("ERR") ? 5 : 6;
+      }
+      RecordOpenNegotiation(reason);
+    }
+    if (v2 || legacy) {
+      sessions_checked_ = true;
+      sessions_v2_ = v2;
+      return true;
+    }
+    // An ambiguous complete reply cannot authorize an editing request.
+    // Keep logical recovery policy, but discard that channel before one retry.
+    Disconnect();
     needs_resync_ = true;
-    if (connection_failure_) connection_failure_();
-    return false;
+    if (!response || response->empty()) return false;
   }
-  const auto response = RawTransact(SessionRequest("OPEN 2"), timeout_ms);
-  if (!response) return false;
-  sessions_checked_ = true;
-  sessions_v2_ = *response == "OK OPEN 2";
-  return true;
+  return false;
 }
 
 bool EngineClient::PrepareKeys(const std::u32string& keys, DWORD timeout_ms) {
@@ -413,16 +515,105 @@ bool EngineClient::PrepareKeys(const std::u32string& keys, DWORD timeout_ms) {
   return prepared;
 }
 
+EngineClient::MetadataReplyKind EngineClient::ClassifyMetadataReply(
+    std::string_view reply, bool state_valid, bool connected) {
+  if (state_valid) return MetadataReplyKind::state_valid;
+  if (reply.empty()) return connected ? MetadataReplyKind::none : MetadataReplyKind::disconnected_none;
+  const auto prefix = [&](std::string_view value) {
+    return reply.starts_with(value) && (reply.size() == value.size() || reply[value.size()] == ' ');
+  };
+  if (prefix("STATE")) return MetadataReplyKind::state_malformed;
+  if (prefix("ERR REQUEST")) return MetadataReplyKind::err_request;
+  if (prefix("ERR SESSION NOT PREPARED")) return MetadataReplyKind::err_session_not_prepared;
+  if (prefix("ERR SESSION LOST")) return MetadataReplyKind::err_session_lost;
+  if (prefix("ERR SESSION KEYS")) return MetadataReplyKind::err_session_keys;
+  if (prefix("ERR SESSION")) return MetadataReplyKind::err_session_other;
+  if (prefix("ERR DICTIONARY")) return MetadataReplyKind::err_dictionary;
+  if (prefix("ERR CONVERT-KEYS")) return MetadataReplyKind::err_convert_keys;
+  if (prefix("ERR CONVERT")) return MetadataReplyKind::err_convert;
+  if (prefix("ERR STATE")) return MetadataReplyKind::err_state;
+  if (prefix("ERR REGISTRATION")) return MetadataReplyKind::err_registration;
+  if (prefix("ERR LOCAL")) return MetadataReplyKind::err_local;
+  if (prefix("ERR")) return MetadataReplyKind::err_other;
+  return MetadataReplyKind::other;
+}
+
+const wchar_t* EngineClient::MetadataReplyLabel(MetadataReplyKind kind) {
+  switch (kind) {
+    case MetadataReplyKind::none: return L"none";
+    case MetadataReplyKind::disconnected_none: return L"disconnected-none";
+    case MetadataReplyKind::state_frame: return L"state-frame";
+    case MetadataReplyKind::state_malformed: return L"state-malformed";
+    case MetadataReplyKind::state_valid: return L"state-valid";
+    case MetadataReplyKind::err_request: return L"err-request";
+    case MetadataReplyKind::err_session_not_prepared: return L"err-session-not-prepared";
+    case MetadataReplyKind::err_session_lost: return L"err-session-lost";
+    case MetadataReplyKind::err_session_other: return L"err-session-other";
+    case MetadataReplyKind::err_dictionary: return L"err-dictionary";
+    case MetadataReplyKind::err_other: return L"err-other";
+    case MetadataReplyKind::err_convert: return L"err-convert";
+    case MetadataReplyKind::err_convert_keys: return L"err-convert-keys";
+    case MetadataReplyKind::err_state: return L"err-state";
+    case MetadataReplyKind::err_registration: return L"err-registration";
+    case MetadataReplyKind::err_local: return L"err-local";
+    case MetadataReplyKind::err_session_keys: return L"err-session-keys";
+    default: return L"other";
+  }
+}
+
+void EngineClient::RecordOpenNegotiation(DWORD reason) {
+  const DWORD marker = reason << 28;
+  open_negotiation_diagnostic_.store(marker);
+  if (conversion_diagnostic_active_)
+    conversion_diagnostic_.store((conversion_diagnostic_.load() & 0x0fffffffu) | marker);
+}
+
+void EngineClient::SetConversionFamily(DWORD family) {
+  auto word = conversion_diagnostic_.load();
+  if (!(word & 6u)) word |= family << 1;
+  conversion_diagnostic_.store((word & ~24u) | (family << 3));
+}
+
+void EngineClient::RecordConversionPreflightFailure(DWORD stage, const std::optional<std::string>& reply) {
+  if (!conversion_diagnostic_active_) return;
+  const auto kind = ClassifyMetadataReply(reply ? std::string_view(*reply) : std::string_view{}, false, IsConnected());
+  conversion_diagnostic_.fetch_or((stage << 18) | (static_cast<DWORD>(kind) << 20));
+}
+
+void EngineClient::RecordConversionReply(const std::optional<std::string>& reply) {
+  if (!conversion_diagnostic_active_) return;
+  const auto kind = reply && reply->starts_with("STATE ") ? MetadataReplyKind::state_frame :
+      ClassifyMetadataReply(reply ? std::string_view(*reply) : std::string_view{}, false, IsConnected());
+  auto word = conversion_diagnostic_.load();
+  if (!(word & (1u << 16))) word |= (1u << 16) | (static_cast<DWORD>(kind) << 8);
+  if (kind == MetadataReplyKind::err_session_lost) word |= 1u << 6;
+  if (kind == MetadataReplyKind::err_session_not_prepared) word |= 1u << 7;
+  conversion_diagnostic_.store(word);
+}
+
 std::optional<EngineState> EngineClient::ConvertKeys(
-    const std::u32string& keys, DWORD timeout_ms) {
+    const std::u32string& keys, DWORD timeout_ms, const std::wstring& dictionary_reading) {
   std::lock_guard<std::recursive_mutex> transaction_lock(transaction_mutex_);
+  conversion_diagnostic_.store(open_negotiation_diagnostic_.load());
+  conversion_diagnostic_active_ = true;
+  struct DiagnosticScope { bool& active; ~DiagnosticScope() { active = false; } } diagnostic_scope{conversion_diagnostic_active_};
+  const auto deadline = GetTickCount64() + timeout_ms;
+  const auto remaining = [&]() -> DWORD {
+    const auto now = GetTickCount64();
+    return now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+  };
   std::string request = EncodeConvertKeysRequest(keys);
   if (request.empty()) return std::nullopt;
-  if (!sessions_checked_ && !OpenPersistentSession(timeout_ms)) return std::nullopt;
+  if (!sessions_checked_ && (!remaining() || !OpenPersistentSession(remaining()))) return std::nullopt;
   if (sessions_v2_) request.replace(0, 21, "CONVERT-LIVE 2 ");
-  auto response = Transact(sessions_v2_ && !needs_resync_.load() && prepared_keys_ == keys
-      ? "SPACE 2" : request, timeout_ms);
-  if (response && *response == "ERR SESSION NOT PREPARED") response = Transact(request, timeout_ms);
+  const bool prepared = sessions_v2_ && !needs_resync_.load() && prepared_keys_ == keys;
+  SetConversionFamily(prepared ? 3 : sessions_v2_ ? 2 : 1);
+  auto response = Transact(prepared ? "SPACE 2" : request, remaining(), dictionary_reading);
+  if (response && *response == "ERR SESSION NOT PREPARED") {
+    conversion_diagnostic_.fetch_or(1u << 5);
+    SetConversionFamily(sessions_v2_ ? 2 : 1);
+    response = Transact(request, remaining(), dictionary_reading);
+  }
   prepared_keys_.clear();
   return response ? ParseStateResponse(*response) : std::nullopt;
 }
@@ -449,6 +640,39 @@ std::optional<EngineState> EngineClient::SendControl(EngineControl control,
                                                      DWORD timeout_ms) {
   const auto response = Transact(EncodeControlRequest(control), timeout_ms);
   return response ? ParseStateResponse(*response) : std::nullopt;
+}
+
+std::optional<EngineState> EngineClient::SelectCandidate(UINT index, int current,
+    size_t count, bool commit, DWORD timeout_ms, const std::function<bool()>& cancelled) {
+  if (index >= count || current < 0 || (cancelled && cancelled())) return std::nullopt;
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  const auto remaining = [&] {
+    const auto now = GetTickCount64();
+    return now < deadline ? static_cast<DWORD>(deadline - now) : DWORD{0};
+  };
+  const auto response = index > 255 ? std::optional<std::string>{"ERR REQUEST"} :
+      Transact("SELECT-CANDIDATE " + std::to_string(index) + (commit ? " COMMIT" : " SELECT"), timeout_ms);
+  if (!response) return std::nullopt;
+  if (*response != "ERR REQUEST") return ParseStateResponse(*response);
+  std::optional<EngineState> state;
+  for (size_t attempts = 0; current != static_cast<int>(index) && attempts < count; ++attempts) {
+    const auto budget = remaining();
+    if ((cancelled && cancelled()) || !budget) return std::nullopt;
+    const int previous = current;
+    state = SendControl(current < static_cast<int>(index) ? EngineControl::kConvert : EngineControl::kPrevious,
+        budget);
+    if (!state || state->candidate_index == previous || state->candidate_index < 0) return std::nullopt;
+    current = state->candidate_index;
+  }
+  if (current != static_cast<int>(index) || (cancelled && cancelled())) return std::nullopt;
+  if (commit) {
+    const auto budget = remaining();
+    if (!budget) return std::nullopt;
+    return SendControl(EngineControl::kCommit, budget);
+  }
+  // Same-index calls are normally elided by the service. Keep the fallback
+  // state authoritative for callers that explicitly request a refresh.
+  return state;
 }
 
 std::optional<std::vector<std::wstring>> EngineClient::PreviewCandidates(
@@ -568,4 +792,32 @@ bool EngineClient::ReloadEngine(DWORD timeout_ms) {
   return response && *response == "OK RELOADING";
 }
 
+}  // namespace ddskk
+
+namespace ddskk {
+BackgroundReply EngineClient::PollBackground(DWORD timeout_ms) {
+  const auto response = Transact(EncodePollRequest(), timeout_ms);
+  if (!response) return {};
+  auto parsed = ParseBackgroundStateResponse(*response);
+  // A POLL reply without both canonical keyed fields is a wire mismatch, not
+  // "nothing pending": surface it as a failure instead of stopping polls.
+  if (!parsed || !parsed->has_proposal || !parsed->has_pending) return {};
+  return std::move(*parsed);
+}
+
+BackgroundReply EngineClient::PublishProposal(uint64_t token, DWORD timeout_ms) {
+  const auto request = EncodePublishRequest(token);
+  if (request.empty()) return {};
+  const auto response = Transact(request, timeout_ms);
+  if (!response) return {};
+  auto parsed = ParseBackgroundStateResponse(*response);
+  return parsed ? std::move(*parsed) : BackgroundReply{};
+}
+
+bool EngineClient::DiscardProposal(uint64_t token, DWORD timeout_ms) {
+  const auto request = EncodeDiscardRequest(token);
+  if (request.empty()) return false;
+  const auto response = Transact(request, timeout_ms);
+  return response && ParseBackgroundStateResponse(*response).has_value();
+}
 }  // namespace ddskk

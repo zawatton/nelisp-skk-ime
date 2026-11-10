@@ -220,8 +220,8 @@ def main():
                   + 'u SETTLE8000 WAIT500')
     if args.case == 'emacs-registration-nested':
         script = ('WAIT2500 CTX2 a i SPACE WAIT3000 ENTER CTX1 '
-                  'P a p a p i SPACE SETTLE8000:REG1 t e A i SPACE WAIT500 ENTER SETTLE8000:RET '
-                  'P a p a p u SPACE SETTLE8000:REG2 t e K a K u WAIT500 ENTER SETTLE8000:OKURI '
+                  'P a p a p i SPACE SETTLE8000:REG1 t e A i SPACE WAIT500 SETTLE8000:DRAFT-AI MIRROR ENTER SETTLE8000:RET '
+                  'P a p a p u SPACE SETTLE8000:REG2 t e K a K u WAIT500 SETTLE8000:DRAFT-KAKU MIRROR ENTER SETTLE8000:OKURI '
                   'P a p a p e SPACE SETTLE8000:REG3 t e A i SPACE s u t o ENTER SETTLE8000:FOLLOW '
                   'P a p a p o SPACE SETTLE8000:REG4 t e K a K u s u t o ENTER SETTLE8000:OKURI-FOLLOW '
                   'P a p a p a SPACE SETTLE8000:FIRST SPACE SETTLE8000:REG5 '
@@ -407,7 +407,12 @@ def main():
         assert 'ENGINE_APPLY mode=provider-preview' not in host_text, 'Preview changed document state'
         verify_registration_document(host_text)
         rendered = (directory / 'emacs.log').read_text(encoding='utf-8')
-        assert 'て▼愛' in rendered and 'て▼書く' in rendered, rendered
+        assert 'ぱぱぴ' in rendered and 'ぱぱぷ' in rendered, rendered
+        assert 'て▼愛' not in rendered and 'て▼書く' not in rendered, 'Registration draft replaced the application reading'
+        mirrors = re.findall(r'^MIRROR stable=1 line=STATE registration (.*)$', host_text, re.MULTILINE)
+        for draft in ('て▼愛', 'て▼書く'):
+            encoded = ''.join(f'{ord(char):06x}' for char in draft)
+            assert any(encoded in mirror for mirror in mirrors), ('Provider/popup draft missing', draft)
         assert 'BUFFER_UNCHANGED=t' in rendered and emacs.returncode == 0
         assert 'COMPOSITION START' not in host_text, 'Nested conversion created document composition'
         debug = '\n'.join(f.read_text(encoding='utf-8') for f in artifacts.rglob('dll-debug.log'))

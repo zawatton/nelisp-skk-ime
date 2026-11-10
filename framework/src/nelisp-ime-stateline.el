@@ -27,6 +27,21 @@
 ;;   ENGINE SET <name>            -> OK ENGINE <name>
 ;;   QUIT                         -> OK BYE
 ;;
+;; Opt-in background profile (private host env NELISP_IME_BACKGROUND_POLL=1;
+;; any other value leaves these three verbs answering ERR REQUEST).  They are
+;; only valid inside a `SESSION <id> ...' scope (unscoped: ERR SCOPE):
+;;
+;;   POLL            -> STATE ... proposal=<uint> pending=<0|1>
+;;   PUBLISH <token> -> STATE ...      (token: 1..18 decimal digits)
+;;   DISCARD <token> -> STATE ...      (current state; idempotent)
+;;
+;; POLL calls `nelisp-ime-meltype-zenz-async-propose': the proposed state is
+;; reported but the visible session is NOT changed until PUBLISH, which
+;; calls `nelisp-ime-meltype-zenz-async-publish'.  proposal=0 means nothing
+;; to publish.  A bad token answers ERR TOKEN (PUBLISH also when the engine
+;; refuses the token as stale); without a background-enabled async adapter
+;; all three answer ERR UNSUPPORTED.  STATUS stays read-only.
+;;
 ;; A STATE line has eight space-separated fields and an optional ninth:
 ;;
 ;;   STATE <mode> <cursor> <composition-start> <hex-text> <hex-pending>
@@ -215,6 +230,101 @@ per `concat' argument."
         (nelisp-ime-feed nelisp-ime-stateline--session-id event))
       (nelisp-ime-stateline--feed '(:op :convert)))))
 
+(defconst nelisp-ime-stateline--feed-keys-limit 1024
+  "Maximum number of scalars one CONTROL FEED-KEYS batch may carry.")
+
+(defun nelisp-ime-stateline--scalar-p (code)
+  "Return non-nil when CODE is a Unicode scalar value other than NUL."
+  (and (>= code 1) (<= code #x10ffff)
+       (not (and (>= code #xd800) (<= code #xdfff)))))
+
+(defun nelisp-ime-stateline--parse-feed-keys (encoded)
+  "Return the :key events for ENCODED decimal scalars, or nil when invalid.
+
+ENCODED is a comma-separated list.  Empty items (including a trailing
+comma), non-decimal tokens, non-scalars and batches over
+`nelisp-ime-stateline--feed-keys-limit' are all invalid.  Nothing is fed
+here, so a rejected batch cannot have touched the session."
+  (let ((start 0)
+        (count (length encoded))
+        (size 0)
+        (events nil)
+        (done nil))
+    (setq done (= count 0))
+    (while (not done)
+      (let* ((separator (string-match "," encoded start))
+             (end (or separator count))
+             (part (substring encoded start end)))
+        (if (or (not (nelisp-ime-stateline--decimal-p part))
+                (> (length part) 7)
+                (>= size nelisp-ime-stateline--feed-keys-limit)
+                (not (nelisp-ime-stateline--scalar-p (string-to-number part))))
+            (setq events nil size -1 done t)
+          (setq events (cons (list :op :key
+                                   :key (char-to-string (string-to-number part)))
+                             events))
+          (setq size (1+ size))
+          (cond
+           ((null separator) (setq done t))
+           ;; A separator with nothing after it is an empty last item.
+           ((>= (1+ separator) count) (setq events nil size -1 done t))
+           (t (setq start (1+ separator)))))))
+    (and (> size 0) (nreverse events))))
+
+(defun nelisp-ime-stateline--batch-snapshot (snapshot commit)
+  "Return the wire snapshot for SNAPSHOT after a batch that committed COMMIT.
+
+Without a live tail (no preedit and no composition) this is SNAPSHOT with
+:commit COMMIT, which closes the composition as a lone commit does.  With a
+live tail the one-text-field wire carries COMMIT followed by the tail, and
+every offset into the tail moves right by the length of COMMIT: the
+cursor, a non-negative :composition-start (a tail without one starts at
+the prefix; native adapters read >0 as a settled prefix before the
+composition, as the registration editor already reports) and, because
+segment starts derive from the displayed text, the segment geometry.  The
+engine's own session is not touched; only this copy is rewritten."
+  (let* ((preedit (or (plist-get snapshot :preedit) ""))
+         (start (plist-get snapshot :composition-start))
+         (live (or (> (length preedit) 0) (and start (>= start 0)))))
+    (if (not live)
+        (plist-put (copy-sequence snapshot) :commit commit)
+      (let* ((prefix (length commit))
+             (wire (copy-sequence snapshot)))
+        (setq wire (plist-put wire :commit nil))
+        (setq wire (plist-put wire :preedit (concat commit preedit)))
+        (setq wire (plist-put wire :cursor
+                              (+ prefix (or (plist-get snapshot :cursor) 0))))
+        (plist-put wire :composition-start
+                   (+ prefix (if (and start (>= start 0)) start 0)))))))
+
+(defun nelisp-ime-stateline--feed-keys (encoded)
+  "Feed decimal scalars in ENCODED to the session as sequential :key events.
+
+The whole batch is validated first; an invalid one answers `ERR FEED-KEYS'
+without opening or touching the session.  There is no reset and no
+conversion: the keys extend whatever composition is live.  Every
+per-event :commit is kept in order and joined, since the one-text-field
+wire would otherwise lose all but the last; the remaining fields come
+from the last event's snapshot.  A live tail after the last commit is
+kept on the wire behind the joined commits (see
+`nelisp-ime-stateline--batch-snapshot')."
+  (let ((events (nelisp-ime-stateline--parse-feed-keys encoded)))
+    (if (null events)
+        "ERR FEED-KEYS"
+      (nelisp-ime-stateline--session)
+      (let ((snapshot nil)
+            (commit nil))
+        (dolist (event events)
+          (setq snapshot (nelisp-ime-feed nelisp-ime-stateline--session-id
+                                          event))
+          (let ((text (plist-get snapshot :commit)))
+            (when (and text (> (length text) 0))
+              (setq commit (concat (or commit "") text)))))
+        (nelisp-ime-stateline--line
+         (if commit
+             (nelisp-ime-stateline--batch-snapshot snapshot commit)
+           snapshot))))))
+
 (defun nelisp-ime-stateline--control (name)
   "Return the event plist for CONTROL NAME, or nil when unsupported."
   (cond
@@ -293,6 +403,64 @@ per `concat' argument."
                (list :op :select-candidate :index index))))))))
      (t (nelisp-ime-stateline--feed event)))))
 
+;;; Opt-in background profile -------------------------------------------
+
+(defvar nelisp-ime-stateline--scoped nil
+  "Non-nil while dispatching the request of a `SESSION <id> ...' scope.")
+
+(defun nelisp-ime-stateline--background-p ()
+  "Return non-nil when the private background profile is switched on."
+  (equal (getenv "NELISP_IME_BACKGROUND_POLL") "1"))
+
+(defun nelisp-ime-stateline--token (argument)
+  "Return ARGUMENT as a positive proposal token, or nil when malformed."
+  (and (nelisp-ime-stateline--decimal-p argument)
+       (<= (length argument) 18)
+       (let ((token (string-to-number argument)))
+         (and (> token 0) token))))
+
+(defun nelisp-ime-stateline--async-ready-p ()
+  "Return non-nil when the background async adapter can serve POLL."
+  (and (fboundp 'nelisp-ime-meltype-zenz-async-propose)
+       (fboundp 'nelisp-ime-meltype-zenz-async-publish)
+       (fboundp 'nelisp-ime-meltype-zenz-async-discard)
+       (fboundp 'nelisp-ime-meltype-zenz-async-status)
+       (plist-get (funcall 'nelisp-ime-meltype-zenz-async-status) :background)
+       t))
+
+(defun nelisp-ime-stateline--background (verb argument)
+  "Serve background VERB (\"POLL\", \"PUBLISH\", \"DISCARD\") with ARGUMENT."
+  (cond
+   ((not nelisp-ime-stateline--scoped) "ERR SCOPE")
+   ((not (nelisp-ime-stateline--async-ready-p)) "ERR UNSUPPORTED")
+   ((equal verb "POLL")
+    (nelisp-ime-stateline--session)
+    (let* ((result (funcall 'nelisp-ime-meltype-zenz-async-propose
+                            nelisp-ime-stateline--session-id))
+           (token (plist-get result :token)))
+      (if (not (and (integerp token) (>= token 0)))
+          "ERR INTERNAL"
+        (concat (nelisp-ime-stateline--line (plist-get result :state))
+                " proposal=" (number-to-string token)
+                " pending=" (if (plist-get result :pending) "1" "0")))))
+   (t
+    (let ((token (nelisp-ime-stateline--token argument)))
+      (cond
+       ((null token) "ERR TOKEN")
+       ((equal verb "PUBLISH")
+        (nelisp-ime-stateline--session)
+        (condition-case _err
+            (nelisp-ime-stateline--line
+             (funcall 'nelisp-ime-meltype-zenz-async-publish
+                      nelisp-ime-stateline--session-id token))
+          (error "ERR TOKEN")))
+       (t
+        (nelisp-ime-stateline--session)
+        (funcall 'nelisp-ime-meltype-zenz-async-discard
+                 nelisp-ime-stateline--session-id token)
+        (nelisp-ime-stateline--line
+         (nelisp-ime-session-status nelisp-ime-stateline--session-id))))))))
+
 ;;;###autoload
 (defun nelisp-ime-stateline--dispatch-1 (line)
   "Handle one protocol LINE and return the response line.
@@ -329,6 +497,14 @@ the application, which is preferable to leaving the user unable to type."
         (nelisp-ime-stateline--session)
         (nelisp-ime-stateline--line
          (nelisp-ime-session-status nelisp-ime-stateline--session-id)))
+       ((and (nelisp-ime-stateline--background-p) (equal line "POLL"))
+        (nelisp-ime-stateline--background "POLL" nil))
+       ((and (nelisp-ime-stateline--background-p) (> (length line) 8)
+             (equal (substring line 0 8) "PUBLISH "))
+        (nelisp-ime-stateline--background "PUBLISH" (substring line 8)))
+       ((and (nelisp-ime-stateline--background-p) (> (length line) 8)
+             (equal (substring line 0 8) "DISCARD "))
+        (nelisp-ime-stateline--background "DISCARD" (substring line 8)))
        ((equal line "GC")
         (nelisp-ime-maintain 'gc)
         "OK GC")
@@ -338,6 +514,11 @@ the application, which is preferable to leaving the user unable to type."
        ((and (> (length line) 21)
              (equal (substring line 0 21) "CONTROL CONVERT-KEYS "))
         (nelisp-ime-stateline--convert-keys (substring line 21)))
+       ((and (>= (length line) 17)
+             (equal (substring line 0 17) "CONTROL FEED-KEYS")
+             (or (= (length line) 17) (= (aref line 17) ?\s)))
+        (nelisp-ime-stateline--feed-keys
+         (if (= (length line) 17) "" (substring line 18))))
        ((and (> (length line) 8) (equal (substring line 0 8) "CONTROL "))
         (nelisp-ime-stateline--dispatch-control (substring line 8)))
        ((and (> (length line) 4) (equal (substring line 0 4) "KEY "))
@@ -388,7 +569,8 @@ the application, which is preferable to leaving the user unable to type."
                   (progn
                     (nelisp-ime-session-close session-id)
                     "OK CLOSED")
-                (let ((nelisp-ime-stateline--session-id session-id))
+                (let ((nelisp-ime-stateline--session-id session-id)
+                      (nelisp-ime-stateline--scoped t))
                   (nelisp-ime-stateline--dispatch-1 request)))))))
       (nelisp-ime-stateline--dispatch-1 line))))
 

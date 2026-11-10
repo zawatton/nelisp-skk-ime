@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.24)
+project(dictionary_preflight LANGUAGES CXX)
+add_executable(dictionary-preflight-client client.cpp ../../src/engine_client.cpp ../../src/engine_protocol.cpp)
+target_include_directories(dictionary-preflight-client PRIVATE ../../src)
+target_compile_features(dictionary-preflight-client PRIVATE cxx_std_20)
+target_compile_definitions(dictionary-preflight-client PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(dictionary-preflight-client PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(dictionary-preflight-client PRIVATE user32)

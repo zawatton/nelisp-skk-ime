@@ -17,6 +17,8 @@
 
 #include "core_abi.h"
 #include "engine_client.h"
+#include "background_engine_backend.h"
+#include "background_input.h"
 #include "realtime_frontend.h"
 #include "auto_pair.h"
 #include "candidate_ui.h"
@@ -29,7 +31,10 @@
 #include "local_conversion.h"
 
 #include <atomic>
+#include <array>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -98,7 +103,10 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   HRESULT RequestEdit(ITfContext* context, ITfEditSession* edit, HRESULT* result,
                       const wchar_t* path = L"engine", uint64_t sequence = 0);
   void StateSessionCreated() { ++pending_state_edits_; }
-  void StateSessionExecuted() { --pending_state_edits_; ScheduleConfirmationReplay(); }
+  void StateSessionExecuted() {
+    --pending_state_edits_; ScheduleConfirmationReplay();
+    if (!pending_state_edits_ && !provider_pending_.load()) StartQueuedCandidateAction();
+  }
   void ScheduleConfirmationReplay();
   void ResumeConfirmedKeys();
   void ConfirmationFinished(ITfContext* context, uint64_t generation, HRESULT result, ITfRange* end);
@@ -116,6 +124,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
     const auto saved = edit_trace_sequence_; edit_trace_sequence_ = sequence; return saved;
   }
   void FlushDebugLog();
+  void RefreshMetadataSettings();
+  void FlushMetadataLog();
   HRESULT SelectCandidate(UINT index) override;
   HRESULT FinalizeCandidate() override;
   HRESULT AbortCandidate() override;
@@ -129,6 +139,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   ModeIndicatorPalette CurrentModePalette() const override;
 
  private:
+  friend struct DisplayAttributeRegression;
+  friend struct CandidateActionRegression;
   ~TextService();
   void UnadviseKeySink();
   HRESULT AdviseOpenCloseCompartment();
@@ -191,6 +203,13 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   PublishedState last_publication_;
   void FollowSettings();
   void RefreshDebugSettings();
+  void QueueMetadataRefresh();
+  void MetadataTrace(const wchar_t* phase, uint64_t sequence, const wchar_t* path,
+                     HRESULT result = S_OK, DWORD flags = 0);
+  void MetadataControl(const wchar_t* phase, WPARAM key, bool control, bool shift,
+                       bool event_valid, int claimed, const wchar_t* branch = L"key",
+                       HRESULT result = S_OK);
+  DWORD MetadataStateFlags() const;
   void SettleIdleProviderState();
   void ReleaseFailedConfirmation();
   bool CommitNativeKatakana(ITfContext* context, bool replay = false);
@@ -233,6 +252,9 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   // otherwise, so this is safe to call unconditionally from hot paths.
   void DebugLog(const wchar_t* format, ...);
   struct ProviderResult;
+  enum class RegistrationLearningStatus { pending, completed, failed };
+  struct RegistrationLearningResult;
+  void ApplyRegistrationLearning(const RegistrationLearningResult& result);
   static LRESULT CALLBACK ProviderWindowProc(HWND window, UINT message,
                                               WPARAM wparam, LPARAM lparam);
   bool CreateProviderWindow();
@@ -240,7 +262,14 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   ULONGLONG provider_deadline_ = 0;
   bool BeginProviderConversion(const std::u32string& keys, bool registration = false, size_t skip = 0,
                                std::wstring preview_reading = {});
-  bool BeginProviderControl(ddskk::EngineControl control, bool apply_state = true);
+  bool BeginProviderControl(ddskk::EngineControl control, bool apply_state = true,
+                            int candidate_target = -1, bool candidate_action = false);
+  HRESULT QueueCandidateAction(int index, std::optional<ddskk::EngineControl> terminal = {});
+  bool StartQueuedCandidateAction();
+  bool candidate_action_pending_ = false;
+  bool candidate_terminal_pending_ = false;
+  int queued_candidate_index_ = -1;
+  std::optional<ddskk::EngineControl> queued_candidate_terminal_;
   bool BeginProviderKey(char32_t key, bool may_convert = false);
   void PrepareProviderReading();
   bool BeginProviderKeys(const std::u32string& keys, bool sync = false);
@@ -255,6 +284,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   HRESULT CommitLocal(ITfContext* context, bool confirmation = true);
   void ObserveRegistrationLearning(const ddskk::EngineState& state,
       const std::optional<ddskk::EngineState>& learning = std::nullopt);
+  void ObserveRegistrationLearning(const ddskk::EngineState& state,
+      const std::optional<ddskk::EngineState>& learning, bool learning_pending);
   void CancelLocalRetry();
   void ScheduleLocalRetry();
   void RetryLocalConversion();
@@ -302,6 +333,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   std::atomic<uint64_t> provider_sequence_{0};
   std::atomic<uint64_t> preparation_sequence_{0};
   std::atomic<bool> provider_pending_{false};
+  std::atomic<unsigned> registration_learning_pending_{0};
+  bool registration_learning_shutdown_ = false;
   // Retain a failed lookup's identity until cancellation or a new request,
   // so Ctrl+G restores its reading even after the worker has timed out.
   bool provider_conversion_active_ = false;
@@ -419,10 +452,38 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   bool debug_log_ = false;
   std::mutex debug_mutex_;
   std::string debug_lines_;
+  struct MetadataLine { char text[384]{}; DWORD size = 0; };
+  struct MetadataBuffer { std::array<MetadataLine, 512> lines; size_t count = 0; };
+  std::atomic<ULONGLONG> metadata_until_{0};
+  std::atomic<unsigned> metadata_dropped_{0};
+  std::mutex metadata_mutex_;
+  std::unique_ptr<MetadataBuffer> metadata_buffer_;
+  bool metadata_refresh_posted_ = false;
+  ULONGLONG metadata_heartbeat_ = 0;
   uint64_t key_sequence_ = 0;
   uint64_t edit_trace_sequence_ = 0;
   uint64_t edit_generation_ = 0;
   unsigned pending_state_edits_ = 0;
+
+  // Opt-in background input profile (NELISP_IME_BACKGROUND_POLL=1, private
+  // process only). Declared after engine_: the dispatcher worker uses it and is
+  // always stopped and joined first (StopBackground) before HWND/engine death.
+  class BackgroundSink;
+  void StartBackgroundIfRequested();
+  void StopBackground();
+  void DrainBackground();
+  void BackgroundBarrier(bool reset);
+  HRESULT BackgroundKeyDown(WPARAM wparam, bool ctrl, bool shift, bool have_state,
+                            const BYTE* state, const std::function<std::optional<char32_t>()>& codepoint,
+                            BOOL* eaten);
+  HRESULT BackgroundCandidateAction(std::optional<unsigned> select, ddskk::EngineControl control);
+  void BackgroundReport(const char* what, const ddskk::BackgroundEvent& event);
+  void BackgroundApplied(const ddskk::EngineState& state);
+  std::unique_ptr<ddskk::EngineClientBackend> background_backend_;
+  std::unique_ptr<BackgroundSink> background_sink_;
+  std::shared_ptr<std::atomic<bool>> background_post_pending_;
+  std::shared_ptr<ddskk::BackgroundInput> background_;
+  unsigned background_reports_ = 0;
   // Separate client fetches the rule export off the key thread. The shared
   // holder lets a module-leased worker finish after this service is gone.
   using RuleExport = std::vector<ddskk::RomajiRule>;

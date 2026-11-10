@@ -551,8 +551,16 @@ int main(int argc, char** argv) {
     }
     // Exercise the real core metadata worker over a private pipe, including
     // reply certification and shutdown. No registry or engine is involved.
-    for (bool unsafe : {false, true}) {
-      const auto server_name = std::wstring(LR"(\\.\pipe\NativeIME-test-sk1-core-)") + std::to_wstring(GetCurrentProcessId()) + (unsafe ? L"-unsafe" : L"-plain");
+    wchar_t previous_appdata[32768]{};
+    Check(GetEnvironmentVariableW(L"LOCALAPPDATA", previous_appdata, _countof(previous_appdata)) > 0, "private appdata present");
+    for (unsigned variant = 0; variant != 5; ++variant) {
+      // Earlier learning fixtures deliberately leave recoverable spools.
+      // Keep their metadata client from consuming this server-only pipe.
+      const auto worker_directory = root / ("server-worker-" + std::to_string(variant));
+      std::filesystem::create_directories(worker_directory);
+      SetEnvironmentVariableW(L"LOCALAPPDATA", worker_directory.c_str());
+      const bool unsafe = variant == 1;
+      const auto server_name = std::wstring(LR"(\\.\pipe\NativeIME-test-sk1-core-)") + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(variant);
       SetEnvironmentVariableW(L"DDSKK_PIPE_NAME", server_name.c_str());
       HANDLE server_pipe = CreateNamedPipeW(server_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
           PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 8192, 8192, 0, nullptr);
@@ -562,6 +570,10 @@ int main(int argc, char** argv) {
       const bool connected = ConnectNamedPipe(server_pipe, &connect) != FALSE;
       const auto connect_error = connected ? ERROR_SUCCESS : GetLastError();
       Store worker; worker.Start(); worker.RequestServer(L"kana");
+      HWND notification = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+      Check(notification != nullptr, "server dispatcher window created");
+      constexpr UINT ready_message = WM_APP + 101;
+      worker.SetServerNotification(notification, ready_message);
       Check(connected || connect_error == ERROR_PIPE_CONNECTED ||
           (connect_error == ERROR_IO_PENDING && WaitForSingleObject(event, 3000) == WAIT_OBJECT_0), "core server worker connects privately");
       const auto exchange = [&](bool write, void* data, DWORD size) {
@@ -574,15 +586,43 @@ int main(int argc, char** argv) {
         return ok ? count : 0;
       };
       char request[256]{}; const auto count = exchange(false, request, sizeof(request));
-      Check(std::string(request, count) == "LOCAL SERVER 00006b00006100006e000061 -", "core sends reading and okuri cache key");
+      Check(std::string(request, count) == "LOCAL SERVER-WAIT 00006b00006100006e000061 -", "core sends awaited reading and okuri cache key");
+      if (variant >= 2) {
+        std::string control = variant == 2 ? "ERR REQUEST" : variant == 3 ? "ERR LOCAL" : "SERVER PENDING";
+        Check(exchange(true, control.data(), static_cast<DWORD>(control.size())) == control.size(), "old host / saturated wait control delivered");
+        Check(FlushFileBuffers(server_pipe) != FALSE, "fixture control consumed before disconnect");
+        const auto pending_at = GetTickCount64();
+        DisconnectNamedPipe(server_pipe); ResetEvent(event);
+        OVERLAPPED again{}; again.hEvent = event;
+        const bool reconnected = ConnectNamedPipe(server_pipe, &again) != FALSE;
+        const auto error = reconnected ? ERROR_SUCCESS : GetLastError();
+        Check(reconnected || error == ERROR_PIPE_CONNECTED ||
+            (error == ERROR_IO_PENDING && WaitForSingleObject(event, 1000) == WAIT_OBJECT_0), "worker reconnects for bounded compatibility retry");
+        const auto retried = exchange(false, request, sizeof(request));
+        const std::string expected = variant == 4 ? "LOCAL SERVER-WAIT " : "LOCAL SERVER ";
+        if (std::string(request, retried) != expected + "00006b00006100006e000061 -")
+          std::cerr << "retry variant=" << variant << " count=" << retried << " request=" << std::string(request, retried) << '\n';
+        Check(std::string(request, retried) == expected + "00006b00006100006e000061 -", "unsupported wait uses legacy only and pending retains await capability");
+        if (variant == 4) Check(GetTickCount64() - pending_at >= 30, "immediate saturated PENDING backs off instead of spinning connections");
+      }
       std::string response = unsafe ? "SERVER 1/(concat a b)/" : "SERVER 1/extra/";
       Check(exchange(true, response.data(), static_cast<DWORD>(response.size())) == response.size(), "core fixture reply delivered");
       std::shared_ptr<const ServerReply> result;
       for (unsigned n = 0; n < 100; ++n) { result = worker.Server(L"kana"); if (result && result->ready) break; Sleep(10); }
+      MSG notification_message{};
+      for (unsigned n = 0; n != 100 && !PeekMessageW(&notification_message, notification, ready_message, ready_message, PM_NOREMOVE); ++n) Sleep(1);
+      Check(PeekMessageW(&notification_message, notification, ready_message, ready_message, PM_REMOVE) &&
+          worker.IsServerNotification(notification_message.wParam, notification_message.lParam), "completed worker posts generation-safe ready message without timer");
+      worker.CancelServer();
+      Check(!worker.IsServerNotification(notification_message.wParam, notification_message.lParam), "cancellation rejects queued completion");
+      worker.RequestServer(L"kana");
+      Check(!worker.IsServerNotification(notification_message.wParam, notification_message.lParam), "same-reading redefinition rejects older completion");
       worker.Stop(); CloseHandle(event); CloseHandle(server_pipe);
+      DestroyWindow(notification);
       Check(result && result->ready && result->supported == !unsafe &&
           (unsafe ? result->candidates.empty() : result->candidates == std::vector<std::wstring>{L"extra"}), "core certifies replies without evaluating expressions");
     }
+    SetEnvironmentVariableW(L"LOCALAPPDATA", previous_appdata);
     wchar_t oracle_path[1024]{};
     if (GetEnvironmentVariableW(L"SK1_STOCK_ORACLE", oracle_path, 1024)) {
       const auto oracle_dir = std::filesystem::path(oracle_path).parent_path();

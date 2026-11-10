@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "background_dispatcher.h"
 #include "engine_protocol.h"
 
 #include <atomic>
@@ -22,6 +23,7 @@
 #include <optional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <windows.h>
 
 namespace ddskk {
@@ -36,6 +38,15 @@ class EngineClient {
   bool Connect(DWORD timeout_ms = 25);
   bool IsConnected() const { return pipe_.load() != INVALID_HANDLE_VALUE; }
   DWORD ConnectionError() const { return connection_error_.load(); }
+  enum class MetadataReplyKind : uint32_t {
+    none = 0, disconnected_none, state_frame, state_malformed, state_valid,
+    err_request, err_session_not_prepared, err_session_lost, err_session_other,
+    err_dictionary, err_other, other, err_convert, err_convert_keys, err_state,
+    err_registration, err_local, err_session_keys
+  };
+  static MetadataReplyKind ClassifyMetadataReply(std::string_view reply, bool state_valid, bool connected);
+  static const wchar_t* MetadataReplyLabel(MetadataReplyKind kind);
+  DWORD ConversionDiagnostic() const { return conversion_diagnostic_.load(); }
   static std::wstring Endpoint();
   // Worker only: pipe-scoped startup lease and existing host singleton.
   static bool TryStartHost(const std::wstring& host, const std::wstring& executable,
@@ -58,12 +69,21 @@ class EngineClient {
   std::optional<EngineState> Reset(DWORD timeout_ms = 25);
   std::optional<EngineState> SendKey(char32_t codepoint, DWORD timeout_ms = 25);
   bool PrepareKeys(const std::u32string& keys, DWORD timeout_ms = 1500);
+  // Worker-only optional reading hint: preflight external I/O outside the
+  // interpreter, then perform the same genuine conversion. Mismatched or
+  // absent hints retain legacy lookup; one deadline covers the whole call.
   std::optional<EngineState> ConvertKeys(const std::u32string& keys,
-                                         DWORD timeout_ms = 1500);
+                                         DWORD timeout_ms = 1500,
+                                         const std::wstring& dictionary_reading = {});
   std::optional<EngineState> SendKeys(const std::u32string& keys,
                                       DWORD timeout_ms = 1500);
   std::optional<EngineState> SendControl(EngineControl control,
                                          DWORD timeout_ms = 25);
+  // Worker-only atomic index jump. Legacy stepping is used solely after an
+  // explicit unsupported reply, with one total deadline rather than N waits.
+  std::optional<EngineState> SelectCandidate(UINT index, int current, size_t count,
+      bool commit = false, DWORD timeout_ms = 1500,
+      const std::function<bool()>& cancelled = {});
   // Host-local immutable dictionary preview. This never evaluates NeLisp or
   // mutates the provider session; authoritative conversion still follows.
   std::optional<std::vector<std::wstring>> PreviewCandidates(
@@ -87,10 +107,24 @@ class EngineClient {
   std::optional<EngineState> RegistrationLearning(DWORD timeout_ms = 1500);
   std::optional<EngineState> SyncKeys(const std::u32string& keys,
                                      DWORD timeout_ms = 1500);
+  // Opt-in background profile (NELISP_IME_BACKGROUND_POLL): scoped POLL
+  // returns the normal STATE plus a proposal token and a pending flag; it
+  // never publishes backend-visible state. PUBLISH/DISCARD settle one token.
+  // Called only by the single background command worker.
+  BackgroundReply PollBackground(DWORD timeout_ms = 1500);
+  BackgroundReply PublishProposal(uint64_t token, DWORD timeout_ms = 1500);
+  bool DiscardProposal(uint64_t token, DWORD timeout_ms = 1500);
   const std::string& last_response() const { return last_response_; }
 
  private:
   bool OpenPersistentSession(DWORD timeout_ms);
+  void SetConversionFamily(DWORD family);
+  void RecordConversionReply(const std::optional<std::string>& reply);
+  void RecordConversionPreflightFailure(DWORD stage, const std::optional<std::string>& reply);
+  void RecordOpenNegotiation(DWORD reason);
+  std::atomic<DWORD> open_negotiation_diagnostic_{0};
+  std::atomic<DWORD> conversion_diagnostic_{0};
+  bool conversion_diagnostic_active_ = false; // Existing transaction mutex owns writes.
   std::vector<std::string> recovery_requests_;
   bool sessions_v2_ = false;
   bool recovery_safe_ = true;
@@ -98,7 +132,8 @@ class EngineClient {
   bool sessions_checked_ = false;
   std::string SessionRequest(const std::string& request) const;
   std::optional<std::string> Transact(const std::string& request,
-                                      DWORD timeout_ms);
+                                      DWORD timeout_ms,
+                                      const std::wstring& dictionary_reading = {});
   // One write followed by one read over the already-connected pipe_, using
   // overlapped I/O + WaitForSingleObject so timeout_ms actually bounds both
   // directions (plain blocking WriteFile/ReadFile ignore timeout_ms
