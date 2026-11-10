@@ -169,6 +169,11 @@ HRESULT RegisterCategories() {
                                         CLSID_DdskkTextService);
   if (SUCCEEDED(result)) {
     result = categories->RegisterCategory(
+        CLSID_DdskkTextService, GUID_TFCAT_TIPCAP_COMLESS,
+        CLSID_DdskkTextService);
+  }
+  if (SUCCEEDED(result)) {
+    result = categories->RegisterCategory(
         CLSID_DdskkTextService, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
         CLSID_DdskkTextService);
   }
@@ -212,6 +217,9 @@ void UnregisterCategories() {
     categories->UnregisterCategory(CLSID_DdskkTextService,
                                    GUID_TFCAT_TIP_KEYBOARD,
                                    CLSID_DdskkTextService);
+    categories->UnregisterCategory(
+        CLSID_DdskkTextService, GUID_TFCAT_TIPCAP_COMLESS,
+        CLSID_DdskkTextService);
     categories->UnregisterCategory(
         CLSID_DdskkTextService, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
         CLSID_DdskkTextService);

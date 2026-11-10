@@ -1,4 +1,7 @@
 #include "shim_service.h"
+#ifdef NATIVEIME_MACHINE_LOADER
+#include "machine_loader_guard.h"
+#endif
 #include <filesystem>
 #include <mutex>
 #include <vector>
@@ -125,6 +128,9 @@ HRESULT ShimService::CreateCore(const std::wstring& path, std::shared_ptr<Native
   return S_OK;
 }
 HRESULT ShimService::Activate(ITfThreadMgr* tm, TfClientId id) {
+#ifdef NATIVEIME_MACHINE_LOADER
+  if (!ddskk::machine_loader::CurrentProcessAllowed()) return E_ACCESSDENIED;
+#endif
   if (!tm || tm_) return E_INVALIDARG;
   tm_ = tm; tm_->AddRef(); id_ = id;
   switching_ = true;
