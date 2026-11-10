@@ -5,8 +5,8 @@
 ;; _done/_result express early returns while freeing each scratch allocation.
 ;; C/NeLisp layout contracts are checked by settings-abi.inc on every build.
 (seq
- (data-blob sn_rules_editor "rules-editor\0" rodata)
- (data-blob sn_settings_notebook "settings-notebook\0" rodata)
+ (data-blob sn_rules_editor "rules-editor\0\0\0\0" rodata)
+ (data-blob sn_settings_notebook "settings-notebook\0\0\0\0\0\0\0" rodata)
  (data-blob sn_host_empty "\x00\x00\x00\x00\x00\x00\x00\x00" rodata) ; UTF-8 
  (data-blob sn_host_exe "\x45\x00\x6e\x00\x67\x00\x69\x00\x6e\x00\x65\x00\x48\x00\x6f\x00\x73\x00\x74\x00\x00\x00\x00\x00" rodata) ; UTF-16 EngineHost
  (data-blob sn_host_runner "\x45\x00\x6e\x00\x67\x00\x69\x00\x6e\x00\x65\x00\x45\x00\x78\x00\x65\x00\x63\x00\x75\x00\x74\x00\x61\x00\x62\x00\x6c\x00\x65\x00\x00\x00\x00\x00\x00\x00\x00\x00" rodata) ; UTF-16 EngineExecutable
@@ -98,7 +98,7 @@
  (defun engine_choice_index (id)
    (let ((_done 0) (_result 0) (i 0))
      (progn
-       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i 4)) (progn
+       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i (extern-call skkui_engine_choice_count))) (progn
 										    (if (= _done 0) (if (= (extern-call wcscmp (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* i 32)) 0) id) 0) (progn (setq _result i) (setq _done 1)) 0) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0)
        (if (= _done 0) (progn (setq _result 0) (setq _done 1)) 0))
 
@@ -106,18 +106,19 @@
  (defun engine_visible_init (sw)
    (let ((_done 0) (_result 0) (experimental 0) (current 0) (i 0))
      (progn
+       (extern-call skkui_allocate_engine_visible sw)
        (if (= _done 0) (setq experimental (extern-call settings_experimental_engines )) 0)
        (if (= _done 0) (setq current (extern-call engine_choice_index (+ (+ (ptr-read-u64 sw 0) 1096) 0))) 0)
        (if (= _done 0) (ptr-write-u32 sw 72 0) 0)
-       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i 4)) (progn
-										    (if (= _done 0) (if (or (or (= (ptr-read-u32 (+ (extern-call skkui_engine_choices) (* i 32)) 24) 0) experimental) (= i current)) (ptr-write-u32 (+ sw 40) (* (let ((_old (ptr-read-u32 sw 72))) (ptr-write-u32 sw 72 (+ (ptr-read-u32 sw 72) 1)) _old) 4) i) 0) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0))
+       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i (extern-call skkui_engine_choice_count))) (progn
+										    (if (= _done 0) (if (or (or (= (ptr-read-u32 (+ (extern-call skkui_engine_choices) (* i 32)) 24) 0) experimental) (= i current)) (ptr-write-u32 (ptr-read-u64 sw 40) (* (let ((_old (ptr-read-u32 sw 72))) (ptr-write-u32 sw 72 (+ (ptr-read-u32 sw 72) 1)) _old) 4) i) 0) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0))
 
      _result))
  (defun engine_visible_position (sw choice)
    (let ((_done 0) (_result 0) (i 0))
      (progn
        (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i (ptr-read-u32 sw 72))) (progn
-												       (if (= _done 0) (if (= (ptr-read-u32 (+ sw 40) (* i 4)) choice) (progn (setq _result i) (setq _done 1)) 0) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0)
+												       (if (= _done 0) (if (= (ptr-read-u32 (ptr-read-u64 sw 40) (* i 4)) choice) (progn (setq _result i) (setq _done 1)) 0) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0)
        (if (= _done 0) (progn (setq _result 0) (setq _done 1)) 0))
 
      _result))
@@ -127,7 +128,7 @@
        (if (= _done 0) (setq sw user_data) 0)
        (if (= _done 0) (setq selected (extern-call gtk_drop_down_get_selected dropdown)) 0)
        (if (= _done 0) (if (>= selected (ptr-read-u32 sw 72)) (progn (setq _result 0) (setq _done 1)) 0) 0)
-       (if (= _done 0) (setq index (ptr-read-u32 (+ sw 40) (* selected 4))) 0)
+       (if (= _done 0) (setq index (ptr-read-u32 (ptr-read-u64 sw 40) (* selected 4))) 0)
        (if (= _done 0) (setq choice (+ (extern-call skkui_engine_choices) (* index 32))) 0)
        (if (= _done 0) (extern-call wcsncpy (+ (+ (ptr-read-u64 sw 0) 1096) 0) (ptr-read-u64 choice 0) (- 260 1)) 0)
        (if (= _done 0) (ptr-write-u16 (+ (+ (ptr-read-u64 sw 0) 1096) 0) (* (- 260 1) 2) 0) 0)
@@ -150,7 +151,7 @@
    (let ((_done 0) (_result 0) (stack 0) (i 0) (page 0) (note 0) (none 0) (name (extern-call g_malloc0 32)))
      (progn
        (if (= _done 0) (setq stack (extern-call gtk_stack_new )) 0)
-       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i 4)) (progn
+       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i (extern-call skkui_engine_choice_count))) (progn
 										    (if (= _done 0) (setq page (extern-call gtk_box_new 1 6)) 0)
 										    (if (= _done 0) (setq note (extern-call gtk_label_new (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* i 32)) 16))) 0)
 										    (if (= _done 0) (extern-call gtk_label_set_xalign note (:f32 0.0)) 0)
@@ -178,7 +179,7 @@
      (extern-call g_free name)
      _result))
  (defun build_tab_behavior (sw)
-   (let ((_done 0) (_result 0) (grid 0) (engine_labels (extern-call g_malloc0 40)) (i 0) (radio_box 0) (row 0) (name (extern-call g_malloc0 32)))
+   (let ((_done 0) (_result 0) (grid 0) (engine_labels (extern-call g_malloc0 (* (+ (extern-call skkui_engine_choice_count) 1) 8))) (i 0) (radio_box 0) (row 0) (name (extern-call g_malloc0 32)))
      (progn
        (if (= _done 0) (setq grid (extern-call gtk_grid_new )) 0)
        (if (= _done 0) (extern-call gtk_grid_set_row_spacing grid 6) 0)
@@ -189,7 +190,7 @@
        (if (= _done 0) (extern-call gtk_widget_set_margin_end grid 12) 0)
        (if (= _done 0) (extern-call engine_visible_init sw) 0)
        (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i (ptr-read-u32 sw 72))) (progn
-												       (if (= _done 0) (ptr-write-u64 engine_labels (* i 8) (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* (ptr-read-u32 (+ sw 40) (* i 4)) 32)) 8)) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0)
+												       (if (= _done 0) (ptr-write-u64 engine_labels (* i 8) (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* (ptr-read-u32 (ptr-read-u64 sw 40) (* i 4)) 32)) 8)) 0)) (let ((_old i)) (setq i (+ i 1)) _old))) 0)
        (if (= _done 0) (ptr-write-u64 engine_labels (* (ptr-read-u32 sw 72) 8) 0) 0)
        (if (= _done 0) (ptr-write-u64 sw 16 (extern-call gtk_drop_down_new_from_strings engine_labels)) 0)
        (if (= _done 0) (extern-call gtk_drop_down_set_selected (ptr-read-u64 sw 16) (extern-call engine_visible_position sw (extern-call engine_choice_index (+ (+ (ptr-read-u64 sw 0) 1096) 0)))) 0)
@@ -319,7 +320,7 @@
    (let ((_done 0) (_result 0) (i 0) (page 0) (message 0) (label 0) (name (extern-call g_malloc0 32)) (current (extern-call g_malloc0 32)))
      (progn
        (if (= _done 0) (ptr-write-u64 sw 32 (extern-call gtk_stack_new )) 0)
-       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i 4)) (progn
+       (if (= _done 0) (progn (progn (setq i 0)) (while (and (= _done 0) (< i (extern-call skkui_engine_choice_count))) (progn
 										    (if (= _done 0) (setq page 0) 0)
 										    (if (= _done 0) (if (= (extern-call wcscmp (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* i 32)) 0) (data-addr sn_str_31)) 0) (progn
 																											    (if (= _done 0) (setq page (extern-call build_ddskk_dictionary_page sw)) 0)) (progn
@@ -447,7 +448,7 @@
        (if (= _done 0) (extern-call memcpy (+ out 0) (+ (ptr-read-u64 sw 0) 1096) 1672) 0)
        (if (= _done 0) (setq selected (extern-call gtk_drop_down_get_selected (ptr-read-u64 sw 16))) 0)
        (if (= _done 0) (if (< selected (ptr-read-u32 sw 72)) (progn
-							       (if (= _done 0) (extern-call wcsncpy (+ out 0) (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* (ptr-read-u32 (+ sw 40) (* selected 4)) 32)) 0) (- 260 1)) 0)
+							       (if (= _done 0) (extern-call wcsncpy (+ out 0) (ptr-read-u64 (+ (extern-call skkui_engine_choices) (* (ptr-read-u32 (ptr-read-u64 sw 40) (* selected 4)) 32)) 0) (- 260 1)) 0)
 							       (if (= _done 0) (ptr-write-u16 (+ out 0) (* (- 260 1) 2) 0) 0)) 0) 0)
        (if (= _done 0) (if (ptr-read-u64 sw 80) (progn
 						  (if (= _done 0) (ptr-write-u32 out 520 (if (extern-call gtk_check_button_get_active (ptr-read-u64 sw 80)) 1 0)) 0)) 0) 0)
@@ -489,7 +490,7 @@
 																		(if (= _done 0) (progn (extern-call g_object_unref (ptr-read-u64 rp 16)) (extern-call g_free rp)) 0)
 																		(if (= _done 0) (progn (setq _result 0) (setq _done 1)) 0)) 0) 0)
        (if (= _done 0) (ptr-write-u32 rp 8 (+ (ptr-read-u32 rp 8) 400)) 0)
-       (if (= _done 0) (if (>= (ptr-read-u32 rp 8) 20000) (progn
+       (if (= _done 0) (if (>= (ptr-read-u32 rp 8) 60000) (progn
 							    (if (= _done 0) (extern-call gtk_label_set_text (ptr-read-u64 (ptr-read-u64 rp 0) 328) (data-addr sn_str_61)) 0)
 							    (if (= _done 0) (progn (extern-call g_object_unref (ptr-read-u64 rp 16)) (extern-call g_free rp)) 0)
 							    (if (= _done 0) (progn (setq _result 0) (setq _done 1)) 0)) 0) 0)
@@ -497,23 +498,35 @@
      (extern-call g_free response)
      _result))
  (defun skkui_restart_engine_and_wait (sw)
-   (let ((_done 0) (_result 0) (response (extern-call g_malloc0 64)) (rp 0))
+   (let ((_done 0) (_result 0) (response (extern-call g_malloc0 64)) (rp 0) (previous 0) (lease 0))
      (progn
+       (if (extern-call settings_generic_transport)
+           (progn (extern-call skkui_reload_input_method sw) (setq _done 1)) 0)
+       (if (= _done 0) (setq lease (extern-call skkui_host_launch_lease (+ (ptr-read-u64 sw 0) 56))) 0)
+       (if (and (= _done 0) (= lease 0)) (progn (extern-call gtk_label_set_text (ptr-read-u64 sw 328) (data-addr sn_str_61)) (setq _done 1)) 0)
+       (if (= _done 0) (setq previous (extern-call skkui_host_process (+ (ptr-read-u64 sw 0) 56))) 0)
+       (if (= previous -1) (progn (extern-call gtk_label_set_text (ptr-read-u64 sw 328) (data-addr sn_str_61)) (setq _done 1)) 0)
        (if (= _done 0) (extern-call pipe_client_transact (+ (ptr-read-u64 sw 0) 56) (data-addr sn_str_62) response 64) 0)
-       (if (= _done 0) (extern-call skkui_spawn_engine_host ) 0)
+       (if (= _done 0) (extern-call pipe_client_disconnect (+ (ptr-read-u64 sw 0) 56)) 0)
+       (if (= _done 0) (if (= (extern-call skkui_finish_host_shutdown previous 3000) 0)
+                           (progn (extern-call gtk_label_set_text (ptr-read-u64 sw 328) (data-addr sn_str_61)) (setq _done 1)) 0) 0)
+       (if (= _done 0) (if (= (extern-call skkui_spawn_engine_host lease) 0)
+                           (progn (extern-call gtk_label_set_text (ptr-read-u64 sw 328) (data-addr sn_str_61)) (setq _done 1)) 0) 0)
        (if (= _done 0) (extern-call gtk_label_set_text (ptr-read-u64 sw 328) (data-addr sn_str_63)) 0)
        (if (= _done 0) (setq rp (extern-call g_malloc0 24)) 0)
        (if (= _done 0) (ptr-write-u64 rp 0 sw) 0)
        (if (= _done 0) (ptr-write-u64 rp 16 (extern-call g_object_ref (ptr-read-u64 sw 8))) 0)
        (if (= _done 0) (extern-call g_timeout_add 400 (extern-call skkui_callback_address 5) rp) 0))
      (extern-call g_free response)
+     (extern-call skkui_close_host_handles previous lease)
      _result))
  (defun on_apply_clicked (button user_data)
-   (let ((_done 0) (_result 0) (sw 0) (s (extern-call g_malloc0 1672)) (engine_changed 0) (text (extern-call g_malloc0 16)) (files_ok 0) (ok 0))
+   (let ((_done 0) (_result 0) (sw 0) (s (extern-call g_malloc0 1672)) (previous (extern-call g_malloc0 1672)) (engine_changed 0) (text (extern-call g_malloc0 16)) (files_ok 0) (ok 0))
      (progn
        (if (= _done 0) (setq sw user_data) 0)
        (if (= _done 0) (extern-call settings_read_from_widgets sw (+ s 0)) 0)
-       (if (= _done 0) (setq engine_changed (/= (extern-call wcscmp (+ (+ (ptr-read-u64 sw 0) 1096) 0) (+ (+ s 0) 0)) 0)) 0)
+       (if (= _done 0) (extern-call settings_load previous) 0)
+       (if (= _done 0) (setq engine_changed (/= (extern-call wcscmp previous s) 0)) 0)
        (if (= _done 0) (progn (ptr-write-u32 text 0 (= (extern-call gtk_check_button_get_active (ptr-read-u64 sw 288)) 0)) (ptr-write-u32 text 4 (extern-call gtk_check_button_get_active (ptr-read-u64 sw 296))) (ptr-write-u32 text 8 (extern-call gtk_check_button_get_active (ptr-read-u64 sw 304))) (ptr-write-u32 text 12 (extern-call gtk_drop_down_get_selected (ptr-read-u64 sw 312)))) 0)
        (if (= _done 0) (setq files_ok (extern-call text_settings_save (+ text 0) (+ sw 272))) 0)
        (if (= _done 0) (setq ok (and (extern-call settings_save (+ s 0)) files_ok)) 0)
@@ -521,10 +534,11 @@
        (if (= _done 0) (extern-call memcpy (+ (ptr-read-u64 sw 0) 1096) (+ s 0) 1672) 0)
        (if (= _done 0) (extern-call app_sync_pill_visibility (ptr-read-u64 sw 0)) 0)
        (if (= _done 0) (if (ptr-read-u64 (ptr-read-u64 sw 0) 16) (extern-call gtk_widget_queue_draw (ptr-read-u64 (ptr-read-u64 sw 0) 16)) 0) 0)
-       (if (= _done 0) (if engine_changed (extern-call skkui_restart_engine_and_wait sw) 0) 0)
+       (if (= _done 0) (if (and engine_changed ok) (extern-call skkui_restart_engine_and_wait sw) 0) 0)
        (if (= _done 0) (if (and engine_changed ok) (progn (setq _result 0) (setq _done 1)) 0) 0)
        (if (= _done 0) (extern-call gtk_label_set_text (ptr-read-u64 sw 328) (if (= ok 0) (data-addr sn_str_64) (if engine_changed (data-addr sn_str_65) (data-addr sn_str_66)))) 0))
      (extern-call g_free s)
+     (extern-call g_free previous)
      (extern-call g_free text)
      _result))
  (defun on_restart_engine_clicked (button user_data)
@@ -567,6 +581,8 @@
        (if (= _done 0) (if (ptr-read-u64 app 48) (progn
 						   (if (= _done 0) (extern-call gtk_window_present (ptr-read-u64 app 48)) 0)
 						   (if (= _done 0) (progn (setq _result 0) (setq _done 1)) 0)) 0) 0)
+       (if (= _done 0) (extern-call skkui_reload_input_methods) 0)
+       (if (= _done 0) (extern-call settings_load (+ app 1096)) 0)
        (if (= _done 0) (setq sw (extern-call g_malloc0 336)) 0)
        (if (= _done 0) (ptr-write-u64 sw 0 app) 0)
        (if (= _done 0) (extern-call text_settings_load (+ sw 272)) 0)
@@ -616,20 +632,21 @@
 
  ;; Load the configured engine host, and launch only when both executable
  ;; fields are present. Win32 command quoting/process handles are primitives.
- (defun skkui_spawn_engine_host ()
+ (defun skkui_spawn_engine_host (lease)
    (let ((key (extern-call g_malloc0 1024))
          (host (extern-call g_malloc0 65536))
          (runner (extern-call g_malloc0 65536))
-         (repo (extern-call g_malloc0 65536)))
+         (repo (extern-call g_malloc0 65536)) (started 0))
      (extern-call settings_registry_path key 512)
      (extern-call reg_get_sz key (data-addr sn_host_exe) (data-addr sn_host_empty) host 32768)
      (extern-call reg_get_sz key (data-addr sn_host_runner) (data-addr sn_host_empty) runner 32768)
      (extern-call reg_get_sz key (data-addr sn_host_repo) (data-addr sn_host_empty) repo 32768)
+     (extern-call skkui_restart_test_launch_values key host runner repo)
      (if (and (/= (ptr-read-u16 host 0) 0) (/= (ptr-read-u16 runner 0) 0))
-         (extern-call skkui_create_host host runner repo) 0)
+         (setq started (extern-call skkui_create_host host runner repo lease)) 0)
      (extern-call g_free key)
      (extern-call g_free host)
      (extern-call g_free runner)
      (extern-call g_free repo)
-     0))
+     started))
  )

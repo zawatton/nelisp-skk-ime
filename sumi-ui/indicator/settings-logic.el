@@ -94,7 +94,7 @@
      (progn
        (if (= _done 0) (extern-call settings_registry_path key 512) 0)
        (if (= _done 0) (extern-call settings_defaults (+ d 0)) 0)
-       (if (= _done 0) (extern-call reg_get_sz key (data-addr sn_str_88) (+ (+ d 0) 0) (+ s 0) 260) 0)
+       (if (= _done 0) (extern-call settings_get_input_method key (+ (+ d 0) 0) (+ s 0) 260) 0)
        (if (= _done 0) (extern-call reg_get_dword key (data-addr sn_str_89) (ptr-read-u32 (+ d 0) 532) (+ s 532)) 0)
        (if (= _done 0) (extern-call settings_load_engine_scope s (+ s 0)) 0)
        (if (= _done 0) (extern-call reg_get_dword key (data-addr sn_str_90) (ptr-read-u32 (+ d 0) 536) (+ s 536)) 0)
@@ -153,7 +153,7 @@
      (progn
        (if (= _done 0) (extern-call settings_registry_path key 512) 0)
        (if (= _done 0) (setq ok 1) 0)
-       (if (= _done 0) (setq ok (and (extern-call reg_set_sz key (data-addr sn_str_113) (+ s 0)) ok)) 0)
+       (if (= _done 0) (setq ok (and (extern-call settings_set_input_method key (+ s 0)) ok)) 0)
        (if (= _done 0) (setq ok (and (extern-call reg_set_dword key (data-addr sn_str_114) (ptr-read-u32 s 532)) ok)) 0)
        (if (= _done 0) (setq ok (and (extern-call reg_set_dword key (data-addr sn_str_115) (ptr-read-u32 s 536)) ok)) 0)
        (if (= _done 0) (setq ok (and (extern-call reg_set_dword key (data-addr sn_str_116) (ptr-read-u32 s 540)) ok)) 0)

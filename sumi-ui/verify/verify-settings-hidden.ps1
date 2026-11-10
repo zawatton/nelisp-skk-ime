@@ -7,10 +7,12 @@ $reg = "HKCU:\$key"
 $oldKey = $env:NATIVEIME_REGISTRY_KEY
 $oldRules = $env:NELISP_IME_INPUT_RULES
 $oldMap = $env:NELISP_IME_KEYMAP_FILE
+$oldPipe = $env:DDSKK_PIPE_NAME
 $proc = $null
 try {
   New-Item -ItemType Directory -Path $dir | Out-Null
   $env:NATIVEIME_REGISTRY_KEY = $key
+  $env:DDSKK_PIPE_NAME = "\\.\pipe\sumi-window-$id"
   $env:NELISP_IME_INPUT_RULES = Join-Path $dir 'input-rules.conf'
   $env:NELISP_IME_KEYMAP_FILE = Join-Path $dir 'keymap.conf'
   [IO.File]::WriteAllText($env:NELISP_IME_INPUT_RULES, "width = zenkaku`nauto-pair = no`n")
@@ -29,10 +31,10 @@ try {
   if ($proc.ExitCode -ne 0 -or -not ($lines -contains 'PASS hidden-settings-six-tabs-and-file-controls')) { throw 'hidden settings controls failed' }
   if (-not ($lines -contains 'Status: error') -or -not ($lines -contains 'Errors: line 3: unknown option') -or -not ($lines -contains 'line 4: invalid key')) { throw 'read-only remapper status failed' }
   Write-Host 'PASS read-only-status-and-multisz-errors'
-  foreach ($check in @('keymap-page-button','rules-page-button','initial-widget-values','engine-page-switch','apply-all-tabs-and-range-validation','apply-failure-status','close-during-restart')) {
+  foreach ($check in @('keymap-page-button','rules-page-button','initial-widget-values','engine-page-switch','quail-select-apply-return','apply-all-tabs-and-range-validation','apply-failure-status','close-during-restart')) {
     if (-not ($lines -contains "PASS hidden-settings-$check")) { throw "hidden settings $check failed" }
   }
-  Write-Host 'verify-settings-hidden: 9 PASS, 0 FAIL; exit 0'
+  Write-Host 'verify-settings-hidden: 10 PASS, 0 FAIL; exit 0'
 } finally {
   if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
   if (Test-Path -LiteralPath $reg) { Remove-Item -LiteralPath $reg -Recurse -Force }
@@ -43,4 +45,5 @@ try {
   $env:NATIVEIME_REGISTRY_KEY = $oldKey
   $env:NELISP_IME_INPUT_RULES = $oldRules
   $env:NELISP_IME_KEYMAP_FILE = $oldMap
+  $env:DDSKK_PIPE_NAME = $oldPipe
 }

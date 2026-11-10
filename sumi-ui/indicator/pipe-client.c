@@ -80,7 +80,7 @@ gboolean pipe_client_in_backoff(PipeClient *pc) {
   return TRUE;
 }
 
-static gboolean pipe_client_connect(PipeClient *pc) {
+gboolean pipe_client_connect(PipeClient *pc) {
   if (pc->handle != INVALID_HANDLE_VALUE) return TRUE;
   HANDLE h = CreateFileW(pc->name, GENERIC_READ | GENERIC_WRITE, 0, NULL,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,

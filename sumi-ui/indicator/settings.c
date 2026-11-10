@@ -65,6 +65,25 @@ gboolean reg_set_color(const wchar_t *key_path, const wchar_t *value,
                        int32_t v, int32_t fallback);
 gboolean reg_set_sz(const wchar_t *key_path, const wchar_t *value, const wchar_t *v);
 
+gboolean settings_generic_transport(void) {
+  wchar_t key[512], transport[64];
+  settings_registry_path(key, 512);
+  reg_get_sz(key, L"InputMethodTransport", L"", transport, 64);
+  return wcscmp(transport, L"quail") == 0;
+}
+
+void settings_get_input_method(const wchar_t *key, const wchar_t *fallback,
+                               wchar_t *out, size_t cap) {
+  reg_get_sz(key, settings_generic_transport() ? L"InputMethod" : L"Engine",
+             fallback, out, cap);
+}
+
+gboolean settings_set_input_method(const wchar_t *key, const wchar_t *method) {
+  if (!settings_generic_transport()) return reg_set_sz(key, L"Engine", method);
+  return reg_set_sz(key, L"Engine", L"quail") &&
+         reg_set_sz(key, L"InputMethod", method);
+}
+
 /* Path of the subkey holding one engine's own settings.  Derived from
  * the same resolved base as everything else, so DDSKK_SETTINGS_KEY keeps
  * confining these writes too. */

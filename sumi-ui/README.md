@@ -4,6 +4,24 @@ One executable, `target/sumi-skk-ui.exe`, owns the resident indicator,
 candidate surfaces and the six-tab settings window. The keyboard hook and
 its editors remain separate until stages B/C.
 
+The first tab's engine selector includes DDSKK, Quail, lattice and
+passthrough. Quail uses the generic settings page; its Japanese provider is
+configured in the combined `nelisp-ime` runtime package. The AOT settings
+module obtains the catalog size from `skkui_engine_choice_count` so its
+lookup, visibility map, page stacks and label allocation share one count.
+
+Keep every settings-window data blob padded to eight bytes. The object
+module packs blobs consecutively; an unpadded ASCII key can misalign later
+UTF-16 registry value names and make Win32 reads silently fall back to empty
+launch paths. The bounded Sumi build check inspects the actual COFF symbol
+offsets and rejects misaligned wide names before publication.
+
+Apply compares the selected engine with the persisted value, rather than
+the temporary dropdown state. Restart identifies the connected host process,
+sends shutdown, waits for exit, and launches the published host under the
+shared inherited launch lease. Readiness is bounded to 60 seconds. Failed
+shutdown/startup is reported instead of accepting a stale host as ready.
+
 The settings application now follows the NeLisp AOT pattern used by
 `../emacs-skkserv/standalone/skkserv-sumi-app.el`. The object modules use
 `extern-call` to invoke GTK4, GLib, Win32 and narrow native primitives:
@@ -171,3 +189,65 @@ without global input. The end-to-end gate runs an isolated `--no-hook`
 remapper and queries its live decision snapshot after a Sumi edit. Its
 capture handshake portion requires an interactive desktop with an owned
 foreground window; a headless desktop must fail that assertion.
+
+## Candidate rows and frame measurement
+
+The resident candidate surface owns eleven labels for its lifetime: one
+registration line, nine choices and one overflow marker. Hidden rows retain
+their objects; selection changes update only the two affected texts and
+heading classes. GTK still measures changed states because heading weight
+and the selection marker can alter natural width. Every changed state keeps
+the original native positioning and raise within the topmost group. The
+original margins, font inheritance, caret/monitor clamps and non-activating
+window style remain in use.
+
+`NativeIME.Sumi.StateChanged.v1` is a payload-free registered message on the
+existing registry-scoped `NeLispSumiSettingsV1` endpoint. The receiver queues
+one GLib idle to read the latest completed mirror, coalescing bursts without
+an engine request. Settings-only instances ignore this message. The 16 ms
+mirror poll remains available for older producers and missed notifications;
+shutdown removes a queued state idle before releasing application state.
+
+The private `--candidate-profile` probe calls the actual state parser and
+renderer, with `direct`, `notify` or `poll` fixture delivery. It requires a
+matching private registry identity, pipe, file names and nonce; the verifier
+creates them and rejects a mismatched nonce before starting GTK. It never
+injects keyboard input, operates another application or captures the desktop.
+
+```powershell
+./sumi-ui/verify/verify-candidate-profile.ps1 -Transport notify `
+  -OutputDirectory target/candidate-notify
+./sumi-ui/verify/verify-candidate-profile.ps1 -Transport poll `
+  -OutputDirectory target/candidate-poll
+```
+
+The 44 bounded samples cover first show, warm index changes, equal/different
+length text, selecting the longest row, overflow, empty/cancel/hide/reopen,
+registration and nested conversion, exact duplicates and a nine-update
+burst. The burst notification must produce one idle/read/apply. A repeated
+GApplication activation must reuse the same candidate window and row pool.
+Each painted sample records publication-to-parser queue time, parser/apply
+time, nested synchronous GTK measurement time, apply-to-layout time and
+layout-to-`after-paint` time. A tick callback and requested layout phase are
+probe-only; handlers connect after GTK's layout/default processing. Hidden
+and duplicate states explicitly report no frame instead of inventing one.
+Inter-sample delays cycle through 0, 3, 7, 11, 17 and 23 ms to vary phase.
+
+The [GDK layout signal](https://docs.gtk.org/gdk4/signal.FrameClock.layout.html)
+and [after-paint signal](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html)
+measure toolkit frame processing. They do not prove GPU/compositor
+presentation or literal pixels visible in a foreground editor. No DwmFlush
+or input-blocking synchronization is added to the resident path. The
+independent hidden layout oracle verifies effective text/order, selection
+CSS, margins, alignment, resolved font descriptions and GTK natural sizes;
+it does not verify physical font rasterization.
+
+For paired measurements, preserve an instrumented original reconstruction
+source and compile both variants with `verify/build-candidate-variants.py`.
+That helper checks an actual load-history/toolchain/AOT-object SHA manifest
+before and after linking, requires byte-identical probe helpers, and records
+the real commands and source/executable fingerprints. Run the original with
+`-ExpectReconstruction`: semantic checks must pass while identity/allocation
+checks fail. This rebuilt source control does not establish provenance or
+bit identity of an older installed Sumi executable. Timings should use
+alternating variants in a coordinated quiet window on the same runtime.
