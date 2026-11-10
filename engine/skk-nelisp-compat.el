@@ -11,6 +11,14 @@
 
 ;;; Code:
 
+;; Resolve the genuine advice provider while the runtime's buffer primitives
+;; still own its source loader.  The adapter below switches those primitives
+;; to the separate DDSKK buffers, which cannot read an autoload source file.
+(when (and (fboundp 'advice-add)
+           (fboundp 'autoloadp)
+           (autoloadp (symbol-function 'advice-add)))
+  (autoload-do-load (symbol-function 'advice-add) 'advice-add))
+
 (declare-function nelisp-buffer-list "../nelisp/src/nelisp-buffer")
 (declare-function nelisp-buffer-name "../nelisp/src/nelisp-buffer")
 (declare-function nelisp-current-buffer "../nelisp/src/nelisp-buffer")
@@ -30,10 +38,44 @@
 ;; loaded that file, and the old `(not (fboundp 'point))' half of this
 ;; check is no longer meaningful now that prelude defines `point'.
 (when (fboundp 'nelisp-generate-new-buffer)
+  ;; The adapter's gap readers require goto-char to settle the gap eagerly.
+  ;; New buffer libraries defer movement and retain a physical-gap cache;
+  ;; preserve the adapter contract without changing the shared library.
+  (when (and (fboundp 'nelisp-buffer--settle)
+             (boundp 'nelisp-buffer--blen-cache)
+             (not (fboundp 'skk-nelisp--deferred-goto-char)))
+    (defalias 'skk-nelisp--deferred-goto-char (symbol-function 'nelisp-goto-char))
+    (defun nelisp-goto-char (position &optional buffer)
+      (let* ((b (nelisp-buffer--ambient buffer))
+             (result (skk-nelisp--deferred-goto-char position b)))
+        (nelisp-buffer--settle b)
+        (remhash b nelisp-buffer--blen-cache)
+        result)))
   (defalias 'generate-new-buffer 'nelisp-generate-new-buffer)
-  (defalias 'kill-buffer 'nelisp-kill-buffer)
   (defalias 'current-buffer 'nelisp-current-buffer)
-  (defalias 'set-buffer 'nelisp-set-buffer)
+  (defun skk-nelisp--resolve-buffer (buffer-or-name)
+    "Resolve a live adapter buffer before changing either current tracker."
+    (let ((buffer
+           (cond ((nelisp-buffer-p buffer-or-name) buffer-or-name)
+                 ((stringp buffer-or-name) (nelisp-get-buffer buffer-or-name))
+                 (t (signal 'wrong-type-argument (list 'stringp buffer-or-name))))))
+      (cond ((null buffer)
+             (error "No buffer named %s" buffer-or-name))
+            ((not (buffer-live-p buffer))
+             (error "Selecting deleted buffer"))
+            (t buffer))))
+  (defun kill-buffer (buffer-or-name)
+    "Kill an adapter buffer without retaining its native current identity."
+    (let* ((buffer (skk-nelisp--resolve-buffer buffer-or-name))
+           (result (nelisp-kill-buffer buffer)))
+      (when (and result (eq nelisp--current-buffer buffer))
+        (setq nelisp--current-buffer nelisp-buffer--current))
+      result))
+  (defun set-buffer (buffer-or-name)
+    "Select an adapter buffer and keep native buffer-local redirects in step."
+    (let ((buffer (nelisp-set-buffer (skk-nelisp--resolve-buffer buffer-or-name))))
+      (setq nelisp--current-buffer buffer)
+      buffer))
   (defalias 'point 'nelisp-point)
   (defalias 'point-min 'nelisp-point-min)
   (defalias 'point-max 'nelisp-point-max)
@@ -430,13 +472,20 @@ via `skk-nelisp--pos'), or nil (detaches MARKER from its buffer, per
                         (or buffer (nelisp-current-buffer))))
 
   (defmacro with-current-buffer (buffer &rest body)
-    `(nelisp-with-buffer ,buffer ,@body))
+    ;; Match the prelude's two-tracker scope. Native automatic locals use
+    ;; nelisp--current-buffer; adapter text operations use the other tracker.
+    (let ((selected (make-symbol "buffer")))
+      `(let ((,selected (skk-nelisp--resolve-buffer ,buffer)))
+         (let ((nelisp--current-buffer ,selected)
+               (nelisp-buffer--current ,selected))
+           (nelisp-goto-char (nelisp-point ,selected) ,selected)
+           ,@body))))
 
   (defmacro with-temp-buffer (&rest body)
     `(let ((ddskk-temp-buffer (nelisp-generate-new-buffer
                                " *ddskk-nelisp-temp*")))
        (unwind-protect
-           (nelisp-with-buffer ddskk-temp-buffer ,@body)
+           (with-current-buffer ddskk-temp-buffer ,@body)
          (nelisp-kill-buffer ddskk-temp-buffer))))
 
   (defmacro save-match-data (&rest body)
@@ -563,7 +612,10 @@ read terminates the whole engine process.")
 
   (defun overlayp (_object) nil)
   (defun window-system (&optional _frame) nil)
-  (defun frame-list () nil)
+  ;; Preserve the native headless frame: face declarations use it to create
+  ;; their global face objects before DDSKK reads their attributes.
+  (unless (fboundp 'frame-list)
+    (defun frame-list () nil))
 
   ;; DDSKK's only two callers of `window-buffer' (skk-macs.el:529's
   ;; `skk-in-minibuffer-p', reached from `skk-toggle-characters' on the

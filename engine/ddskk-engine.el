@@ -15,7 +15,15 @@
 ;; You should have received a copy of the GNU General Public License
 ;; along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-(load "../nelisp/src/nelisp-buffer.el")
+(defconst ddskk-engine-package-root
+  (file-name-directory (directory-file-name
+                        (file-name-directory (or load-file-name buffer-file-name)))))
+(load (let ((bundled (expand-file-name "runtime/nelisp-buffer.el" ddskk-engine-package-root))
+            (packaged (expand-file-name "../../../nelisp/src/nelisp-buffer.el" ddskk-engine-package-root)))
+        (cond ((getenv "NELISP_IME_BUFFER_SOURCE"))
+              ((file-exists-p bundled) bundled)
+              ((file-exists-p packaged) packaged)
+              (t "../nelisp/src/nelisp-buffer.el"))))
 (load "engine/skk-nelisp-compat.el")
 (provide 'skk)
 (load "vendor/ddskk/skk-vars.el")
@@ -102,6 +110,24 @@ Answers nil without loading anything unless the reading actually asks for
 (defmacro skk-set-marker (marker position &optional _buffer)
   "Set MARKER to POSITION as a plain position (NeLisp override)."
   (list 'setq marker position))
+
+;; New runtimes load genuine bytecode for skk-macs.el.  Its prefix cleanup
+;; function has already expanded the vendor marker macro, before
+;; our numeric-position override above.  Give those functions a real marker
+;; at their boundary, then restore this engine's numeric representation.
+(defun ddskk-engine--call-with-kana-marker (function argument)
+  (when (numberp skk-kana-start-point)
+    (setq skk-kana-start-point (copy-marker skk-kana-start-point)))
+  (unwind-protect (funcall function argument)
+    (when (markerp skk-kana-start-point)
+      (setq skk-kana-start-point
+            (and (nelisp-marker-buffer skk-kana-start-point)
+                 (marker-position skk-kana-start-point))))))
+
+(unless (fboundp 'ddskk-engine--vendor-kana-cleanup)
+  (defalias 'ddskk-engine--vendor-kana-cleanup (symbol-function 'skk-kana-cleanup)))
+(defun skk-kana-cleanup (&optional force)
+  (ddskk-engine--call-with-kana-marker #'ddskk-engine--vendor-kana-cleanup force))
 
 ;; This runtime's point markers do not adjust and its comparison operators
 ;; reject markers. DDSKK's q command compares the saved point using >=.
@@ -717,10 +743,18 @@ leaves remain engine-owned; punctuation is resolved in the current buffer."
                            (stringp text) (<= start (length text)))
                       (substring text start)
                     ""))
-         (state (progn
-                  (ddskk-engine--phase "convert-begin")
-                  (prog1 (skk-ime-session-control ddskk-engine--session 'convert)
-                    (ddskk-engine--phase "convert-end")))))
+         (state
+          (condition-case err
+              (progn
+                (ddskk-engine--phase "convert-begin")
+                (prog1 (skk-ime-session-control ddskk-engine--session 'convert)
+                  (ddskk-engine--phase "convert-end")))
+            (error
+             ;; A drained oversized provider frame is a failed lookup,
+             ;; not candidate exhaustion or a new registration request.
+             (when (equal err '(error "DDSKK provider reply exceeds byte limit"))
+               (skk-ime-session-restore ddskk-engine--session checkpoint))
+             (signal (car err) (cdr err))))))
     (setq ddskk-engine--prepared-state state)
     ;; Current DDSKK cleans a missing first conversion back to an empty
     ;; hiragana state after the noninteractive minibuffer stub returns nil.
@@ -1009,6 +1043,54 @@ The data carries the missing symbol name for `void-variable' /
         (ddskk-engine--sanitize-protocol-line parts))
     token))
 
+(defun ddskk-engine--select-candidate (line)
+  "Apply a bounded candidate selection through genuine DDSKK controls.
+Validate the complete request before mutation. Intermediate controls use
+the normal vendor state machine but publish only the final state. Restore
+the checkpoint if navigation fails, before any commit has been attempted."
+  (let* ((fields (split-string line " " t))
+         (token (nth 1 fields))
+         (action (nth 2 fields))
+         (target (and token (string-to-number token)))
+         (state (skk-ime-session-snapshot ddskk-engine--session))
+         (index (plist-get state :candidate-index)))
+    (if (or (/= (length fields) 3)
+            (not (member action '("SELECT" "COMMIT")))
+            (not token) (not (equal token (number-to-string target)))
+            (< target 0) (> target 255)
+            (ddskk-engine--registration-active-p)
+            (not (eq (plist-get state :mode) 'candidate))
+            (not (numberp index)) (< index 0) (> index 255)
+            (>= target (length (plist-get state :candidates))))
+        "ERR SELECT-CANDIDATE"
+      (let ((checkpoint (skk-ime-session-checkpoint ddskk-engine--session))
+            (steps 0) (committing nil))
+        (condition-case err
+            (progn
+              (while (and (/= index target) (< steps 255))
+                ;; Keep every genuine vendor transition, but do not copy the
+                ;; entire candidate list at each step of a distant selection.
+                (skk-ime-session-control ddskk-engine--session
+                                         (if (< index target) 'convert 'previous)
+                                         nil t)
+                (skk-ime-session--with-buffer ddskk-engine--session
+                  (setq index skk-henkan-count steps (1+ steps))
+                  (unless (and (eq skk-henkan-mode 'active)
+                               (numberp index) (>= index 0))
+                    (error "Candidate navigation left candidate state"))))
+              (unless (= index target) (error "Candidate navigation bound"))
+              (if (equal action "COMMIT")
+                  (setq committing t
+                        state (skk-ime-session-control ddskk-engine--session 'commit))
+                (when (> steps 0)
+                  (setq state (skk-ime-session-snapshot ddskk-engine--session))))
+              (prog1 (ddskk-engine--state-line state)
+                (ddskk-engine--maybe-truncate-session)))
+          (error
+           (unless committing
+             (skk-ime-session-restore ddskk-engine--session checkpoint))
+           (ddskk-engine--error-token "ERR SELECT-CANDIDATE" err)))))))
+
 (defun ddskk-engine--dispatch-line-1 (line)
   (ddskk-engine-start)
   (cond
@@ -1044,6 +1126,9 @@ The data carries the missing symbol name for `void-variable' /
                     (ddskk-engine--state-line state)
                   (ddskk-engine--convert-or-register state))))
           (error (ddskk-engine--error-token "ERR CONVERT-KEYS" err))))))
+   ((and (>= (length line) 17)
+         (equal (substring line 0 17) "SELECT-CANDIDATE "))
+    (ddskk-engine--select-candidate line))
     ((equal line "HELLO 1") "OK 1")
    ((equal line "ROMAJI RULES 1") (ddskk-engine--romaji-rules))
    ((and (> (length line) 22)
@@ -1479,7 +1564,11 @@ is read, so by the time `CONTROL CONVERT' can ever reach this code
       (setq index (1+ index)))
     (unless has-eol
       (nelisp--write-stdout-bytes (concat "SERVER " midasi "\n"))
-      (ddskk-engine-read-stdio-line))))
+      (let ((reply (ddskk-engine-read-stdio-line
+                    ddskk-engine-stdio-max-provider-line-bytes)))
+        (when (equal reply "INVALID OVERSIZE")
+          (error "DDSKK provider reply exceeds byte limit"))
+        reply))))
 
 (defun ddskk-engine--parse-server-reply (reply)
   "Split a skkserv REPLY line into a list of candidate strings.
@@ -1595,3 +1684,47 @@ midasi before evaluating each element of that list."
 (load "engine/skk-local-conversion.el")
 
 (ddskk-engine-start)
+
+(defun ddskk-engine--preparation-search ()
+  "Return fixed public candidates only for disposable cold preparation."
+  (if skk-okuri-char '("消") '("仮名" "佳名")))
+
+(defun ddskk-engine-prepare-cold-conversion ()
+  "Pay bounded first-use work before publishing an engine as ready.
+Run two genuine DDSKK conversions in an owned disposable session, with a
+private in-memory search source and learning disabled. No dictionary,
+network, registration or commit operation is performed. Restore the initial
+session checkpoint even on failure. DDSKK_ENGINE_COLD_PREPARE=0 disables
+preparation for diagnosis; startup readiness includes the preparation cost."
+  (unless (or (equal (getenv "DDSKK_ENGINE_COLD_PREPARE") "0")
+              (equal (getenv "NELISP_IME_ENGINE") "passthrough")
+              ddskk-engine--active-session-id)
+    (let ((checkpoint (skk-ime-session-checkpoint ddskk-engine--session))
+          (skk-search-prog-list '((ddskk-engine--preparation-search)))
+          (skk-search-state skk-search-state)
+          (ddskk-user-jisyo-learning-disabled t)
+          (last-command (and (boundp 'last-command) last-command))
+          (this-command (and (boundp 'this-command) this-command))
+          (last-command-event (and (boundp 'last-command-event) last-command-event))
+          (current-prefix-arg current-prefix-arg)
+          ;; This runtime exposes match-data but no set-match-data; isolate
+          ;; its genuine regexp capture bindings instead of the adapter's
+          ;; compatibility save-match-data macro, which is intentionally inert.
+          (nlre--last-caps nil)
+          (nlre--last-buffer nil)
+          temporary)
+      (ddskk-engine--phase "cold-prepare-begin")
+      (unwind-protect
+          (condition-case nil
+              (save-match-data
+                (setq temporary (skk-ime-session-create))
+                (skk-ime-session-feed-string temporary "Kana")
+                (skk-ime-session-control temporary 'convert)
+                (skk-ime-session-reset temporary t)
+                ;; Okuri auto-converts on the final kana, exercising its
+                ;; separate vendor path without a second conversion command.
+                (skk-ime-session-feed-string temporary "KieRu"))
+            (error nil))
+        (when temporary (skk-ime-session-destroy temporary))
+        (skk-ime-session-restore ddskk-engine--session checkpoint)
+        (ddskk-engine--phase "cold-prepare-end")))))

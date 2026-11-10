@@ -216,6 +216,14 @@ instead of kana."
 
 (defun skk-ime-session--feed-key-in-buffer (session key preserve-point)
   "Dispatch KEY with SESSION's buffer already selected by the caller."
+  ;; Any preedit key can complete a configurable automatic-conversion
+  ;; keyword, including ordinary lowercase romaji. Save before that key,
+  ;; not after the vendor has partly entered candidate mode. Idle and
+  ;; candidate navigation do not pay for this recovery checkpoint.
+  (let ((provider-checkpoint
+         (and (eq skk-henkan-mode 'on) (skk-ime-session-checkpoint session))))
+    (condition-case err
+        (progn
     ;; Point-at-end invariant -- see the comment above `skk-ime-session-
     ;; control' for the full explanation.  Normalizing here, before KEY is
     ;; interpreted at all, is what actually closes the bug: the previous
@@ -261,6 +269,11 @@ instead of kana."
                 this-command command)
           (skk-ime-session--call-command command))))
       (setf (skk-ime-session-last-command session) this-command)))
+      (error
+       (when (and provider-checkpoint
+                  (equal err '(error "DDSKK provider reply exceeds byte limit")))
+         (skk-ime-session-restore session provider-checkpoint))
+       (signal (car err) (cdr err))))))
 
 (defun skk-ime-session-feed-string (session string)
   "Feed every character in STRING to SESSION and return the final snapshot."
@@ -273,11 +286,15 @@ instead of kana."
       (skk-ime-session--feed-key-in-buffer session key nil))
     (skk-ime-session-snapshot session)))
 
-(defun skk-ime-session-control (session control &optional argument)
+(defun skk-ime-session-control (session control &optional argument omit-snapshot)
   "Apply native CONTROL to SESSION and return its state snapshot.
 
 CONTROL is one of `backspace', `convert', `previous', `commit', `cancel',
 `quit', `to-hiragana', or `to-katakana'.
+
+When OMIT-SNAPSHOT is non-nil, apply the same vendor control and update
+the last command, returning nil instead of copying the complete candidate
+list. The caller must inspect native state and publish its final snapshot.
 
 Point-at-end invariant: this client never moves the caret inside a
 composition -- the TSF layer claims no arrow keys and the wire protocol
@@ -411,7 +428,7 @@ itself leaves it while that one request is still being processed."
         (t nil)))
       (_ (error "Unknown DDSKK IME control: %S" control)))
     (setf (skk-ime-session-last-command session) control)
-    (skk-ime-session-snapshot session)))
+    (unless omit-snapshot (skk-ime-session-snapshot session))))
 
 (defun skk-ime-session-snapshot (session)
   "Return a platform-neutral snapshot of SESSION.
