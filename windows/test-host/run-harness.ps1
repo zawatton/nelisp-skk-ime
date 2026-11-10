@@ -70,6 +70,9 @@ param(
   [string]$EngineHostPath = "",
   [string]$EngineExecutablePath = "",
   [string]$RepositoryPath = "",
+  [string]$InputMethod = "",
+  [string]$MethodStagePath = "",
+  [string]$DictionaryFilesPath = "",
   [string]$RomajiProbePath = "",
   [switch]$RomajiRulesOnly,
 
@@ -246,15 +249,23 @@ $env:NATIVEIME_TEST_CARET_MAP = if ($CaretMapName) { $CaretMapName } else { "Loc
 # when every executable path is supplied explicitly.
 New-Item -Path $regPath -Force | Out-Null
 $initialEngine = if ($env:NELISP_IME_ENGINE) { $env:NELISP_IME_ENGINE } else { 'ddskk' }
+if ($InputMethod) { $initialEngine = 'quail' }
 foreach ($entry in @{
   EngineHost=$engineHost; EngineExecutable=$engineExecutable; Repository=$repository
   Engine=$initialEngine; UserJisyoPath=$tempJisyo
-  DictionaryFiles=(Join-Path $PSScriptRoot 'data\behavior-jisyo.utf8')
+  DictionaryFiles=$(if ($DictionaryFilesPath) { [IO.Path]::GetFullPath($DictionaryFilesPath) } else { Join-Path $PSScriptRoot 'data\behavior-jisyo.utf8' })
 }.GetEnumerator()) {
   New-ItemProperty -Path $regPath -Name $entry.Key -Value $entry.Value -PropertyType String -Force | Out-Null
 }
 if ($CoreDllPath) {
   New-ItemProperty -Path $regPath -Name CoreDll -Value ([IO.Path]::GetFullPath($CoreDllPath)) -PropertyType String -Force | Out-Null
+}
+if ($InputMethod) {
+  foreach ($entry in @{InputMethodTransport='quail';InputMethod=$InputMethod;
+                       InputMethodCatalog=(Join-Path $repository 'input-methods.ini')}.GetEnumerator()) {
+    New-ItemProperty -Path $regPath -Name $entry.Key -Value $entry.Value -PropertyType String -Force | Out-Null
+  }
+  $env:NATIVEIME_TEST_METHOD_STAGE = $MethodStagePath
 }
 New-ItemProperty -Path $regPath -Name SkkServEnable -Value $SkkServEnable -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $regPath -Name SkkServHost -Value "127.0.0.1" -PropertyType String -Force | Out-Null

@@ -7,6 +7,7 @@ struct Child {
   HANDLE input = nullptr;
   HANDLE output = nullptr;
   std::string engine;
+  std::string method;  // Actual provider behind a fixed generic transport.
   ULONGLONG started = 0;
   bool exit_logged = false;
   bool wire_checked = false;

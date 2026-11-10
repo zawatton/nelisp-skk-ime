@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "id": "ddskk",
+  "label": "DDSKK (SKK)",
+  "description": "GNU DDSKK with the existing dictionary and learning protocol.",
+  "adapter": "ddskk",
+  "engine": "ddskk",
+  "load": [],
+  "files": []
+}

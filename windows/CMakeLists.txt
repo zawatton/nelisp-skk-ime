@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(ddskk_ime_windows LANGUAGES CXX RC)
+option(NATIVEIME_MACHINE_LOADER "Restrict machine-registered shim activation to medium or lower processes" OFF)
 
 add_library(nativeime-local-index STATIC src/local_index.cpp src/engine_protocol.cpp)
 target_compile_features(nativeime-local-index PUBLIC cxx_std_20)
@@ -11,7 +12,8 @@ set(NATIVEIME_CORE_SOURCES
   src/core_entry.cpp src/text_service.cpp src/candidate_ui.cpp
   src/display_attribute.cpp src/langbar_button.cpp src/mode_indicator.cpp
   src/realtime_frontend.cpp src/engine_client.cpp src/engine_protocol.cpp
-  src/inline_preedit.cpp src/auto_pair.cpp src/local_conversion.cpp)
+  src/inline_preedit.cpp src/auto_pair.cpp src/local_conversion.cpp
+  src/background_dispatcher.cpp src/background_input.cpp)
 function(nativeime_dll target)
   target_compile_features(${target} PRIVATE cxx_std_20)
   target_compile_definitions(${target} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
@@ -21,6 +23,9 @@ endfunction()
 add_library(ddskk-ime SHARED src/ddskk-ime.def src/ddskk-ime.rc src/dllmain.cpp
   src/shim_service.cpp src/display_attribute.cpp src/langbar_button.cpp src/mode_indicator.cpp)
 nativeime_dll(ddskk-ime)
+if(NATIVEIME_MACHINE_LOADER)
+  target_compile_definitions(ddskk-ime PRIVATE NATIVEIME_MACHINE_LOADER)
+endif()
 add_library(ddskk-ime-core SHARED ${NATIVEIME_CORE_SOURCES})
 nativeime_dll(ddskk-ime-core)
 target_compile_definitions(ddskk-ime-core PRIVATE NATIVEIME_CORE_BUILD)
@@ -39,6 +44,13 @@ target_compile_definitions(ddskk-ime-core-bad-abi PRIVATE NATIVEIME_CORE_BAD_ABI
 target_compile_definitions(ddskk-ime-core-bad-init PRIVATE NATIVEIME_CORE_FAIL_INIT)
 
 enable_testing()
+add_executable(ddskk-machine-loader-guard-test test/machine_loader_guard_test.cpp)
+target_include_directories(ddskk-machine-loader-guard-test PRIVATE src)
+target_compile_features(ddskk-machine-loader-guard-test PRIVATE cxx_std_20)
+target_compile_definitions(ddskk-machine-loader-guard-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(ddskk-machine-loader-guard-test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ddskk-machine-loader-guard-test PRIVATE advapi32 ole32 uuid)
+add_test(NAME ddskk-machine-loader-guard-test COMMAND ddskk-machine-loader-guard-test)
 function(nativeime_test target)
   add_test(NAME ${target} COMMAND powershell -NoProfile -ExecutionPolicy Bypass
     -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
@@ -49,8 +61,22 @@ add_executable(nativeime-local-conversion-test test/local_conversion_test.cpp
 target_include_directories(nativeime-local-conversion-test PRIVATE src)
 target_compile_features(nativeime-local-conversion-test PRIVATE cxx_std_20)
 target_compile_options(nativeime-local-conversion-test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(nativeime-local-conversion-test PRIVATE nativeime-local-index)
+target_link_libraries(nativeime-local-conversion-test PRIVATE nativeime-local-index user32)
 nativeime_test(nativeime-local-conversion-test)
+set(NATIVEIME_NOTIFY_LOCAL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/local_conversion.cpp"
+  CACHE FILEPATH "Local publisher source for notification negative control")
+set(NATIVEIME_NOTIFY_HOST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/main.cpp"
+  CACHE FILEPATH "Host publisher source for notification negative control")
+add_executable(nativeime-state-mirror-notify-test test/state_mirror_notify_test.cpp
+  "${NATIVEIME_NOTIFY_LOCAL_SOURCE}" src/engine_client.cpp)
+target_include_directories(nativeime-state-mirror-notify-test PRIVATE src host)
+target_compile_features(nativeime-state-mirror-notify-test PRIVATE cxx_std_20)
+target_compile_definitions(nativeime-state-mirror-notify-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(nativeime-state-mirror-notify-test PRIVATE NATIVEIME_NOTIFY_HOST_SOURCE="${NATIVEIME_NOTIFY_HOST_SOURCE}")
+target_compile_options(nativeime-state-mirror-notify-test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(nativeime-state-mirror-notify-test PRIVATE nativeime-local-index ws2_32 advapi32 user32)
+nativeime_test(nativeime-state-mirror-notify-test)
+set_tests_properties(nativeime-state-mirror-notify-test PROPERTIES TIMEOUT 30)
 add_executable(ddskk-engine-protocol-test
   test/engine_protocol_test.cpp
   src/engine_protocol.cpp)
@@ -59,6 +85,18 @@ target_compile_features(ddskk-engine-protocol-test PRIVATE cxx_std_20)
 target_compile_definitions(ddskk-engine-protocol-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(ddskk-engine-protocol-test PRIVATE /W4 /permissive- /utf-8)
 nativeime_test(ddskk-engine-protocol-test)
+
+add_executable(ddskk-background-dispatcher-test
+  test/background_dispatcher_test.cpp
+  src/background_dispatcher.cpp
+  src/background_input.cpp
+  src/engine_protocol.cpp)
+target_include_directories(ddskk-background-dispatcher-test PRIVATE src)
+target_compile_features(ddskk-background-dispatcher-test PRIVATE cxx_std_20)
+target_compile_definitions(ddskk-background-dispatcher-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(ddskk-background-dispatcher-test PRIVATE /W4 /permissive- /utf-8)
+nativeime_test(ddskk-background-dispatcher-test)
+set_tests_properties(ddskk-background-dispatcher-test PROPERTIES TIMEOUT 60)
 
 add_executable(ddskk-engine-client-test
   test/engine_client_test.cpp
@@ -85,8 +123,54 @@ target_include_directories(ddskk-display-attribute-test PRIVATE src)
 target_compile_features(ddskk-display-attribute-test PRIVATE cxx_std_20)
 target_compile_definitions(ddskk-display-attribute-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(ddskk-display-attribute-test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(ddskk-display-attribute-test PRIVATE oleaut32 uuid)
+target_link_libraries(ddskk-display-attribute-test PRIVATE ole32 oleaut32 uuid)
 nativeime_test(ddskk-display-attribute-test)
+
+# Compile the actual service against the private TSF document from test-host.
+# The alternate source is solely for a read-only pre-fix negative control.
+set(NATIVEIME_ATTRIBUTE_SERVICE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/text_service.cpp"
+    CACHE FILEPATH "TextService source used only by composition-attribute regression")
+set(NATIVEIME_ATTRIBUTE_SOURCES ${NATIVEIME_CORE_SOURCES})
+list(REMOVE_ITEM NATIVEIME_ATTRIBUTE_SOURCES src/text_service.cpp)
+add_executable(ddskk-composition-attribute-test test-host/composition_attribute_test.cpp
+    ${NATIVEIME_ATTRIBUTE_SOURCES} "${NATIVEIME_ATTRIBUTE_SERVICE_SOURCE}")
+target_include_directories(ddskk-composition-attribute-test PRIVATE src)
+nativeime_dll(ddskk-composition-attribute-test)
+target_compile_definitions(ddskk-composition-attribute-test PRIVATE NATIVEIME_CORE_BUILD)
+target_link_libraries(ddskk-composition-attribute-test PRIVATE nativeime-local-index)
+nativeime_test(ddskk-composition-attribute-test)
+
+add_executable(nativeime-metadata-trace-test test-host/metadata_trace_test.cpp
+    ${NATIVEIME_CORE_SOURCES})
+target_include_directories(nativeime-metadata-trace-test PRIVATE src)
+nativeime_dll(nativeime-metadata-trace-test)
+target_compile_definitions(nativeime-metadata-trace-test PRIVATE NATIVEIME_CORE_BUILD)
+target_link_libraries(nativeime-metadata-trace-test PRIVATE nativeime-local-index)
+nativeime_test(nativeime-metadata-trace-test)
+
+add_executable(ddskk-candidate-action-test test-host/candidate_action_test.cpp
+    ${NATIVEIME_ATTRIBUTE_SOURCES} "${NATIVEIME_ATTRIBUTE_SERVICE_SOURCE}")
+target_include_directories(ddskk-candidate-action-test PRIVATE src)
+nativeime_dll(ddskk-candidate-action-test)
+target_compile_definitions(ddskk-candidate-action-test PRIVATE NATIVEIME_CORE_BUILD)
+target_link_libraries(ddskk-candidate-action-test PRIVATE nativeime-local-index)
+nativeime_test(ddskk-candidate-action-test)
+add_test(NAME ddskk-candidate-action-legacy-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> legacy)
+add_test(NAME ddskk-candidate-enrichment-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> enrichment)
+
+set(NATIVEIME_REGISTRATION_SERVICE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/text_service.cpp" CACHE FILEPATH "Registration/navigation witness service source")
+set(NATIVEIME_REGISTRATION_SOURCES ${NATIVEIME_CORE_SOURCES})
+list(REMOVE_ITEM NATIVEIME_REGISTRATION_SOURCES src/text_service.cpp)
+add_executable(nativeime-registration-navigation-test test-host/registration_navigation_test.cpp
+    ${NATIVEIME_REGISTRATION_SOURCES} "${NATIVEIME_REGISTRATION_SERVICE_SOURCE}")
+target_include_directories(nativeime-registration-navigation-test PRIVATE src)
+nativeime_dll(nativeime-registration-navigation-test)
+target_compile_definitions(nativeime-registration-navigation-test PRIVATE NATIVEIME_CORE_BUILD)
+target_link_libraries(nativeime-registration-navigation-test PRIVATE nativeime-local-index)
 
 add_executable(ddskk-langbar-button-test
   test/langbar_button_test.cpp src/langbar_button.cpp)
@@ -170,20 +254,30 @@ target_compile_options(ddskk-ime-config PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ddskk-ime-config PRIVATE advapi32 user32)
 
 
-add_executable(ddskk-engine-host host/main.cpp)
+set(NATIVEIME_HOST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/main.cpp"
+  CACHE FILEPATH "Host source for isolated regression controls")
+add_executable(ddskk-engine-host "${NATIVEIME_HOST_SOURCE}")
+target_include_directories(ddskk-engine-host PRIVATE host)
 target_compile_features(ddskk-engine-host PRIVATE cxx_std_20)
 target_compile_definitions(ddskk-engine-host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(ddskk-engine-host PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(ddskk-engine-host PRIVATE ws2_32 advapi32)
+target_link_libraries(ddskk-engine-host PRIVATE ws2_32 advapi32 user32)
 target_link_libraries(ddskk-engine-host PRIVATE nativeime-local-index)
 
 add_executable(ddskk-host-utf8-protocol-test test-host/host_utf8_protocol_test.cpp)
 target_compile_features(ddskk-host-utf8-protocol-test PRIVATE cxx_std_20)
 target_compile_definitions(ddskk-host-utf8-protocol-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(ddskk-host-utf8-protocol-test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(ddskk-host-utf8-protocol-test PRIVATE ws2_32 advapi32)
+target_link_libraries(ddskk-host-utf8-protocol-test PRIVATE ws2_32 advapi32 user32)
 target_link_libraries(ddskk-host-utf8-protocol-test PRIVATE nativeime-local-index)
 nativeime_test(ddskk-host-utf8-protocol-test)
+
+add_executable(ddskk-client-mode-sync-test test-host/client_mode_sync_test.cpp)
+target_compile_features(ddskk-client-mode-sync-test PRIVATE cxx_std_20)
+target_compile_definitions(ddskk-client-mode-sync-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(ddskk-client-mode-sync-test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ddskk-client-mode-sync-test PRIVATE advapi32 user32)
+nativeime_test(ddskk-client-mode-sync-test)
 
 add_executable(ddskk-engine-e2e-test
   test/engine_e2e_test.cpp src/engine_client.cpp src/engine_protocol.cpp)

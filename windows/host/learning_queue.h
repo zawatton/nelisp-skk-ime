@@ -136,6 +136,12 @@ class LearningQueue {
   uint64_t OverlayGeneration() const { return overlay_generation_.load(std::memory_order_acquire); }
   uint64_t SnapshotGeneration() const { return overlay_snapshot_generation_; }
   uint64_t OverlayRevision() const { return overlay_.revision_; }
+  std::pair<size_t, size_t> PendingOverlay() {
+    std::lock_guard lock(mutex_);
+    size_t bytes = 0;
+    for (const auto& content : overlay_jobs_) bytes += content.size();
+    return {overlay_jobs_.size(), bytes};
+  }
   void BeginDrain() {
     { std::lock_guard lock(mutex_); closing_ = true; }
     wake_.notify_one();

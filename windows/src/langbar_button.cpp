@@ -309,6 +309,7 @@ HRESULT LangBarButton::OnClick(TfLBIClick click, POINT, const RECT*) {
   // Kind::kSettings: unchanged engine-selection + settings menu.
   AppendMenuW(menu, MF_STRING, 1, L"DDSKK");
   AppendMenuW(menu, MF_STRING, 4, L"かな漢字変換 (lattice)");
+  AppendMenuW(menu, MF_STRING, 6, L"Quail (GNU Emacs)");
   AppendMenuW(menu, MF_STRING, 2, L"パススルー");
   AppendMenuW(menu, MF_STRING, 5, L"エンジン再起動");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -321,6 +322,7 @@ HRESULT LangBarButton::OnClick(TfLBIClick click, POINT, const RECT*) {
   if (command == 1) handler_->SelectEngineId("ddskk");
   if (command == 2) handler_->SelectEngineId("passthrough");
   if (command == 4) handler_->SelectEngineId("lattice");
+  if (command == 6) handler_->SelectEngineId("quail");
   if (command == 5) handler_->ReloadEngine();
   if (command == 3) handler_->ShowSettings();
   return S_OK;
@@ -330,7 +332,7 @@ HRESULT LangBarButton::InitMenu(ITfMenu* menu) {
   if (kind_ != Kind::kSettings) return S_OK;
   struct Item { UINT id; const wchar_t* text; };
   static constexpr Item items[] = {
-    {1, L"DDSKK"}, {4, L"かな漢字変換 (lattice)"},
+    {1, L"DDSKK"}, {4, L"かな漢字変換 (lattice)"}, {6, L"Quail (GNU Emacs)"},
     {2, L"パススルー"}, {5, L"エンジン再起動"}, {3, L"設定..."}
   };
   HRESULT result = S_OK;
@@ -350,6 +352,7 @@ HRESULT LangBarButton::OnMenuSelect(UINT id) {
   if (id == 1) handler_->SelectEngineId("ddskk");
   if (id == 2) handler_->SelectEngineId("passthrough");
   if (id == 4) handler_->SelectEngineId("lattice");
+  if (id == 6) handler_->SelectEngineId("quail");
   if (id == 5) handler_->ReloadEngine();
   if (id == 3) handler_->ShowSettings();
   return S_OK;
