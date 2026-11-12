@@ -90,7 +90,9 @@ function Require([string]$pattern, [string]$label) {
 # UTF-8 .ps1 as the active ANSI codepage. .NET regex expands \uXXXX itself.
 Require 'AFTER WAIT500 BUF=\[\u868a\].*COMP=-' 'one-character conversion'
 Require 'AFTER WAIT500 BUF=\[\u868a\u6d88\u3048\u308b\].*COMP=-' 'okuri-ari conversion'
-Require '(?s)AFTER Q BUF=\[\u868a\u6d88\u3048\u308b\u25bd\u304b\u306a\].*?AFTER WAIT3000 BUF=\[\u868a\u6d88\u3048\u308b\u304b\u306a\u25bd\] SEL=7,7 COMP=4,7' 'Shift+Q hiragana commit and fresh preedit'
+# Q may be applied before the harness samples the buffer (synchronous
+# provider reply) or after it; only the settled state is the contract.
+Require '(?s)AFTER Q BUF=\[\u868a\u6d88\u3048\u308b(\u25bd\u304b\u306a|\u304b\u306a\u25bd)\].*?AFTER WAIT3000 BUF=\[\u868a\u6d88\u3048\u308b\u304b\u306a\u25bd\] SEL=7,7 COMP=4,7' 'Shift+Q hiragana commit and fresh preedit'
 Require 'AFTER WAIT5000 BUF=\[\u868a\u6d88\u3048\u308b\u304b\u306a\u30ab\u30ca\].*COMP=-' 'lowercase q katakana commit'
 Require 'AFTER WAIT500 BUF=\[\u868a\u6d88\u3048\u308b\u304b\u306a\u30ab\u30ca\u4f73\u5948\].*COMP=-' 'candidate traversal beyond four'
 Require 'AFTER WAIT1700 BUF=\[\u868a\u6d88\u3048\u308b\u304b\u306a\u30ab\u30ca\u4f73\u5948\u25bc\u4f73\u5948\]' 'committed candidate learning'

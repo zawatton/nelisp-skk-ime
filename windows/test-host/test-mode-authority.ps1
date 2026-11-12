@@ -1,0 +1,144 @@
+<#
+.SYNOPSIS
+  Engine-as-input-mode-authority scenarios for one engine (quail, ddskk or
+  lattice), driven through the private TSF harness. Exit code is non-zero on
+  any failed assertion.
+
+.DESCRIPTION
+  Every scenario starts a fresh private engine host (run-harness.ps1), types a
+  key script and asserts the document text. The scenarios check that the core
+  and the provider never disagree about the input mode:
+
+    ctrlj-after-latin   kana, l, Latin typing, Ctrl+J, then "h a" gives a kana
+    provider-sees-mode  l, a, Ctrl+J, then Shift-started "K a" starts a reading
+    katakana-wide       (ddskk, quail) q and L are visible to the provider and
+                        a following normal key agrees with the mode
+    reopen-latin        close and reopen the keyboard in Latin: still Latin
+    reopen-katakana     same for katakana
+    reopen-composing    close with a reading open (the provider resets), reopen:
+                        the last provider-reported mode is requested again
+
+  The inline MODE request scenario is the Emacs-driven open-mode case of
+  test-inline-preedit.py (ddskk only); see -InlineCase.
+
+  Scenarios an engine cannot express are skipped with the reason printed.
+
+.EXAMPLE
+  powershell -File windows\test-host\test-mode-authority.ps1 -Engine quail `
+    -BuildDirectory build\lane-b\Release -EngineExecutablePath $Runtime `
+    -RepositoryPath target\mode-authority-20261111\repo -MethodStagePath $Package
+#>
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][ValidateSet('quail','ddskk','lattice')][string]$Engine,
+  [Parameter(Mandatory)][string]$BuildDirectory,
+  [Parameter(Mandatory)][string]$EngineExecutablePath,
+  [Parameter(Mandatory)][string]$RepositoryPath,
+  [string]$MethodStagePath = '',
+  [string]$LogDirectory = '',
+  [string[]]$Only = @(),
+  [int]$ColdLoadSleepSec = 12
+)
+
+$ErrorActionPreference = 'Stop'
+# -File invocations pass one string; accept a comma-separated list too.
+$Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$utf8 = New-Object Text.UTF8Encoding($false)
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+$harness = Join-Path $PSScriptRoot 'run-harness.ps1'
+$bin = [IO.Path]::GetFullPath($BuildDirectory)
+$repo = [IO.Path]::GetFullPath($RepositoryPath)
+if ($Engine -eq 'quail' -and -not $MethodStagePath) { throw 'quail needs -MethodStagePath' }
+if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot '..\..\target\mode-authority-20261111' }
+$LogDirectory = [IO.Path]::GetFullPath($LogDirectory)
+New-Item -ItemType Directory -Force $LogDirectory | Out-Null
+
+# Regexes stay ASCII-only (\uXXXX): Windows PowerShell 5.1 decodes a BOM-less
+# .ps1 as the ANSI code page.
+$HA = [string][char]0x306f; $A = [string][char]0x3042; $KA = [string][char]0x304b
+$KATA_A = [string][char]0x30a2; $WIDE_A = [string][char]0xff41; $TRI = [string][char]0x25bd
+
+# name, key script, regex that must match, regex that must NOT match, engines
+$scenarios = @(
+  @{ Name='ctrlj-after-latin'; Engines=@('quail','ddskk')
+     Script='WAIT500 l x y z CTRLJ h a SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$HA\]"; Reject='AFTER END BUF=\[[^\]]*ha\]' },
+  @{ Name='ctrlj-after-latin'; Engines=@('lattice')
+     Skip='Lattice has no Latin state: l is a plain romaji key, so there is no Latin to leave' },
+  @{ Name='provider-sees-mode'; Engines=@('ddskk','quail')
+     Script='WAIT500 l a CTRLJ K a SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$TRI$KA\]"; Reject='' },
+  @{ Name='provider-sees-mode'; Engines=@('lattice')
+     Script='WAIT500 CTRLJ k a CTRLJ SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$KA\]"; Reject='' },
+  @{ Name='katakana-wide'; Engines=@('ddskk','quail')
+     Script='WAIT500 q a q a L a CTRLJ a SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$KATA_A$A$WIDE_A$A\]"; Reject='' },
+  @{ Name='katakana-wide'; Engines=@('lattice')
+     Skip='Lattice provider has a single kana state: q and L are not mode keys' },
+  @{ Name='reopen-latin'; Engines=@('ddskk','quail')
+     Script='WAIT500 l IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Match='AFTER END BUF=\[\]'; Reject="AFTER END BUF=\[[^\]]*$A" },
+  @{ Name='reopen-latin'; Engines=@('lattice')
+     Skip='Lattice has no Latin state' },
+  @{ Name='reopen-katakana'; Engines=@('ddskk','quail')
+     Script='WAIT500 q IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$KATA_A\]"; Reject='' },
+  @{ Name='reopen-katakana'; Engines=@('lattice')
+     Script='WAIT500 IMEOFF WAIT500 IMEON WAIT500 k a CTRLJ SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$KA\]"; Reject='' },
+  # Backspace over the marker must leave the marker state (DDSKK
+  # skk-delete-backward-char); otherwise the next Shift-started key is lost.
+  @{ Name='bs-over-marker'; Engines=@('ddskk','quail')
+     Script='WAIT500 K a WAIT300 BS WAIT200 BS WAIT300 K a SETTLE30000:END'
+     Match="AFTER END BUF=\[$TRI$KA\]"; Reject='' },
+  @{ Name='reopen-composing'; Engines=@('ddskk','quail')
+     Script='WAIT500 q K a IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$KATA_A\]"; Reject='' }
+)
+
+function Invoke-Scenario($scenario) {
+  $ErrorActionPreference = 'Continue'
+  $env:DDSKK_HARNESS_DLL_PATH = Join-Path $bin 'ddskk-ime.dll'
+  $env:NELISP_IME_ENGINE = if ($Engine -eq 'lattice') { 'lattice' } else { '' }
+  # Under the Quail transport the default repository serves the generic Quail
+  # adapter (q, l and L are plain letters and Shift is dropped). METHODSTAGE
+  # relaunches the provider from the staged package, which serves the DDSKK
+  # method through its native adapter, as the live install does. The new
+  # provider needs a cold start (several seconds) before keys are typed.
+  $script = if ($Engine -eq 'quail') { 'METHODSTAGE WAIT20000 ' + $scenario.Script } else { $scenario.Script }
+  $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$harness,
+    '-Script',$script,
+    '-EngineHostPath',(Join-Path $bin 'ddskk-engine-host.exe'),
+    '-EngineExecutablePath',$EngineExecutablePath,
+    '-RepositoryPath',$repo,
+    '-TsfHostExe',(Join-Path $bin 'tsf-host.exe'),
+    '-CoreDllPath',(Join-Path $bin 'ddskk-ime-core.dll'),
+    '-ColdLoadSleepSec',$ColdLoadSleepSec,'-DebugLog')
+  if ($Engine -eq 'quail') { $arguments += @('-InputMethod','ddskk','-MethodStagePath',$MethodStagePath) }
+  $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" })
+  $log = Join-Path $LogDirectory ("mode-authority-{0}-{1}.log" -f $Engine, $scenario.Name)
+  [IO.File]::WriteAllLines($log, $lines, $utf8)
+  return @{ Lines=$lines; Log=$log; Exit=$LASTEXITCODE }
+}
+
+$failed = 0
+foreach ($scenario in $scenarios) {
+  if ($scenario.Engines -notcontains $Engine) { continue }
+  if ($Only.Count -and $Only -notcontains $scenario.Name) { continue }
+  if ($scenario.Skip) { Write-Host ("SKIP {0}/{1}: {2}" -f $Engine, $scenario.Name, $scenario.Skip); continue }
+  $result = Invoke-Scenario $scenario
+  $text = $result.Lines -join "`n"
+  $final = ($result.Lines | Where-Object { $_ -match '^AFTER END ' } | Select-Object -Last 1)
+  $ok = $result.Exit -eq 0 -and $text -match $scenario.Match -and
+        (-not $scenario.Reject -or $text -notmatch $scenario.Reject)
+  if ($ok) { Write-Host ("PASS {0}/{1}  {2}" -f $Engine, $scenario.Name, $final) }
+  else {
+    $failed++
+    Write-Host ("FAIL {0}/{1}  exit={2} final=[{3}] log={4}" -f $Engine, $scenario.Name, $result.Exit, $final, $result.Log)
+  }
+}
+if ($failed) { Write-Host "RESULT FAIL ($failed scenario(s))"; exit 1 }
+Write-Host 'RESULT PASS'
+exit 0

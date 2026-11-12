@@ -1,0 +1,68 @@
+#+TITLE: Engine as the single input-mode authority (2026-11-11)
+
+# Objective (agreed with the user on 2026-11-11): for every engine id
+# (ddskk, quail, lattice; passthrough has no mode), the provider's reported
+# input mode is the only authority.  The core may apply a mode change
+# optimistically for latency, but every such change is also sent, in key
+# order, to the provider, and the next provider reply wins.  The host-side
+# client-mode-sync workaround is removed.  Done = harness scenarios pass
+# for each engine and the user confirms live in Windows Terminal and Emacs.
+#
+# Evidence logs live under target/mode-authority-20261111/ (untracked);
+# record their sha256 here when a run passes.
+
+* S1 Host workaround removed
+
+** S1.1 client_mode_sync.h and its unit test no longer exist
+cmd: test ! -e windows/host/client_mode_sync.h && test ! -e windows/test-host/client_mode_sync_test.cpp
+
+** S1.2 No source, build or doc file references the workaround
+cmd: ! git grep -n -I -e client_mode_sync -e ClientWorkerMode -e ReadClientModePublication -e client-mode-sync -- windows README.org README.md docs
+
+** S1.3 Host and core build, and the existing DDSKK behaviour harness passes on the new host
+# The Shift+Q assertion was stale (red on base too): Q is now applied before
+# the harness samples; the settled state is unchanged and still asserted.
+evidence: target/mode-authority-20261111/behavior-new2.log sha256=966554acf0b31a87d9816f6cdd441935a0bc7be15fa3d4afba2be375eed6e607
+
+* S2 Core mode writes go through the provider
+
+** S2.1 A guard script lists every mode-state assignment and fails outside the allowlisted helpers
+cmd: python windows/test-host/check-mode-authority.py
+
+** S2.2 The guard detects a planted local-only mode write (negative control)
+cmd: python windows/test-host/check-mode-authority.py --self-test
+
+** S2.3 Mode-authority harness passes for quail (Ctrl+J then kana, inline MODE latin/kana, close and reopen)
+# test-mode-authority.ps1 -Engine quail (METHODSTAGE: native DDSKK adapter) 6/6 and
+# test-inline-preedit.py --case emacs-evil-mode-flow; base build is red on the inline case.
+evidence: target/mode-authority-20261111/evidence-quail.txt sha256=1c4b99ea2a7b03037f92b13d14f3dde8a919dee23c0fed9f4c3cd7b0f7f258f3
+
+** S2.4 Mode-authority harness passes for ddskk (same scenarios plus l, L, q)
+evidence: target/mode-authority-20261111/evidence-ddskk.txt sha256=24a7dc80c71f487dff31b731b9018a37eedb1d2082df3b9bc569741c9bf1a2b7
+
+** S2.5 Mode-authority harness passes for lattice (Ctrl+J, l, inline MODE)
+# Latin-only scenarios are skipped (no Latin state in the provider); inline
+# MODE latin is a client-side passthrough and MODE kana resumes kana.
+evidence: target/mode-authority-20261111/evidence-lattice.txt sha256=50c04e323e043dc0688e858453653c99a3d561f6ebdbf3c5c3b92fcfaf87072c
+
+** S2.6 Existing regressions pass: ctest Release unit tests and test-ddskk-behavior.ps1
+evidence: target/mode-authority-20261111/ctest-w2.log sha256=08bb873251ca9ff4c49921cd757c394d719fbce0656668f3500fc126528586a1
+evidence: target/mode-authority-20261111/behavior-new2.log sha256=966554acf0b31a87d9816f6cdd441935a0bc7be15fa3d4afba2be375eed6e607
+
+* S3 Live confirmation
+
+** S3.1 Rebuilt core and host are deployed live with a rollback point
+# 2026-11-12: core deployed as core-20261112-074354-c7875c2428b54e769ae6704d15eb00ab;
+# rollback = core-20261111-123725-dceeb82194a84a2caf8cc93170b3f448. Host not yet:
+# deploy-live -HostExe -PolicyExecutable <current HostPolicyExecutable> refuses while
+# the live host singleton runs (no handover API); it needs the user to stop the
+# host at an idle boundary. Registry was left unchanged by the refused attempt.
+pending
+
+** S3.2 User confirms Windows Terminal: Ctrl+J, Shift-started conversion and mode indicator stay consistent
+# 2026-11-12: user confirmed the Shift-started key loss is resolved (engine fix,
+# methods-99c761db); Ctrl+J and the indicator not yet explicitly confirmed.
+pending
+
+** S3.3 User confirms Emacs: Esc to normal gives Latin, insert gives kana, no mode drift while typing
+pending

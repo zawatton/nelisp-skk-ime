@@ -100,7 +100,7 @@ def main():
     p = argparse.ArgumentParser()
     for name in ('dll', 'core', 'tsf-host', 'engine-host', 'runtime', 'artifacts'):
         p.add_argument('--' + name, required=True)
-    p.add_argument('--case', choices=('inline', 'missing', 'wrong', 'drop', 'emacs', 'pair', 'pair-legacy', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-provider-restored', 'emacs-registration-nested'), default='inline')
+    p.add_argument('--case', choices=('inline', 'missing', 'wrong', 'drop', 'emacs', 'pair', 'pair-legacy', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-evil-mode-flow', 'emacs-provider-restored', 'emacs-registration-nested'), default='inline')
     p.add_argument('--custom-symbol-rules', action='store_true')
     p.add_argument('--map-during-reading', action='store_true')
     p.add_argument('--key-gap', type=int, choices=(0, 10, 20), default=0)
@@ -109,6 +109,10 @@ def main():
     p.add_argument('--selection-unavailable', action='store_true',
                    help='Model an IMM32 host that rejects explicit caret selection')
     p.add_argument('--cold-load', type=int, default=45)
+    p.add_argument('--input-method', default=None,
+                   help='Passed to run-harness.ps1 -InputMethod (requires --method-stage)')
+    p.add_argument('--method-stage', default=None,
+                   help='Staged method package; the script is prefixed with METHODSTAGE WAIT20000')
     p.add_argument('--local-conversion', action='store_true')
     p.add_argument('--repository', default=None)
     p.add_argument('--engine-repository', default=None,
@@ -162,7 +166,7 @@ def main():
                 return
             while not done.is_set() and not pidfile.exists():
                 time.sleep(.02)
-            if done.is_set() or args.case in ('missing', 'emacs', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-provider-restored', 'emacs-registration-nested'):
+            if done.is_set() or args.case in ('missing', 'emacs', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-evil-mode-flow', 'emacs-provider-restored', 'emacs-registration-nested'):
                 return
             pid = int(pidfile.read_text())
             published_token = 'f' * 32 if args.case == 'wrong' else token
@@ -260,6 +264,15 @@ def main():
                   'N a i SPACE WAIT100 ENTER SETTLE8000:END WAIT500')
     if args.case == 'emacs-open-mode':
         script = 'IMEOFF WAIT2500 CLIENT IMEON WAIT100 CLIENT n a i WAIT100 CLIENT CTRLJ WAIT100 CLIENT n a i WAIT100 CLIENT ENTER SETTLE8000:END WAIT500'
+    if args.case == 'emacs-evil-mode-flow':
+        # IME stays open throughout. WAIT101/WAIT102 are markers the Emacs
+        # subscriber turns into MODE latin / MODE kana (Evil Esc / insert).
+        # The long WAIT after each marker leaves time for the MODE-APPLIED ack.
+        script = ('IMEOFF WAIT2500 CLIENT IMEON WAIT100 CLIENT k a WAIT100 CLIENT '
+                  'CTRLJ WAIT100 CLIENT WAIT101 WAIT2000 CLIENT n a i WAIT100 CLIENT '
+                  'WAIT102 WAIT2000 CLIENT n a i WAIT100 CLIENT ENTER SETTLE8000:END WAIT500')
+        if args.method_stage:
+            script = 'METHODSTAGE WAIT20000 ' + script
     if args.q_regression:
         assert args.case == 'emacs' and not args.cycle_regression
         script = ('WAIT2500 K a n a q SETTLE30000:q '
@@ -281,8 +294,12 @@ def main():
     command += ['-DebugLog']
     if args.case == 'emacs-provider-restored':
         command[command.index('-Script') + 1] = 'KEYGAP0 WAIT2500 N a i SPACE WAIT4000 LEFT WAIT100 a ASYNCWRITE SPACE ASYNCFLUSH ENTER SETTLE8000:END'
-    if args.case == 'emacs-open-mode':
+    if args.case in ('emacs-open-mode', 'emacs-evil-mode-flow'):
         command += ['-PublishState']
+    if args.input_method:
+        command += ['-InputMethod', args.input_method]
+    if args.method_stage:
+        command += ['-MethodStagePath', str(Path(args.method_stage).resolve())]
     if args.local_conversion:
         command += ['-LocalConversion', '1']
     env = os.environ.copy()
@@ -301,6 +318,7 @@ def main():
         env['NATIVEIME_TEST_SELECTION_UNAVAILABLE'] = '1'
     if args.cycle_regression:
         env['NATIVEIME_TEST_CANDIDATE_CONTROL_FAIL_MS'] = '1600'
+    env['INLINE_TEST_MODE_SEQ'] = '1' if args.case == 'emacs-evil-mode-flow' else ''
     env['INLINE_TEST_OPEN_MODE'] = 'latin' if args.case == 'emacs-open-mode' else ''
     env['INLINE_TEST_PIDFILE'] = str(pidfile)
     env['NELISP_IME_INLINE_DIR'] = str(directory)
@@ -351,7 +369,7 @@ def main():
             observer = subprocess.Popen([os.sys.executable,
                 str(root / 'windows/test-host/candidate-window-observer.py'),
                 str(directory), str(artifacts), caret_map])
-        if args.case in ('emacs', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-provider-restored', 'emacs-registration-nested'):
+        if args.case in ('emacs', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-evil-mode-flow', 'emacs-provider-restored', 'emacs-registration-nested'):
             # Same prefix required for every PowerShell launch of Emacs.
             emacs_command = "$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L emacs -l windows/test-host/inline-emacs-subscriber.el"
             emacs = subprocess.Popen(['powershell', '-NoProfile', '-Command', emacs_command], cwd=root, env=env)
@@ -434,6 +452,35 @@ def main():
         assert 'MODEACK MODE-APPLIED latin' in rendered and 'BUFFER_UNCHANGED=t' in rendered, rendered
         assert emacs.returncode == 0
         print('PASS real Emacs open-mode latin open=1 label=SKK C-j=hiragana unchanged_typing=1 checkpoints=5 cleanup=confirmed')
+        return
+    if args.case == 'emacs-evil-mode-flow':
+        lattice = os.environ.get('NELISP_IME_ENGINE') == 'lattice'
+        states = re.findall(r'^CLIENT mode=(\S+) open=(\d+) composing=(\d+) sequence=(\d+)', host_text, re.MULTILINE)
+        assert len(states) == 8, states
+        assert states[1][1] == '1' and states[2][1] == '1', states
+        rendered = (directory / 'emacs.log').read_text(encoding='utf-8')
+        acks = re.findall(r'^MODEACK (MODE-APPLIED \S+)', rendered, re.MULTILINE)
+        i101, i102 = host_text.index('AFTER WAIT101 '), host_text.index('AFTER WAIT102 ')
+        between = host_text[i101:i102]
+        typed = re.findall(r'^AFTER [nai] BUF=\[([^\]]*)\] SEL=\d+,\d+ COMP=(\S+)', between, re.MULTILINE)
+        print('EVIL_FLOW states=' + repr([s[:3] for s in states]) + ' acks=' + repr(acks))
+        assert len(acks) == 2, acks
+        # Lattice has no Latin state of its own. Observed on this build: the
+        # core still applies MODE latin and publishes it, so the expectation is
+        # the same as for the Quail engines: no desync between the published
+        # mode and the provider, and kana typing resumes after MODE kana. The
+        # only difference is that lattice shows an uncommitted reading as
+        # mode=preedit composing=1, so the last checkpoint is relaxed for it.
+        assert states[4][:3] == ('latin', '1', '0') and states[5][:3] == ('latin', '1', '0'), states
+        assert states[6][:3] == ('hiragana', '1', '0'), states
+        assert states[7][0] == ('preedit' if lattice else 'hiragana') and states[7][1] == '1', states
+        assert 'MODE-APPLIED latin' in acks[0] and 'MODE-APPLIED kana' in acks[1], acks
+        # Keys typed in latin state belong to the application.
+        assert typed and all(buf == 'か' and comp == '-' for buf, comp in typed), typed
+        assert 'AFTER END BUF=[かない] SEL=3,3 COMP=-' in host_text, host_text[-3000:]
+        assert 'COMPOSITION START' not in host_text
+        assert emacs.returncode == 0
+        print('PASS real Emacs evil mode flow latin->kana lattice=%s' % lattice)
         return
     if args.case == 'emacs-provider-restored':
         debug = '\n'.join(f.read_text(encoding='utf-8') for f in artifacts.rglob('dll-debug.log'))

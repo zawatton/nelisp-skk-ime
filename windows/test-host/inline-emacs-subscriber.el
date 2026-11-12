@@ -10,6 +10,12 @@
        (coding-system-for-write 'utf-8-unix)
        (pairing (member (getenv "INLINE_TEST_PAIR") '("1" "2")))
        (imported-text "")
+       ;; Mode-sequence probe: the script marks the points where Evil would
+       ;; change state with the tokens WAIT101 (Esc: latin) and WAIT102
+       ;; (insert: kana). The marker is observed in the host log and the
+       ;; request goes through the real MODE sender.
+       (mode-seq (equal (getenv "INLINE_TEST_MODE_SEQ") "1"))
+       (mode-sent 0)
        (deadline (+ (float-time) (if (getenv "INLINE_TEST_TIMEOUT_SEC")
                                    (string-to-number (getenv "INLINE_TEST_TIMEOUT_SEC")) 150))))
   (with-temp-buffer
@@ -79,7 +85,26 @@
                           (with-current-buffer "*inline-integrated-probe*"
                             (insert-before-markers opener)
                             (run-hooks 'post-command-hook)))
-                        (setq imported-text committed))))))))
+                        (setq imported-text committed)))))))
+          (when mode-seq
+            (let* ((artifacts (getenv "INLINE_TEST_ARTIFACTS"))
+                   (text (mapconcat
+                          (lambda (file)
+                            (with-temp-buffer
+                              (let ((coding-system-for-read 'utf-8))
+                                (insert-file-contents file))
+                              (buffer-string)))
+                          (file-expand-wildcards
+                           (expand-file-name "harness-*/tsf.stdout.log" artifacts))
+                          ""))
+                   (wanted (cond ((and (< mode-sent 1)
+                                       (string-match-p "^AFTER WAIT101 " text)) 'latin)
+                                 ((and (= mode-sent 1)
+                                       (string-match-p "^AFTER WAIT102 " text)) 'kana))))
+              (when wanted
+                (setq nelisp-ime-emacs--pending-open-mode wanted)
+                (nelisp-ime-emacs--send-open-mode)
+                (setq mode-sent (1+ mode-sent))))))
           (when pairing
             (let ((result (with-current-buffer "*inline-integrated-probe*"
                             (format "PAIR_BUFFER=%s POINT=%d\n" (buffer-string) (point)))))
