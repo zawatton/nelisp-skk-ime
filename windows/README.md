@@ -52,13 +52,8 @@ and return to hiragana. Lowercase `l` selects ASCII input. A Windows
 input-method options entry is exposed through `ITfFnConfigure`; the initial
 dialog documents the active keys. Editable persisted options are not yet wired.
 
-With the generic Windows transport, the host also reconciles a local
-`Ctrl+J` mode change with the DDSKK worker before the next key. It enables
-the existing per-application `PublishState` option when absent; an explicit
-zero remains disabled. Only a fresh, revision-fenced, idle hiragana snapshot
-for the identified pipe client's sole known editing session can trigger
-the same-session DDSKK control. Ambiguous publications are discarded.
-This compatibility path requires no application DLL replacement.
+The host no longer reconciles client-side mode changes with the DDSKK worker;
+the core keeps the provider authoritative for input mode.
 When DDSKK is the active input profile, an `ITfLangBarItemButton` named
 `DDSKK` is added with `TF_LBI_STYLE_SHOWNINTRAYONLY`, targeting the taskbar
 input-indicator area. Its left-click action opens the same settings/help dialog.

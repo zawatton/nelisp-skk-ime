@@ -272,12 +272,12 @@ target_link_libraries(ddskk-host-utf8-protocol-test PRIVATE ws2_32 advapi32 user
 target_link_libraries(ddskk-host-utf8-protocol-test PRIVATE nativeime-local-index)
 nativeime_test(ddskk-host-utf8-protocol-test)
 
-add_executable(ddskk-client-mode-sync-test test-host/client_mode_sync_test.cpp)
-target_compile_features(ddskk-client-mode-sync-test PRIVATE cxx_std_20)
-target_compile_definitions(ddskk-client-mode-sync-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
-target_compile_options(ddskk-client-mode-sync-test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(ddskk-client-mode-sync-test PRIVATE advapi32 user32)
-nativeime_test(ddskk-client-mode-sync-test)
+
+add_executable(ddskk-pending-composition-test test-host/pending_composition_test.cpp)
+target_compile_features(ddskk-pending-composition-test PRIVATE cxx_std_20)
+target_compile_definitions(ddskk-pending-composition-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(ddskk-pending-composition-test PRIVATE /W4 /permissive- /utf-8)
+nativeime_test(ddskk-pending-composition-test)
 
 add_executable(ddskk-engine-e2e-test
   test/engine_e2e_test.cpp src/engine_client.cpp src/engine_protocol.cpp)

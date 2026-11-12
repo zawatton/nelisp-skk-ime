@@ -30,7 +30,7 @@
 #include "../src/local_index.h"
 #include "../src/engine_protocol.h"
 #include "learning_queue.h"
-#include "client_mode_sync.h"
+#include "pending_composition.h"
 
 #include <algorithm>
 #include <array>
@@ -2692,8 +2692,6 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
   bool connected = true;
   ULONG client_pid = 0;
   GetNamedPipeClientProcessId(pipe, &client_pid);
-  bool publication_enabled = false;
-  std::unordered_map<std::string, ddskk::host::ClientWorkerMode> client_modes;
   std::unordered_set<std::string> client_sessions;
   while (connected) {
     std::array<char, 8192> request_buffer{};
@@ -2751,8 +2749,6 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
     const bool mode_bridge = client_pid && !scoped_id.empty() &&
         std::strtoul(scoped_id.c_str(), nullptr, 10) == client_pid &&
         GenericInputTransport() && InputMethodSetting(L"InputMethod") == L"ddskk";
-    if (mode_bridge && !publication_enabled)
-      publication_enabled = ddskk::host::EnableClientModePublication(client_pid);
     bool publish_response = true;
     bool is_shutdown = request == "SHUTDOWN";
     const bool is_preview = request.rfind("PREVIEW ", 0) == 0;
@@ -2936,39 +2932,6 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
         }
         const bool convert_keys =
             request.rfind("CONTROL CONVERT-KEYS ", 0) == 0;
-        if (mode_bridge && publication_enabled && mode_key) {
-          auto& previous = client_modes[session_id];
-          const DWORD worker_pid = GetProcessId(g_child.process);
-          if (previous.worker_pid != worker_pid) {
-            previous = {};
-            previous.worker_pid = worker_pid;
-          }
-          ddskk::host::ClientModePublication publication;
-          if (ddskk::host::ReadClientModePublication(client_pid, &publication)) {
-            const bool to_hiragana = previous.Consume(publication);
-            bool exclusive = true;
-            for (const auto& [other_session, pid] : g_input_session_pids) {
-              if (other_session != session_id && pid == client_pid &&
-                  g_composing_sessions.contains(other_session)) {
-                exclusive = false;
-                break;
-              }
-            }
-            // The frozen client can handle Ctrl+J locally without notifying
-            // DDSKK. Honor its fresh idle mode edge in this same session.
-            // Idle TIP sessions can outlive their document focus. Only a
-            // competing composition makes the per-process snapshot ambiguous.
-            if (to_hiragana && exclusive) {
-              std::string ignored;
-              if (!Dispatch(g_child, "SESSION " + session_id + " CONTROL CANCEL", &ignored)) {
-                connected = false;
-                break;
-              }
-              LogEvent("client-mode-sync pid=" + std::to_string(client_pid) +
-                  " sequence=" + std::to_string(publication.sequence));
-            }
-          }
-        }
         const bool dispatched = convert_keys
             ? DispatchConvertKeys(g_child, request, &response)
             : Dispatch(g_child, request, &response);
@@ -2997,12 +2960,6 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
         const bool composing = mode == "preedit" || mode == "candidate" ||
                                mode == "registration" || start >= 0 ||
                                (!pending.empty() && pending != "-");
-        if (auto found = client_modes.find(session_id); found != client_modes.end()) {
-          auto& previous = found->second;
-          previous.worker_pid = GetProcessId(g_child.process);
-          previous.mode = mode;
-          previous.composing = composing;
-        }
         const std::string state_owner = scoped_session
             ? session_id
             : "legacy:" + std::to_string(client_id);
@@ -3016,7 +2973,6 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
             engine_request.starts_with("KEY ") || engine_request.starts_with("CONTROL "));
       }
       if (scoped_session && request == "SESSION " + session_id + " CLOSE") {
-        client_modes.erase(session_id);
         const auto owner = g_session_owners.find(session_id);
         if (owner != g_session_owners.end() && owner->second == client_id) {
           g_session_owners.erase(owner);
