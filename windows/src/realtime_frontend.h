@@ -50,6 +50,10 @@ class RealtimeFrontend {
   std::optional<EngineState> Quit();
   // Re-render the original reading after a provider candidate replaces it.
   EngineState RestorePreedit() const;
+  // Reading-only transliteration (DDSKK F6/F7 on a ▽ reading). Unlike
+  // ToHiragana/ToKatakana it never changes the input mode, which only the
+  // provider-confirmed paths in TextService may do.
+  std::optional<EngineState> Transliterate(bool katakana);
   std::optional<EngineState> ToKatakana();
   // DDSKK q in ▽ mode toggles the region and immediately confirms it.
   std::optional<EngineState> CommitKatakana();
@@ -63,6 +67,14 @@ class RealtimeFrontend {
     katakana_ = mode == L"katakana";
     latin_ = mode == L"latin";
     wide_latin_ = mode == L"wide-latin";
+  }
+  // A locally consumed mode key (l, L, q) leaves the target mode here so the
+  // caller can forward the same change to the provider in key order. The
+  // frontend applies it optimistically for latency but is not the authority.
+  std::optional<std::wstring> TakeModeRequest() {
+    auto request = std::move(mode_request_);
+    mode_request_.reset();
+    return request;
   }
   bool composing() const { return preedit_ || !pending_.empty(); }
   bool preedit() const { return preedit_; }
@@ -92,6 +104,9 @@ class RealtimeFrontend {
   void RebuildPreedit();
   static std::wstring Katakana(const std::wstring& text);
 
+  void NoteModeRequest(const wchar_t* mode) { mode_request_ = mode; }
+
+  std::optional<std::wstring> mode_request_;
   bool preedit_ = false;
   bool katakana_ = false;
   bool latin_ = false;

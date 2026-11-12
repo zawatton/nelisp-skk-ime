@@ -382,6 +382,7 @@ struct TextService::ProviderResult {
   std::optional<ddskk::EngineState> registration_learning;
   bool candidate_action = false;
   bool registration_learning_pending = false;
+  bool mode_request = false;
 };
 struct TextService::RegistrationLearningResult {
   TextService* owner;
@@ -797,7 +798,8 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
 }
 
 bool TextService::BeginProviderControl(ddskk::EngineControl control,
-                                       bool apply_state, int candidate_target, bool candidate_action) {
+                                       bool apply_state, int candidate_target, bool candidate_action,
+                                       char32_t follow_key, bool mode_request) {
   if (apply_state) { local_observer_retry_.reset(); local_store_.ReleaseState(); }
   if (provider_window_ == nullptr) return false;
   DWORD test_failure_delay = 0;
@@ -838,7 +840,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
     const auto registration_okuri = capture_learning ? registration_okuri_ : std::wstring{};
     std::thread([this, control, sequence, key_sequence, destination, apply_state, test_failure_delay,
                  candidate, reading, bounded_recovery, registration, candidate_target, candidate_action,
-                 registration_reading, registration_okuri] {
+                 registration_reading, registration_okuri, follow_key, mode_request] {
       const ULONGLONG started = GetTickCount64();
       TracePhase(L"engine-lookup-start", key_sequence, L"engine");
       DelayTestProvider();
@@ -862,6 +864,11 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
                 candidate->candidates.size(), control == ddskk::EngineControl::kCommit, kConversionTimeoutMs,
                 [this, sequence] { return sequence != provider_sequence_.load(std::memory_order_acquire); });
           else state = engine_.SendControl(control, registration ? kModeReplayTimeoutMs : kConversionTimeoutMs);
+          // An input-mode request is one ordered provider transaction: CANCEL
+          // reaches hiragana, then the raw DDSKK key (l, L or q) selects the
+          // target. The engine mutex is held across both, so nothing can
+          // interleave between them.
+          if (follow_key && state) state = engine_.SendKey(follow_key, kInteractiveTimeoutMs);
         }
         if (test_failure_delay) {
           // Simulate a timed-out read after the engine accepted the control.
@@ -1017,6 +1024,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
                                                        std::move(state), apply_state, key_sequence};
       if (result) result->registration_learning = std::move(registration_learning);
       if (result) result->candidate_action = candidate_action;
+      if (result) result->mode_request = mode_request;
       if (result == nullptr ||
           !PostMessageW(destination, kProviderResultMessage, 0,
                         reinterpret_cast<LPARAM>(result))) {
@@ -1207,6 +1215,7 @@ void TextService::CancelPendingProvider() {
   okuri_handoff_failed_ = false;
   okuri_mirrored_keys_ = 0;
   provider_cleanup_pending_ = false;
+  provider_mode_request_in_flight_ = false;
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
   DebugLog(L"Provider cancel seq=%llu",
@@ -1215,6 +1224,143 @@ void TextService::CancelPendingProvider() {
   deferred_provider_keys_.clear();
   provider_conversion_active_ = false;
   engine_.CancelPendingIo();
+}
+
+// ---------------------------------------------------------------------------
+// Input-mode authority.
+//
+// The provider's reported input mode is the single authority for every
+// engine. The core may change the mode locally (for latency) only through
+// RequestInputMode / FeedFrontend, which also send the change to the
+// provider in key order, and may adopt a mode only from a provider reply
+// (AdoptProviderMode). windows/test-host/check-mode-authority.py fails if any
+// other function writes the mode state.
+// ---------------------------------------------------------------------------
+namespace {
+bool IsCompositionPhase(const std::wstring& mode) {
+  return mode == L"preedit" || mode == L"candidate" || mode == L"registration";
+}
+uint8_t ModeCode(const std::wstring& mode) {
+  return mode == L"hiragana" ? 1 : mode == L"katakana" ? 2 : mode == L"latin" ? 3
+       : mode == L"wide-latin" ? 4 : 0;
+}
+}  // namespace
+
+bool TextService::ModeRequestOutstanding() const {
+  return provider_mode_request_in_flight_ ||
+         std::any_of(deferred_provider_keys_.begin(), deferred_provider_keys_.end(),
+                     [](const DeferredProviderKey& key) { return key.mode_target != 0; });
+}
+
+void TextService::AdoptProviderMode(const ddskk::EngineState& state) {
+  const bool phase = IsCompositionPhase(state.mode);
+  // A reply produced before the provider processed a still-pending mode
+  // request carries the old mode; adopting it would revert the optimistic
+  // change. The request's own reply (or the last queued one) decides.
+  if (!phase && ModeRequestOutstanding()) return;
+  kana_mode_ = ddskk::DeriveKanaMode(state);
+  last_engine_mode_ = state.mode;
+  // Composition phases (preedit, candidate, registration) are not input
+  // modes: keep the last real input mode for close/reopen and for requests.
+  if (!phase) last_input_mode_ = state.mode;
+  realtime_frontend_.AdoptMode(state);
+}
+
+bool TextService::BeginProviderModeRequest(uint8_t target) {
+  const char32_t follow = target == 2 ? U'q' : target == 3 ? U'l' : target == 4 ? U'L' : 0;
+  if (!BeginProviderControl(ddskk::EngineControl::kCancel, false, -1, false, follow, true))
+    return false;
+  provider_mode_request_in_flight_ = true;
+  return true;
+}
+
+void TextService::ForwardInputModeToProvider(const std::wstring& mode) {
+  if (engine_id_ == "passthrough" || registration_mode_) return;
+  const uint8_t code = ModeCode(mode);
+  // The Lattice provider has a single kana state: nothing else to request.
+  if (code == 0 || (engine_id_ == "lattice" && code != 1)) return;
+  const bool replaying = in_deferred_replay_ || replaying_confirmation_;
+  const bool busy = provider_pending_.load(std::memory_order_acquire) ||
+      confirmation_pending_ || confirmation_replay_ || confirmation_delivery_pending_ ||
+      provider_conversion_retry_;
+  if (!busy && (deferred_provider_keys_.empty() || replaying)) {
+    if (BeginProviderModeRequest(code)) return;
+    // Could not schedule: have the next transaction resynchronize the session.
+    engine_.MarkNeedsResync();
+    return;
+  }
+  DeferredProviderKey entry;
+  entry.mode_target = code;
+  // While replaying, the queue holds only keys typed after the key being
+  // replayed, so the mode change goes in front of them.
+  if (replaying) deferred_provider_keys_.push_front(entry);
+  else deferred_provider_keys_.push_back(entry);
+  if (confirmation_pending_ || confirmation_replay_) ScheduleConfirmationReplay();
+}
+
+bool TextService::RequestInputMode(const std::wstring& mode) {
+  if (!ddskk_engine_ || engine_id_ == "passthrough" || registration_mode_ || ModeCode(mode) == 0)
+    return false;
+  if (engine_id_ == "lattice" && mode != L"hiragana") return false;
+  realtime_frontend_.SetInputMode(mode);
+  kana_mode_ = mode != L"latin";
+  last_engine_mode_ = mode;
+  last_input_mode_ = mode;
+  ForwardInputModeToProvider(mode);
+  return true;
+}
+
+std::optional<ddskk::EngineState> TextService::FeedFrontend(char32_t key) {
+  auto state = realtime_frontend_.Feed(key);
+  // The frontend consumed l, L or q locally and already applied it; the
+  // provider never saw the key, so send the same change to it in order.
+  if (const auto mode = realtime_frontend_.TakeModeRequest()) {
+    kana_mode_ = *mode != L"latin";
+    last_engine_mode_ = *mode;
+    last_input_mode_ = *mode;
+    ForwardInputModeToProvider(*mode);
+  }
+  return state;
+}
+
+void TextService::NoteCompositionPhase(const std::wstring& phase) {
+  last_engine_mode_ = phase;
+}
+
+void TextService::ResetModeState(const std::wstring& mode) {
+  kana_mode_ = mode != L"latin";
+  last_engine_mode_ = mode;
+  last_input_mode_ = mode;
+}
+
+void TextService::SaveModeBeforeClose() {
+  mode_before_close_kana_ = kana_mode_;
+  engine_mode_before_close_ = last_input_mode_;
+  // A close with an active composition resets the provider session, which
+  // also returns it to hiragana; an idle close leaves its mode untouched.
+  provider_reset_on_close_ = engine_pending_ || registration_mode_ || composition_ != nullptr ||
+      provider_composition_active_ || realtime_frontend_.composing();
+}
+
+void TextService::RestoreModeAfterReopen() {
+  // The provider kept its mode across an idle close, so nothing is written
+  // locally. Only when the close reset the provider is the last provider-
+  // reported mode requested again (ordered, like any other mode change).
+  if (!provider_reset_on_close_) return;
+  provider_reset_on_close_ = false;
+  RequestInputMode(engine_mode_before_close_);
+}
+
+void TextService::RestoreSnapshotMode(bool kana, bool closed_kana, const std::wstring& mode,
+                                      const std::wstring& closed_mode) {
+  // Hot-swap hand-over of the same provider session: the snapshot is the last
+  // mode the provider reported, mirrored as-is.
+  kana_mode_ = kana;
+  mode_before_close_kana_ = closed_kana;
+  last_engine_mode_ = mode;
+  last_input_mode_ = IsCompositionPhase(mode) ? L"hiragana" : mode;
+  engine_mode_before_close_ = closed_mode;
+  realtime_frontend_.SetInputMode(last_input_mode_);
 }
 
 // A local Escape/Ctrl+G restore puts the reading back from
@@ -1267,6 +1413,16 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
     return;
   }
   provider_pending_.store(false, std::memory_order_release);
+  if (result->mode_request) {
+    // The reply to our own mode request is the provider's confirmation. If a
+    // later mode request is still queued, that one stays authoritative and
+    // this reply is already stale (AdoptProviderMode checks the queue).
+    provider_mode_request_in_flight_ = false;
+    if (result->state) {
+      AdoptProviderMode(*result->state);
+      MaybeShowModeIndicator(active_context_, &*result->state);
+    }
+  }
   if (result->candidate_action) { candidate_action_pending_ = false; candidate_terminal_pending_ = false; }
   provider_deadline_ = 0;
   if (provider_window_) KillTimer(provider_window_, 1);
@@ -1400,7 +1556,7 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
       result->state->composition_start < 0) {
     local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
-    realtime_frontend_.AdoptMode(*result->state);
+    AdoptProviderMode(*result->state);
   }
   engine_roundtrip_failed_ = false;
   const bool was_registration = registration_mode_;
@@ -1438,10 +1594,8 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
   }
   engine_pending_ = registration_mode_ || result->state->composition_start >= 0 ||
                     !result->state->pending_romaji.empty();
-  kana_mode_ = ddskk::DeriveKanaMode(*result->state);
-  if (!registration_mode_) last_engine_mode_ = result->state->mode;
+  AdoptProviderMode(*result->state);
   if (registration_mode_) {
-    last_engine_mode_ = result->state->mode;
     QueuePublishedState(&*result->state);
     TracePhase(L"registration-inline-start", result->key_sequence, L"pump");
     const auto presentation = InlinePresentation(*result->state);
@@ -1492,11 +1646,25 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
 
 void TextService::ReplayDeferredProviderKeys() {
   if (confirmation_pending_ || confirmation_replay_) { ScheduleConfirmationReplay(); return; }
+  struct ReplayMarker {
+    bool& flag; bool saved;
+    explicit ReplayMarker(bool& value) : flag(value), saved(value) { flag = true; }
+    ~ReplayMarker() { flag = saved; }
+  } replay_marker{in_deferred_replay_};
   while (!deferred_provider_keys_.empty() && active_context_ != nullptr &&
          !provider_pending_.load(std::memory_order_acquire) && !provider_conversion_retry_) {
     const DeferredProviderKey key = deferred_provider_keys_.front();
     deferred_provider_keys_.pop_front();
-    if (registration_mode_ ||
+    if (key.mode_target) {
+      // A queued input-mode change reaches the provider exactly where it was
+      // typed, before any key that followed it.
+      if (BeginProviderModeRequest(key.mode_target)) return;
+      engine_.MarkNeedsResync();
+      continue;
+    }
+    // Quail keys always replay through OnKeyDown's quail-provider path: the
+    // realtime frontend below is not Quail's input path and silently drops keys.
+    if (registration_mode_ || engine_id_ == "quail" ||
         (key.has_codepoint && key.codepoint == U'l' && !key.control && !key.ctrl_j) ||
         (local_enabled_ && kana_mode_ && !provider_composition_active_)) {
       // A late index must use the same local barriers as fresh typing. The
@@ -1540,7 +1708,7 @@ void TextService::ReplayDeferredProviderKeys() {
       if (key.has_codepoint) {
         if (engine_id_ == "ddskk" && last_engine_mode_ == L"preedit" &&
             realtime_frontend_.okuri_started()) {
-          realtime_frontend_.Feed(key.codepoint);
+          FeedFrontend(key.codepoint);
           RenderLocalOkuri(active_context_);
         }
         // Resolving an okuri prefix can perform a dictionary lookup.
@@ -1572,9 +1740,9 @@ void TextService::ReplayDeferredProviderKeys() {
       state = realtime_frontend_.Backspace();
     } else if (key.ctrl_j) {
       state = realtime_frontend_.Commit();
-      const auto hiragana = realtime_frontend_.ToHiragana();
+      RequestInputMode(L"hiragana");
       if (state) state->mode = L"hiragana";
-      else state = hiragana;
+      else state = realtime_frontend_.RestorePreedit();
     } else if (ddskk::IsQuitKey(key.virtual_key, key.control)) {
       state = realtime_frontend_.Quit();
     } else if (key.virtual_key >= VK_F6 && key.virtual_key <= VK_F10 &&
@@ -1602,7 +1770,7 @@ void TextService::ReplayDeferredProviderKeys() {
         keys.push_back(key.codepoint);
         if (BeginProviderKeys(keys, true)) return;
       }
-      state = realtime_frontend_.Feed(key.codepoint);
+      state = FeedFrontend(key.codepoint);
       if (engine_id_ == "ddskk" && realtime_frontend_.okuri_started()) {
         RenderLocalOkuri(active_context_);
         auto keys = realtime_frontend_.raw_keys();
@@ -1618,8 +1786,7 @@ void TextService::ReplayDeferredProviderKeys() {
 
     engine_pending_ = state->composition_start >= 0 ||
                       !state->pending_romaji.empty();
-    kana_mode_ = ddskk::DeriveKanaMode(*state);
-    last_engine_mode_ = state->mode;
+    AdoptProviderMode(*state);
     auto* edit_session =
         new (std::nothrow) StateEditSession(this, active_context_, *state);
     if (edit_session == nullptr) return;
@@ -1737,7 +1904,7 @@ void TextService::RenderLocalOkuri(ITfContext* context) {
   if (!context) return;
   const auto state = realtime_frontend_.RestorePreedit();
   engine_pending_ = true;
-  last_engine_mode_ = L"preedit";
+  NoteCompositionPhase(L"preedit");
   auto* edit = new (std::nothrow) StateEditSession(this, context, state);
   if (!edit) return;
   HRESULT result = E_FAIL;
@@ -2093,10 +2260,7 @@ void TextService::ApplyKeyboardOpenChange() {
   if (publish_state_ || application_open_mode_ != L"restore") FollowSettings();
   const bool open = ReadKeyboardOpen(keyboard_open_);
   if (open == keyboard_open_) return;
-  if (!open) {
-    mode_before_close_kana_ = kana_mode_;
-    engine_mode_before_close_ = last_engine_mode_;
-  }
+  if (!open) SaveModeBeforeClose();
   keyboard_open_ = open;
 
   // Closing an IME while text is composing must also remove that transient
@@ -2135,27 +2299,15 @@ void TextService::ApplyKeyboardOpenChange() {
       composition_ = nullptr;
     }
   } else if (open) {
-    kana_mode_ = mode_before_close_kana_;
-    last_engine_mode_ = engine_mode_before_close_;
     if (application_open_mode_ != L"restore" && ddskk_engine_) {
-      // The native frontend is authoritative for ordinary keys. Reset both
-      // checkpoints at this explicit application boundary, never in a key callback.
+      // The configured open mode is a mode request like any other. Reset both
+      // checkpoints at this explicit application boundary, never in a key
+      // callback, then ask the provider (in order) for the configured mode.
       CancelPendingProvider();
-      if (!local_enabled_) {
-      std::lock_guard<std::mutex> lock(provider_engine_mutex_);
-      engine_.MarkNeedsResync();
-      auto state = engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
-      realtime_frontend_.SetInputMode(application_open_mode_);
-      if (application_open_mode_ == L"latin") {
-        state = engine_.SendKey(U'l', 1000);
-      } else if (application_open_mode_ == L"katakana") {
-        state = engine_.SendKey(U'q', 1000);
-      }
-      } else {
-        realtime_frontend_.SetInputMode(application_open_mode_);
-      }
-      kana_mode_ = application_open_mode_ != L"latin";
-      last_engine_mode_ = application_open_mode_;
+      if (!local_enabled_) engine_.MarkNeedsResync();
+      RequestInputMode(application_open_mode_);
+    } else {
+      RestoreModeAfterReopen();
     }
   }
   if (!open) published_composing_ = 0;
@@ -2323,7 +2475,13 @@ HRESULT TextService::OnTestKeyDown(ITfContext*, WPARAM wparam, LPARAM lparam,
     debug_exit(-1, -1);
     return S_OK;
   }
-  if (!kana_mode_) {
+  // Quail's provider owns the input mode and processes keys in order. While one
+  // of its requests is in flight or keys are queued, kana_mode_ may be stale
+  // (e.g. Latin from a reply to an earlier `l' while Ctrl+J is still queued),
+  // so claim printable keys and let the ordered provider decide their meaning.
+  const bool quail_ordered = engine_id_ == "quail" && !registration_mode_ &&
+      (provider_pending_.load(std::memory_order_acquire) || !deferred_provider_keys_.empty());
+  if (!kana_mode_ && !quail_ordered) {
     *eaten = FALSE;
     debug_exit(-1, -1);
     return S_OK;
@@ -2372,8 +2530,7 @@ void TextService::SelectInputEngine(bool ddskk) {
     // MaybeShowModeIndicator's label, which should read as
     // latin/direct-input while the IME is disengaged. Forcing it false
     // here is therefore setting a known-correct value, not a stale guess.
-    kana_mode_ = false;
-    last_engine_mode_ = L"latin";
+    ResetModeState(L"latin");
     engine_pending_ = false;
     provider_composition_active_ = false;
   } else if (!was_ddskk) {
@@ -2388,10 +2545,7 @@ void TextService::SelectInputEngine(bool ddskk) {
     // above. It is a safe no-op on the document here, because passthrough
     // guarantees no composition was ever started while it was active.
     const auto state = engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
-    if (state) {
-      kana_mode_ = ddskk::DeriveKanaMode(*state);
-      last_engine_mode_ = state->mode;
-    }
+    if (state) AdoptProviderMode(*state);
   }
   // No ITfContext is available from this langbar-triggered path; the
   // indicator falls back to the mouse cursor position.
@@ -2441,8 +2595,7 @@ void TextService::ToggleInputMode() {
       ? engine_.SendKey(U'l', 1000)
       : engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
   if (!state) return;
-  kana_mode_ = ddskk::DeriveKanaMode(*state);
-  last_engine_mode_ = state->mode;
+  AdoptProviderMode(*state);
   MaybeShowModeIndicator(nullptr, nullptr);
 }
 
@@ -2471,8 +2624,7 @@ void TextService::SelectInputMode(const std::wstring& label) {
   }
   // かな (or anything unrecognized): CANCEL alone already reached it.
   if (!state) return;
-  kana_mode_ = ddskk::DeriveKanaMode(*state);
-  last_engine_mode_ = state->mode;
+  AdoptProviderMode(*state);
   MaybeShowModeIndicator(nullptr, &*state);
 }
 
@@ -2787,8 +2939,9 @@ void TextService::LoadSettings() {
   // Settings that belong to one engine live under its own key, so reread
   // the per-engine copy now that the engine id is known.  The value at the
   // root is the pre-per-engine location and remains the fallback.
-  kana_mode_ = ddskk_engine_ &&
-               ReadEngineDword(engine, L"InitialKanaMode", kana) != 0;
+  ResetModeState(ddskk_engine_ &&
+                 ReadEngineDword(engine, L"InitialKanaMode", kana) != 0
+                     ? L"hiragana" : L"latin");
   engine_pending_ = false;
   provider_composition_active_ = false;
   deferred_provider_keys_.clear();
@@ -2811,7 +2964,6 @@ void TextService::LoadSettings() {
 
   // Seed the baseline label without popping the indicator, so only a
   // real subsequent transition (not this initial load) shows the popup.
-  last_engine_mode_ = L"hiragana";
   last_mode_label_ = ModeIndicatorLabel(kana_mode_, last_engine_mode_);
 }
 
@@ -3470,12 +3622,13 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     local_server_next_ = local_server_menu_ = false;
     provider_composition_active_ = false; provider_candidate_state_.reset();
     engine_.MarkNeedsResync();
-    realtime_frontend_.SetInputMode(L"latin");
+    // `l' is an ordinary mode request: Latin is applied locally for latency
+    // and the same CANCEL + `l' goes to the provider in key order, so the
+    // provider no longer stays in kana while the document is in Latin. The
+    // worker also drops any candidate the provider still held.
+    RequestInputMode(L"latin");
     state = realtime_frontend_.RestorePreedit();
-    // Cleanup stays on the existing worker. Its reply never applies a stale
-    // candidate or changes the locally selected Latin mode.
-    ReleaseEngineConversion();
-    engine_pending_ = false; kana_mode_ = false; last_engine_mode_ = L"latin";
+    engine_pending_ = false;
     CloseCandidateUi();
     const HRESULT edit = ApplyLocalState(context, *state);
     *eaten = TRUE; branch = L"force-latin-l";
@@ -3531,9 +3684,15 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   const bool katakana_q = engine_id_ == "ddskk" && composing &&
                            last_engine_mode_ == L"candidate" &&
                            wparam == 'Q' && key_shift;
+  // See OnTestKeyDown: quail keys behind an in-flight request or a queue are
+  // claimed regardless of the possibly stale kana_mode_. A replayed key is
+  // part of that ordered stream too.
+  const bool quail_ordered = engine_id_ == "quail" && !registration_mode_ &&
+      (in_deferred_replay_ || provider_pending_.load(std::memory_order_acquire) ||
+       !deferred_provider_keys_.empty());
   const bool claimed = registration_mode_
       ? (ctrl_g || WouldClaimKey(wparam, true, have_event_state ? event_state : nullptr))
-      : (ctrl_j || (kana_mode_ && WouldClaimKey(wparam, composing, have_event_state ? event_state : nullptr)));
+      : (ctrl_j || ((kana_mode_ || quail_ordered) && WouldClaimKey(wparam, composing, have_event_state ? event_state : nullptr)));
   tested_control_down_ = false;
   if (!ddskk_engine_ || !keyboard_open_ || !claimed) {
     branch = L"passthrough";
@@ -3583,8 +3742,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     if (katakana_q || wparam == VK_F6 || wparam == VK_F7) {
       if (realtime_frontend_.okuri_started()) realtime_frontend_.CancelOkuri();
       state = katakana_q ? realtime_frontend_.CommitKatakana()
-          : wparam == VK_F6 ? std::optional<ddskk::EngineState>(realtime_frontend_.ToHiragana())
-                            : realtime_frontend_.ToKatakana();
+          : realtime_frontend_.Transliterate(wparam == VK_F7);
       if (state) { local_conversion_.Reset(); apply(*state); }
       debug_exit(*eaten); return S_OK;
     }
@@ -3683,8 +3841,13 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   // Cleanup has no document state to apply. Local typing and its commit
   // must continue while it finishes; otherwise Enter can pass through
   // ahead of the letters held in the provider queue.
+  // A quail key typed while earlier keys are still queued (provider idle for a
+  // moment between replies) must join the queue, never overtake it.
+  const bool quail_behind_queue = engine_id_ == "quail" && !registration_mode_ &&
+      !in_deferred_replay_ && !deferred_provider_keys_.empty();
   if ((provider_pending_.load(std::memory_order_acquire) &&
-       !provider_cleanup_pending_) || okuri_handoff_failed_ || provider_conversion_retry_) {
+       !provider_cleanup_pending_) || okuri_handoff_failed_ || provider_conversion_retry_ ||
+      quail_behind_queue) {
     if (!registration_mode_ && (ctrl_g || wparam == VK_ESCAPE)) {
       // Cancellation is local and immediate. The detached lookup may still
       // finish, but its stale sequence can no longer edit the document.
@@ -3717,7 +3880,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       if ((okuri_handoff_active_ || okuri_handoff_failed_) &&
           (codepoint || wparam == VK_BACK) &&
           deferred_provider_keys_.size() == okuri_mirrored_keys_) {
-        if (codepoint) { realtime_frontend_.Feed(*codepoint); record_okuri(); }
+        if (codepoint) { FeedFrontend(*codepoint); record_okuri(); }
         else realtime_frontend_.BackspaceOkuri();
         ++okuri_mirrored_keys_;
         RenderLocalOkuri(context);
@@ -3827,7 +3990,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     if (codepoint) {
       if (engine_id_ == "ddskk" && last_engine_mode_ == L"preedit" &&
           realtime_frontend_.okuri_started()) {
-        realtime_frontend_.Feed(*codepoint);
+        FeedFrontend(*codepoint);
         record_okuri();
         RenderLocalOkuri(context);
       }
@@ -3963,9 +4126,11 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
          realtime_frontend_.latin() || realtime_frontend_.wide_latin()) &&
         !provider_composition_active_ && last_engine_mode_ != L"candidate") {
       state = realtime_frontend_.Commit();
-      const auto hiragana = realtime_frontend_.ToHiragana();
+      // Optimistic hiragana for latency; the same change also goes to the
+      // provider in key order, and its reply is what finally decides.
+      RequestInputMode(L"hiragana");
       if (state) state->mode = L"hiragana";
-      else state = hiragana;
+      else state = realtime_frontend_.RestorePreedit();
     } else {
       if (BeginProviderControl(ddskk::EngineControl::kCancel)) {
         *eaten = TRUE;
@@ -3980,7 +4145,8 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         debug_exit(*eaten);
         return S_OK;
       }
-      state = realtime_frontend_.ToHiragana();
+      RequestInputMode(L"hiragana");
+      state = realtime_frontend_.RestorePreedit();
     }
     if (!state) {
       // OnTestKeyDown already claimed Ctrl+J; letting it fall through here
@@ -3994,7 +4160,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       debug_exit(*eaten);
       return S_OK;
     }
-  } else if (!kana_mode_) {
+  } else if (!kana_mode_ && !quail_ordered) {
     branch = L"nokana";
     debug_exit(*eaten);
     return S_OK;
@@ -4040,7 +4206,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   } else if (wparam == VK_SPACE) {
     branch = L"space";
     if (engine_id_ == "ddskk" && realtime_frontend_.wide_latin()) {
-      state = realtime_frontend_.Feed(U' ');
+      state = FeedFrontend(U' ');
     } else {
       // Space belongs to the IME only while something is actually being
       // composed; otherwise let the application insert a plain space.
@@ -4160,9 +4326,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         ddskk::EngineControl::kToLatin};
     if (engine_id_ == "ddskk" && realtime_frontend_.preedit() &&
         !provider_composition_active_) {
-      state = wparam == VK_F6 ? std::optional<ddskk::EngineState>(
-                                   realtime_frontend_.ToHiragana())
-                              : realtime_frontend_.ToKatakana();
+      state = realtime_frontend_.Transliterate(wparam == VK_F7);
     } else if (engine_id_ == "lattice" && realtime_frontend_.preedit() &&
                !provider_composition_active_ &&
                last_engine_mode_ != L"candidate") {
@@ -4313,7 +4477,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       if (local_enabled_) { frontend_before = realtime_frontend_; okuri_before = local_okuri_snapshot_; }
       TracePhase(L"native-snapshot-end", key_sequence_, L"local");
       TracePhase(L"native-feed-start", key_sequence_, L"local");
-      state = realtime_frontend_.Feed(*codepoint);
+      state = FeedFrontend(*codepoint);
       record_okuri();
       TracePhase(L"native-feed-end", key_sequence_, L"local");
       // Hand off at the marker, including uppercase vowels that complete
@@ -4442,15 +4606,13 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   }
   engine_pending_ = registration_mode_ || state->composition_start >= 0 ||
                     !state->pending_romaji.empty();
-  kana_mode_ = ddskk::DeriveKanaMode(*state);
-  if (!registration_mode_) last_engine_mode_ = state->mode;
+  AdoptProviderMode(*state);
   if ((was_candidate || was_registration || was_provider_composition) &&
       state->mode != L"candidate" && state->composition_start < 0) {
     local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
   }
   if (registration_mode_) {
-    last_engine_mode_ = state->mode;
     QueuePublishedState(&*state);
     const auto presentation = InlinePresentation(*state);
     if (inline_epoch_ && presentation && inline_channel_.Publish(inline_epoch_,
@@ -4603,8 +4765,7 @@ void TextService::ForceCancelComposition(ITfContext* context) {
   provider_composition_active_ = false;
   deferred_provider_keys_.clear();
   engine_roundtrip_failed_ = false;
-  kana_mode_ = true;
-  last_engine_mode_ = L"hiragana";
+  NoteCompositionPhase(last_input_mode_);
   published_composing_ = 0;
   QueuePublishedState(nullptr);
 }
@@ -4674,8 +4835,7 @@ void TextService::SettleContextComposition(ITfContext* context) {
   provider_composition_active_ = false;
   deferred_provider_keys_.clear();
   engine_roundtrip_failed_ = false;
-  kana_mode_ = true;
-  last_engine_mode_ = L"hiragana";
+  NoteCompositionPhase(last_input_mode_);
 }
 
 namespace {
@@ -4893,8 +5053,7 @@ HRESULT TextService::ApplyLocalState(ITfContext* context, const ddskk::EngineSta
   }
   engine_pending_ = state.composition_start >= 0 || !state.pending_romaji.empty();
   provider_composition_active_ = false;
-  last_engine_mode_ = state.mode;
-  kana_mode_ = ddskk::DeriveKanaMode(state);
+  AdoptProviderMode(state);
   MaybeShowModeIndicator(context, &state);
   if (local_enabled_) PublishLocalObserver(state);
   return S_OK;
@@ -5199,16 +5358,19 @@ void TextService::ApplyRequestedInlineMode() {
     requested_inline_mode_ = {}; return;
   }
   if (!thread_manager_ || !keyboard_open_ || !ddskk_engine_ ||
-      engine_id_ != "ddskk" || pending_state_edits_ || engine_pending_ || registration_mode_ || composition_ ||
-      realtime_frontend_.composing() || provider_pending_.load()) return;
+      pending_state_edits_ || engine_pending_ ||
+      registration_mode_ || composition_ || realtime_frontend_.composing() ||
+      provider_pending_.load() || provider_composition_active_) return;
   const auto request = std::move(requested_inline_mode_);
   requested_inline_mode_ = {};
+  // Every engine's input mode lives in its provider (the raw-key Quail
+  // transport even more so: the local frontend never sees its keys), so an
+  // inline MODE request is the same ordered provider request as any other
+  // mode change, never a frontend-only switch. Lattice has no Latin state and
+  // ignores a Latin request.
   const auto mode = request.mode == L"latin" ? L"latin" : L"hiragana";
-  realtime_frontend_.SetInputMode(mode);
-  kana_mode_ = request.mode != L"latin";
-  last_engine_mode_ = mode;
-  mode_before_close_kana_ = kana_mode_; engine_mode_before_close_ = mode;
   engine_.MarkNeedsResync();
+  RequestInputMode(mode);
   ddskk::EngineState state; state.mode = mode;
   if (local_enabled_) PublishLocalObserver(state);
   MaybeShowModeIndicator(nullptr, &state);
@@ -5572,7 +5734,7 @@ void TextService::MaybeShowModeIndicator(ITfContext* context,
   // Kept fresh regardless of mode_indicator_enabled_ below: CurrentModeLabel()
   // (used by the input-mode item's GetIcon()/OnClick()) must reflect the
   // engine's last-reported mode even when the transient popup is disabled.
-  if (state != nullptr) last_engine_mode_ = state->mode;
+  if (state != nullptr) AdoptProviderMode(*state);
   QueuePublishedState(state);
   const std::wstring label = CurrentModeLabel();
   if (label == last_mode_label_) return;
@@ -5724,10 +5886,8 @@ HRESULT TextService::ImportCoreState(const NativeImeSnapshot* state) {
       !memchr(state->session, 0, sizeof(state->session)) ||
       !wmemchr(state->mode, 0, 32) || !wmemchr(state->closed_mode, 0, 32))
     return E_INVALIDARG;
-  keyboard_open_ = state->open != 0; kana_mode_ = state->kana != 0;
-  mode_before_close_kana_ = state->closed_kana != 0;
-  last_engine_mode_ = state->mode; engine_mode_before_close_ = state->closed_mode;
-  realtime_frontend_.SetInputMode(last_engine_mode_);
+  keyboard_open_ = state->open != 0;
+  RestoreSnapshotMode(state->kana != 0, state->closed_kana != 0, state->mode, state->closed_mode);
   const HRESULT restored = engine_.RestoreCoreSession(state->session, state->needs_resync != 0, reinterpret_cast<HANDLE>(state->engine_pipe));
   if (FAILED(restored)) return restored;
   last_mode_label_ = CurrentModeLabel();
@@ -5829,8 +5989,7 @@ void TextService::BackgroundApplied(const ddskk::EngineState& state) {
   registration_mode_ = false;  // registration is not supported by this profile
   provider_composition_active_ = false;
   engine_pending_ = state.composition_start >= 0 || !state.pending_romaji.empty();
-  kana_mode_ = ddskk::DeriveKanaMode(state);
-  last_engine_mode_ = state.mode;
+  AdoptProviderMode(state);
 }
 
 void TextService::BackgroundReport(const char* what, const ddskk::BackgroundEvent& event) {

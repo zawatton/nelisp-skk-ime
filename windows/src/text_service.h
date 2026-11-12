@@ -263,7 +263,22 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   bool BeginProviderConversion(const std::u32string& keys, bool registration = false, size_t skip = 0,
                                std::wstring preview_reading = {});
   bool BeginProviderControl(ddskk::EngineControl control, bool apply_state = true,
-                            int candidate_target = -1, bool candidate_action = false);
+                            int candidate_target = -1, bool candidate_action = false,
+                            char32_t follow_key = 0, bool mode_request = false);
+  // Input-mode authority: see the block comment before ModeRequestOutstanding
+  // in text_service.cpp.
+  bool RequestInputMode(const std::wstring& mode);
+  void ForwardInputModeToProvider(const std::wstring& mode);
+  bool BeginProviderModeRequest(uint8_t target);
+  bool ModeRequestOutstanding() const;
+  void AdoptProviderMode(const ddskk::EngineState& state);
+  std::optional<ddskk::EngineState> FeedFrontend(char32_t key);
+  void NoteCompositionPhase(const std::wstring& phase);
+  void ResetModeState(const std::wstring& mode);
+  void SaveModeBeforeClose();
+  void RestoreModeAfterReopen();
+  void RestoreSnapshotMode(bool kana, bool closed_kana, const std::wstring& mode,
+                           const std::wstring& closed_mode);
   HRESULT QueueCandidateAction(int index, std::optional<ddskk::EngineControl> terminal = {});
   bool StartQueuedCandidateAction();
   bool candidate_action_pending_ = false;
@@ -315,6 +330,9 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
     bool control = false;
     bool caps = false;
     bool latin_switch = false;
+    // Non-zero: an input-mode request (1 hiragana, 2 katakana, 3 latin,
+    // 4 wide-latin) queued in key order instead of a key.
+    uint8_t mode_target = 0;
   };
 
   LONG ref_count_ = 1;
@@ -423,6 +441,11 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   bool keyboard_open_ = true;
   bool mode_before_close_kana_ = true;
   std::wstring engine_mode_before_close_ = L"hiragana";
+  // Last non-composition mode the core adopted or requested.
+  std::wstring last_input_mode_ = L"hiragana";
+  bool provider_reset_on_close_ = false;
+  bool provider_mode_request_in_flight_ = false;
+  bool in_deferred_replay_ = false;
   DWORD open_close_cookie_ = TF_INVALID_COOKIE;
   // True while an engine that composes owns the keyboard; false under
   // passthrough, where OnTestKeyDown/OnKeyDown bail out immediately.

@@ -158,11 +158,12 @@ std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record, un
   // Lowercase l confirms the current reading before switching to Latin.
   // It is a mode command even inside a romaji prefix, never a small-kana key.
   // Once already in ASCII Latin it belongs literally to the application.
-  if (record && key == 'l') {
+  if (record && key == 'l' && !continuous_preedit_) {
     if (latin_) return std::nullopt;
     if (okuri_started_) CancelOkuri();
     auto confirmed = Commit();
     SetInputMode(L"latin");
+    NoteModeRequest(L"latin");
     if (confirmed) {
       confirmed->mode = L"latin";
       return confirmed;
@@ -197,12 +198,14 @@ std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record, un
     wide_latin_ = true;
     latin_ = false;
     raw_keys_.clear();
+    NoteModeRequest(L"wide-latin");
     return Snapshot();
   }
   if (mode_command && !continuous_preedit_ && !preedit_ && pending_.empty() && key == 'l') {
     latin_ = true;
     wide_latin_ = false;
     raw_keys_.clear();
+    NoteModeRequest(L"latin");
     return Snapshot();
   }
   if (latin_) return std::nullopt;
@@ -217,6 +220,7 @@ std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record, un
   if (mode_command && !continuous_preedit_ && !preedit_ && pending_.empty() &&
       (key == 'q' || key == 'Q')) {
     katakana_ = !katakana_;
+    NoteModeRequest(katakana_ ? L"katakana" : L"hiragana");
     if (record) raw_keys_.clear();
     return Snapshot();
   }
@@ -352,6 +356,18 @@ EngineState RealtimeFrontend::CancelOkuri() {
   okuri_started_ = false; okuri_letter_ = 0;
   for (size_t n = 1; n < raw_keys_.size(); ++n)
     if (raw_keys_[n] >= U'A' && raw_keys_[n] <= U'Z') raw_keys_[n] += U'a' - U'A';
+  return Snapshot();
+}
+
+std::optional<EngineState> RealtimeFrontend::Transliterate(bool katakana) {
+  if (!preedit_) return katakana ? std::nullopt : std::optional<EngineState>(Snapshot());
+  if (katakana) {
+    text_ = Katakana(text_);
+  } else {
+    for (wchar_t& value : text_) {
+      if (value >= L'ァ' && value <= L'ヶ') value -= 0x60;
+    }
+  }
   return Snapshot();
 }
 

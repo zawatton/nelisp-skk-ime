@@ -3,7 +3,9 @@
 #include <string>
 int main() {
   int failures = 0;
-  for (bool continuous : {false, true}) {
+  // Continuous-preedit engines (Lattice, Quail) have no provider Latin state,
+  // so `l' is a plain romaji key there, never a local-only Latin switch.
+  for (bool continuous : {false}) {
     for (const auto& keys : {U"", U"k", U"N", U"Na", U"Nai"}) {
       ddskk::RealtimeFrontend frontend;
       frontend.SetContinuousPreedit(continuous);
