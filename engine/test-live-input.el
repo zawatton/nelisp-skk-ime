@@ -111,3 +111,25 @@
       (let ((buffer (get-buffer (concat " *" (file-name-nondirectory skk-jisyo) "*"))))
         (when buffer (kill-buffer buffer)))
       (delete-file skk-jisyo))))
+
+(ert-deftest live-input-backspace-over-empty-preedit-leaves-henkan-mode ()
+  "Backspacing a whole reading must end the ▽ state like DDSKK does.
+Deleting only the ▽ marker left `skk-henkan-mode' on, so the next
+uppercase key was swallowed and the reading lost its marker."
+  (live-input--isolated
+   (let ((session (skk-ime-session-create)))
+     (unwind-protect
+         (progn
+           (skk-ime-session-feed-string session "Kyou")
+           (should (equal (plist-get (skk-ime-session-snapshot session) :text)
+                          "▽きょう"))
+           (dotimes (_ 4) (skk-ime-session-control session 'backspace))
+           (let ((state (skk-ime-session-snapshot session)))
+             (should (equal (plist-get state :text) ""))
+             (should-not (eq (plist-get state :mode) 'preedit)))
+           (skk-ime-session--with-buffer session
+             (should-not skk-henkan-mode))
+           (should (equal (plist-get (skk-ime-session-feed-string session "Kyou")
+                                     :text)
+                          "▽きょう")))
+       (skk-ime-session-destroy session)))))
