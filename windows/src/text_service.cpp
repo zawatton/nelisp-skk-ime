@@ -132,11 +132,70 @@ bool ControlDown() {
          (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
 }
 
-bool ShiftDown() {
-  // Match ControlDown(): some hosts expose the modifier through async
-  // state first.  A VK_Q value alone cannot distinguish q from Shift+Q.
+// Test-only seam (DDSKK_HARNESS_SHIFT_SKEW), consulted only on the direct
+// OnKeyDown path (no preceding OnTestKeyDown).  It models a host whose thread
+// keyboard state disagrees with the physical Shift state: "thread-lacks"
+// clears the Shift bits of the thread state, "thread-stale" sets them.  The
+// Shift state the harness installed is then treated as the physical
+// (asynchronous) state.  Production never sets the variable.
+enum class ShiftSkew { kNone, kThreadLacks, kThreadStale };
+
+ShiftSkew HarnessShiftSkew() {
+  wchar_t value[16]{};
+  const DWORD size = GetEnvironmentVariableW(L"DDSKK_HARNESS_SHIFT_SKEW", value, 16);
+  if (size == 0 || size >= 16) return ShiftSkew::kNone;
+  if (wcscmp(value, L"thread-lacks") == 0) return ShiftSkew::kThreadLacks;
+  if (wcscmp(value, L"thread-stale") == 0) return ShiftSkew::kThreadStale;
+  return ShiftSkew::kNone;
+}
+
+bool ShiftBitsSet(const BYTE* state) {
+  return (state[VK_SHIFT] & 0x80) || (state[VK_LSHIFT] & 0x80) || (state[VK_RSHIFT] & 0x80);
+}
+
+void SetShiftBits(BYTE* state, bool down) {
+  for (const int vk : {VK_SHIFT, VK_LSHIFT, VK_RSHIFT}) state[vk] = down ? 0x80 : 0;
+}
+
+// One Shift decision per key event, used for BOTH ToUnicodeEx translation and
+// routing.  `event_state` is rewritten so its VK_SHIFT/VK_LSHIFT/VK_RSHIFT bits
+// always agree with the returned value.
+//
+// Source of truth when OnKeyDown is called without OnTestKeyDown (Emacs):
+// the physical (asynchronous) Shift state.  The thread keyboard state of such
+// a host is not trustworthy for modifiers: it is updated after the dispatch
+// (the same reason ControlDown() consults GetAsyncKeyState), so it can miss a
+// Shift that is down (Shift+1 became 1, Shift+K lost its marker) or keep a
+// Shift that was already released (a plain q after Shift+K read as Shift+Q).
+// The previous code translated with the thread state but routed with
+// thread-OR-async, so the two halves of one event could disagree.  Residual
+// limitation: a Shift released between the key message and this call is
+// missed; that window is far smaller than the thread-state lag.
+// Replayed keys carry the Shift of the original event in the thread state that
+// the replay installed, so they must not consult the physical state at all.
+bool ResolveDirectKeyShift(BYTE* event_state, bool have_state, bool replaying) {
+  const bool thread_shift = have_state && ShiftBitsSet(event_state);
+  if (replaying) return thread_shift;
+  const ShiftSkew skew = HarnessShiftSkew();
+  bool async_shift;
+  if (skew != ShiftSkew::kNone && have_state) {
+    async_shift = thread_shift;
+    SetShiftBits(event_state, skew == ShiftSkew::kThreadStale);
+  } else {
+    async_shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+                  (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0 ||
+                  (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+  }
+#ifdef DDSKK_SHIFT_RED_BASELINE
+  // Harness red build only: the pre-fix behaviour (translate with the thread
+  // state, route with thread-OR-async).
+  if (skew != ShiftSkew::kNone) return (have_state && ShiftBitsSet(event_state)) || async_shift;
   return (GetKeyState(VK_SHIFT) & 0x8000) != 0 ||
          (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+#else
+  if (have_state) SetShiftBits(event_state, async_shift);
+  return async_shift;
+#endif
 }
 
 bool SameComIdentity(IUnknown* left, IUnknown* right);
@@ -1682,6 +1741,7 @@ void TextService::ReplayDeferredProviderKeys() {
       const auto saved_replay = replay_codepoint_;
       const bool saved_latin_switch = replaying_latin_switch_;
       replay_codepoint_ = key.has_codepoint ? std::optional<char32_t>(key.codepoint) : std::nullopt;
+      replaying_key_ = true;
       replaying_latin_switch_ = key.latin_switch;
       const bool saved_registration_dispatch = dispatching_registration_key_;
       dispatching_registration_key_ = registration_mode_;
@@ -1690,6 +1750,7 @@ void TextService::ReplayDeferredProviderKeys() {
           !provider_pending_.load(std::memory_order_acquire);
       dispatching_registration_key_ = saved_registration_dispatch;
       replay_codepoint_ = saved_replay;
+      replaying_key_ = false;
       replaying_latin_switch_ = saved_latin_switch;
       SetKeyboardState(saved);
       if (registration_retry) return; // Retry timer, never spin on worker-launch failure.
@@ -1866,6 +1927,7 @@ void TextService::ResumeConfirmedKeys() {
   const auto saved_replay = replay_codepoint_;
   const bool saved_latin_switch = replaying_latin_switch_;
   replay_codepoint_ = key.has_codepoint ? std::optional<char32_t>(key.codepoint) : std::nullopt;
+  replaying_key_ = true;
   replaying_latin_switch_ = key.latin_switch;
   replaying_confirmation_ = true;
   BOOL eaten = FALSE;
@@ -1885,6 +1947,7 @@ void TextService::ResumeConfirmedKeys() {
   }
   replaying_confirmation_ = false;
   replay_codepoint_ = saved_replay;
+  replaying_key_ = false;
   replaying_latin_switch_ = saved_latin_switch;
   SetKeyboardState(saved);
   // One key per message; a deferred edit retains the barrier until release.
@@ -2429,7 +2492,7 @@ bool TextService::WouldClaimKey(WPARAM wparam, bool composing, const BYTE* event
            (wparam >= VK_F6 && wparam <= VK_F10)) && composing) ||
          ((engine_id_ == "ddskk") &&
           (((wparam == VK_LEFT || wparam == VK_RIGHT) &&
-            !(GetKeyState(VK_SHIFT) & 0x8000)) ||
+            !(event_state && (event_state[VK_SHIFT] & 0x80))) ||
            wparam == VK_F6 || wparam == VK_F7) && composing) ||
          ((wparam == VK_BACK || wparam == VK_RETURN ||
            wparam == VK_ESCAPE) && composing);
@@ -3429,7 +3492,8 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   if (tested_event) std::copy_n(tested_keyboard_state_, 256, event_state);
   const HKL event_layout = tested_event ? tested_keyboard_layout_ : GetKeyboardLayout(0);
   const auto replay_codepoint = replay_codepoint_;
-  const bool key_shift = tested_event ? (event_state[VK_SHIFT] & 0x80) != 0 : ShiftDown();
+  const bool key_shift = tested_event ? (event_state[VK_SHIFT] & 0x80) != 0
+      : ResolveDirectKeyShift(event_state, have_event_state, replaying_key_);
   const bool key_caps = (event_state[VK_CAPITAL] & 1) != 0;
   tested_key_valid_ = false;
   bool translated_event = false;
@@ -4287,7 +4351,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   } else if (wparam == VK_LEFT || wparam == VK_RIGHT) {
     if (engine_id_ == "ddskk") {
       branch = L"candidate";
-      if ((GetKeyState(VK_SHIFT) & 0x8000) ||
+      if (key_shift ||
           (composition_ == nullptr && !engine_pending_)) {
         debug_exit(*eaten);
         return S_OK;
@@ -4296,13 +4360,13 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
           ? ddskk::EngineControl::kPrevious : ddskk::EngineControl::kConvert,
           wparam == VK_RIGHT ? kConversionTimeoutMs : kInteractiveTimeoutMs);
     } else {
-      branch = (GetKeyState(VK_SHIFT) & 0x8000) ? L"segment-resize" : L"segment";
+      branch = key_shift ? L"segment-resize" : L"segment";
       if (engine_id_ != "lattice" ||
           (composition_ == nullptr && !engine_pending_)) {
         debug_exit(*eaten);
         return S_OK;
       }
-      if (GetKeyState(VK_SHIFT) & 0x8000) {
+      if (key_shift) {
         state = engine_.SendControl(wparam == VK_LEFT
             ? ddskk::EngineControl::kSegmentShrink
             : ddskk::EngineControl::kSegmentExtend, kInteractiveTimeoutMs);

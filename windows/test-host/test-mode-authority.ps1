@@ -58,6 +58,9 @@ New-Item -ItemType Directory -Force $LogDirectory | Out-Null
 # .ps1 as the ANSI code page.
 $HA = [string][char]0x306f; $A = [string][char]0x3042; $KA = [string][char]0x304b
 $KATA_A = [string][char]0x30a2; $WIDE_A = [string][char]0xff41; $TRI = [string][char]0x25bd
+$DOWN_TRI = [string][char]0x25bc
+$KATA_KANA = [string][char]0x30ab + [string][char]0x30ca
+$KYOU = [string][char]0x304d + [string][char]0x3087 + [string][char]0x3046
 
 # name, key script, regex that must match, regex that must NOT match, engines
 $scenarios = @(
@@ -98,6 +101,37 @@ $scenarios = @(
      Match="AFTER END BUF=\[[^\]]*$KATA_A\]"; Reject='' }
 )
 
+# Shift-skew regression (direct OnKeyDown, no OnTestKeyDown, like Emacs). The
+# thread keyboard state is skewed against the physical Shift state through the
+# DDSKK_HARNESS_SHIFT_SKEW test seam: thread-lacks drops a Shift that is down,
+# thread-stale keeps a Shift that is not down. Each shift scenario must give
+# the same document under both skews.
+foreach ($skew in 'thread-lacks','thread-stale') {
+  $skewEnv = @{ DDSKK_HARNESS_DIRECT_KEYDOWN='1'; DDSKK_HARNESS_SHIFT_SKEW=$skew }
+  $scenarios += @(
+    # Shift+1 in the ▼ candidate state commits the candidate and inserts '!'.
+    @{ Name="shift-digit-in-conversion-$skew"; Engines=@('ddskk','quail'); Env=$skewEnv
+       Script='WAIT500 K a n a SPACE SETTLE30000:WAIT1700 S1 SETTLE30000:END'
+       Match='AFTER END BUF=\[[^\]]+!\]'; Reject="AFTER END BUF=\[[^\]]*$DOWN_TRI" },
+    # A plain q after the reading is the katakana key, never Shift+Q.
+    @{ Name="kana-q-$skew"; Engines=@('ddskk','quail'); Env=$skewEnv
+       Script='WAIT500 K a n a q SETTLE30000:END'
+       Match="AFTER END BUF=\[$KATA_KANA\]"; Reject='' },
+    # Shift+1 in plain hiragana input (no reading) inserts '!' after the kana.
+    @{ Name="hira-shift-digit-$skew"; Engines=@('ddskk','quail'); Env=$skewEnv
+       Script='WAIT500 k a S1 SETTLE30000:END'
+       Match="AFTER END BUF=\[$([char]0x304b)[!$([char]0xff01)]\]"; Reject='' },
+    # Shift+1 while a reading is open must not be lost.
+    @{ Name="reading-shift-digit-$skew"; Engines=@('ddskk','quail'); Env=$skewEnv
+       Script='WAIT500 K a S1 SETTLE30000:END'
+       Match="AFTER END BUF=\[[^\]]*[!$([char]0xff01)][^\]]*\]"; Reject='' },
+    # Shift+K starts the reading and keeps the k.
+    @{ Name="shift-k-you-$skew"; Engines=@('ddskk','quail'); Env=$skewEnv
+       Script='WAIT500 K y o u SETTLE30000:END'
+       Match="AFTER END BUF=\[$TRI$KYOU\]"; Reject='' }
+  )
+}
+
 function Invoke-Scenario($scenario) {
   $ErrorActionPreference = 'Continue'
   $env:DDSKK_HARNESS_DLL_PATH = Join-Path $bin 'ddskk-ime.dll'
@@ -117,7 +151,10 @@ function Invoke-Scenario($scenario) {
     '-CoreDllPath',(Join-Path $bin 'ddskk-ime-core.dll'),
     '-ColdLoadSleepSec',$ColdLoadSleepSec,'-DebugLog')
   if ($Engine -eq 'quail') { $arguments += @('-InputMethod','ddskk','-MethodStagePath',$MethodStagePath) }
-  $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" })
+  $envNames = @($scenario.Env.Keys)
+  foreach ($name in $envNames) { Set-Item -Path "Env:$name" -Value $scenario.Env[$name] }
+  try { $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" }) }
+  finally { foreach ($name in $envNames) { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue } }
   $log = Join-Path $LogDirectory ("mode-authority-{0}-{1}.log" -f $Engine, $scenario.Name)
   [IO.File]::WriteAllLines($log, $lines, $utf8)
   return @{ Lines=$lines; Log=$log; Exit=$LASTEXITCODE }

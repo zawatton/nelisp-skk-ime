@@ -433,6 +433,7 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   // Queued printable keys already have an exact translation; do not
   // translate their VK again against a later keyboard layout/modifier state.
   std::optional<char32_t> replay_codepoint_;
+  bool replaying_key_ = false;  // OnKeyDown is replaying a queued key
   bool replaying_latin_switch_ = false;
 
   // Mirrors TSF's standard keyboard-open compartment.  External clients
