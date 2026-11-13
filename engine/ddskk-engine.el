@@ -1096,7 +1096,13 @@ the checkpoint if navigation fails, before any commit has been attempted."
   (cond
    ((and (ddskk-engine--registration-active-p)
          (ddskk-engine--registration-request-p line))
-    (ddskk-engine--dispatch-registration line))
+    ;; The reply that leaves the outermost registration carries the
+    ;; registered word as committed text.  Drop it from the session buffer
+    ;; like every other confirmed word; otherwise the next key's snapshot
+    ;; re-exposes it and the host inserts the word a second time.
+    (prog1 (ddskk-engine--dispatch-registration line)
+      (unless (ddskk-engine--registration-active-p)
+        (ddskk-engine--maybe-truncate-session))))
    ((and (> (length line) 21)
          (or (equal (substring line 0 21) "CONTROL CONVERT-KEYS ")
              (and ddskk-engine--utf8-wire

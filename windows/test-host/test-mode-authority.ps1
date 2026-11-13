@@ -61,6 +61,8 @@ $KATA_A = [string][char]0x30a2; $WIDE_A = [string][char]0xff41; $TRI = [string][
 $DOWN_TRI = [string][char]0x25bc
 $KATA_KANA = [string][char]0x30ab + [string][char]0x30ca
 $KYOU = [string][char]0x304d + [string][char]0x3087 + [string][char]0x3046
+$KARI_NA = [string][char]0x4eee + [string][char]0x540d
+$KANJI_KANA = [string][char]0x304b + [string][char]0x3093 + [string][char]0x3058
 
 # name, key script, regex that must match, regex that must NOT match, engines
 $scenarios = @(
@@ -131,6 +133,16 @@ foreach ($skew in 'thread-lacks','thread-stale') {
        Match="AFTER END BUF=\[$TRI$KYOU\]"; Reject='' }
   )
 }
+
+# Word registration: converting a word inside the registration prompt and
+# confirming it with ENTER inserts it exactly once (no replay on the next key).
+$regInner = @{ Script='WAIT500 P a p a p a SPACE SETTLE30000:WAIT1700 K a n a SPACE SETTLE30000 ENTER SETTLE30000 K a n j i SPACE SETTLE30000 ENTER SETTLE30000 ENTER SETTLE30000:END'
+               Match="AFTER END BUF=\[$KARI_NA$KANJI_KANA\]"; Reject="$KARI_NA$KARI_NA" }
+$scenarios += @(
+  (@{ Name='registration-inner-commit'; Engines=@('ddskk','quail') } + $regInner),
+  (@{ Name='registration-inner-commit-direct'; Engines=@('ddskk','quail')
+     Env=@{ DDSKK_HARNESS_DIRECT_KEYDOWN='1'; DDSKK_HARNESS_SHIFT_SKEW='thread-lacks' } } + $regInner)
+)
 
 function Invoke-Scenario($scenario) {
   $ErrorActionPreference = 'Continue'
