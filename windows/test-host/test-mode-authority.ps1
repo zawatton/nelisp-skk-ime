@@ -145,6 +145,25 @@ foreach ($skew in 'thread-lacks','thread-stale') {
 # confirming it with ENTER inserts it exactly once (no replay on the next key).
 $regInner = @{ Script='WAIT500 P a p a p a SPACE SETTLE30000:WAIT1700 K a n a SPACE SETTLE30000 ENTER SETTLE30000 K a n j i SPACE SETTLE30000 ENTER SETTLE30000 ENTER SETTLE30000:END'
                Match="AFTER END BUF=\[$KARI_NA$KANJI_KANA\]"; Reject="$KARI_NA$KARI_NA" }
+# Shift+symbol keys must insert their character in hiragana mode: plain, inside
+# a triangle reading (DDSKK converts the reading first), and after a
+# conversion (triangle-down) was started.
+# Layout-neutral symbols only (? ! $ | _ :); Shift+2 differs between layouts.
+$symPlain = @{ Script='WAIT500 k a SSLASH S1 S4 SBACKSLASH SMINUS SSEMICOLON SETTLE30000:END'
+  Match="AFTER END BUF=\[$KA\?!\`$\|_:\]"; Reject='' }
+$symReading = @{ Script='WAIT500 K a S1 S4 SBACKSLASH SMINUS SETTLE30000:END'
+  Match="AFTER END BUF=\[[^\]]*!\`$\|_\]"; Reject='' }
+$symConverted = @{ Script='WAIT500 K a SPACE SETTLE30000 SBACKSLASH SETTLE30000 SMINUS SETTLE30000:END'
+  Match="AFTER END BUF=\[[^\]]*\|_\]"; Reject="AFTER END BUF=\[[^\]]*$DOWN_TRI" }
+$symDirect = @{ DDSKK_HARNESS_DIRECT_KEYDOWN='1'; DDSKK_HARNESS_SHIFT_SKEW='thread-lacks' }
+$scenarios += @(
+  (@{ Name='shift-symbols-plain'; Engines=@('ddskk','quail'); Env=@{} } + $symPlain),
+  (@{ Name='shift-symbols-plain-direct'; Engines=@('ddskk','quail'); Env=$symDirect } + $symPlain),
+  (@{ Name='shift-symbols-reading'; Engines=@('ddskk','quail'); Env=@{} } + $symReading),
+  (@{ Name='shift-symbols-reading-direct'; Engines=@('ddskk','quail'); Env=$symDirect } + $symReading),
+  (@{ Name='shift-symbols-converted'; Engines=@('ddskk','quail'); Env=@{} } + $symConverted),
+  (@{ Name='shift-symbols-converted-direct'; Engines=@('ddskk','quail'); Env=$symDirect } + $symConverted)
+)
 $scenarios += @(
   (@{ Name='registration-inner-commit'; Engines=@('ddskk','quail') } + $regInner),
   (@{ Name='registration-inner-commit-direct'; Engines=@('ddskk','quail')

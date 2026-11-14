@@ -246,8 +246,10 @@ instead of kana."
                          (skk-input-rules-prefix-p key)))
                (or (and (>= key ?0) (<= key ?9))
               ;; Symbols produced by Shift+digits on Japanese and US
-              ;; layouts. Treat them as literal text, not DDSKK commands.
-              (memq key '(33 34 35 36 37 38 39 40 41 42 64 94))))
+              ;; layouts, plus + _ | ~ which DDSKK's kana keymap also consumes
+              ;; without inserting anything. Treat them as literal text, not
+              ;; DDSKK commands.
+              (memq key '(33 34 35 36 37 38 39 40 41 42 43 64 94 95 124 126))))
           (progn
             ;; DDSKK's kana keymap consumes ASCII digits/Shift+digit symbols
             ;; without inserting them.  Finish a pending syllable/candidate,
