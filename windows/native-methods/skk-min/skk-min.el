@@ -45,6 +45,13 @@
      "_lopen" "_lread" "_llseek" "_lclose" "_lcreat" "_lwrite" "CreateDirectoryA"
      "GetEnvironmentVariableA")))
 
+;; Read-only registry access for the live settings (HKCU\Software\NativeIME or
+;; the key named by NATIVEIME_REGISTRY_KEY).  The ANSI entry points are used so
+;; that value names are plain C strings (no UTF-16 alignment problem) and a REG_SZ
+;; path comes back in the ANSI code page that _lopen expects.
+(defconst skk-min-advapi-imports
+  '("RegOpenKeyExA" "RegQueryValueExA" "RegCloseKey"))
+
 (defconst skk-min-exports '("NativeImeGetMethodApi"))
 
 (defun skk-min--rules-text (variant)
@@ -114,12 +121,20 @@
     (defun skk_pos32 (r)
       (let ((v (logand r 4294967295))) (if (< v 2147483648) v 0)))
     (defun skk_inet_addr (cp) (extern-call inet_addr cp))
+    ;; Registry (read only).  HKEY_CURRENT_USER = 0x80000001, KEY_READ = 0x20019.
+    ;; The argument counts (5 and 6) match the working ec_reg_read in the TSF
+    ;; engine client; the names are NUL-terminated ANSI strings.
+    (defun skk_reg_open (name out)
+      (logand (extern-call RegOpenKeyExA 2147483649 name 0 131097 out) 4294967295))
+    (defun skk_reg_query (hk name buf cb)
+      (logand (extern-call RegQueryValueExA hk name 0 0 buf cb) 4294967295))
+    (defun skk_reg_close (hk) (extern-call RegCloseKey hk))
     ;; One skkserv round trip.  BLK slots: ip (network order), port, request
     ;; ptr, request length, reply buffer, capacity, timeout ms.  The socket
     ;; is non-blocking and every wait is a WSAPoll with the timeout, so a dead
     ;; server cannot hang a key.  Returns the reply byte count or -1.
     ;; Scratch: net+0 WSADATA, +512 started flag, +520 mode, +528 sockaddr_in,
-    ;; +544 WSAPOLLFD.  No extern-call has more than 4 arguments.
+    ;; +544 WSAPOLLFD.  The skkserv code uses at most 4 extern-call arguments; the registry helpers use 5 and 6 like the TSF engine client.
     (defun skk_net_query (blk)
       (let* ((net (data-addr skk_net)) (ip (ptr-read-u64 blk 0)) (port (ptr-read-u64 blk 8))
              (req (ptr-read-u64 blk 16)) (rlen (ptr-read-u64 blk 24))
@@ -365,16 +380,25 @@
       (word-set (g) 7 -1) (word-set (g) 8 0)
       (word-set (g) 9 (make-hash-table :test 'equal :size 64))
       (let ((spec (env-string "NATIVEIME_SKK_SERVER")))
-        (when (and spec (= (server-on) 1))
-          (let ((i (colon-index spec)))
-            (when (> i 0)
-              (let* ((host0 (substring spec 0 i))
-                     (host (if (equal host0 "localhost") "127.0.0.1" host0))
-                     (port (parse-int (substring spec (+ i 1))))
-                     (ip (box (logand (skk_inet_addr (unbox (string-data host))) 4294967295))))
-                (when (and (> port 0) (< port 65536) (/= ip 4294967295))
-                  (word-set (g) 7 ip) (word-set (g) 8 port)))))))
+        (when (= (server-on) 1)
+          (if spec
+              (let ((i (colon-index spec)))
+                (when (> i 0)
+                  (server-set (substring spec 0 i) (parse-int (substring spec (+ i 1))))))
+            ;; No environment override: HKCU settings (SkkServEnable must be 1).
+            (let ((hk (reg-open)))
+              (when (/= hk 0)
+                (when (= (reg-dword hk "SkkServEnable" 0) 1)
+                  (let ((h (reg-string hk "SkkServHost")) (pt (reg-dword hk "SkkServPort" 0)))
+                    (when h (server-set h pt))))
+                (reg-close hk))))))
       0)
+    (odefun server-set (host0 port)
+      (let* ((host (if (equal host0 "localhost") "127.0.0.1" host0))
+             (ip (box (logand (skk_inet_addr (unbox (string-data host))) 4294967295))))
+        (when (and (> port 0) (< port 65536) (/= ip 4294967295))
+          (word-set (g) 7 ip) (word-set (g) 8 port))
+        0))
     (odefun server-fetch (key)
       (let* ((blk (box (dlo_alloc 64 8))) (outb (box (dlo_alloc 8192 8)))
              (req (concat "1" key " ")))
@@ -678,9 +702,67 @@
       (let* ((buf (box (dlo_alloc 2048 8)))
              (n (box (skk_getenv (unbox (string-data name)) (unbox buf) 2000))))
         (if (and (> n 0) (< n 2000)) (string-from-utf8 buf n) nil)))
+    ;; ---- live settings from the registry (read only).  Precedence everywhere:
+    ;; environment variable (tests) > registry value > built-in default.
+    (odefun u32-set (p v) (box (ptr-write-u32 (+ (unbox p) 0) 0 (unbox v))))
+    (odefun reg-open ()
+      (let* ((k (env-string "NATIVEIME_REGISTRY_KEY"))
+             (name (if k k "Software\\NativeIME"))
+             (out (box (dlo_alloc 16 8))))
+        (box (ptr-write-u64 (unbox out) 0 0))
+        (let ((rc (box (skk_reg_open (unbox (string-data name)) (unbox out)))))
+          (if (= rc 0) (box (ptr-read-u64 (unbox out) 0)) 0))))
+    (odefun reg-close (hk) (box (skk_reg_close (unbox hk))))
+    (odefun reg-string (hk name)
+      (let* ((buf (box (dlo_alloc 2048 8))) (cb (box (dlo_alloc 8 8))))
+        (u32-set cb 2000)
+        (let ((rc (box (skk_reg_query (unbox hk) (unbox (string-data name)) (unbox buf) (unbox cb)))))
+          (if (/= rc 0) nil
+            (let ((n (u32-at cb 0)) (j 0))
+              (while (and (< j n) (/= (byte-at buf j) 0)) (setq j (+ j 1)))
+              (if (> j 0) (string-from-utf8 buf j) nil))))))
+    (odefun reg-dword (hk name dflt)
+      (let* ((buf (box (dlo_alloc 16 8))) (cb (box (dlo_alloc 8 8))))
+        (u32-set cb 4)
+        (let ((rc (box (skk_reg_query (unbox hk) (unbox (string-data name)) (unbox buf) (unbox cb)))))
+          (if (and (= rc 0) (= (u32-at cb 0) 4)) (u32-at buf 0) dflt))))
+    (odefun reg-config-string (name)
+      (let ((hk (reg-open)))
+        (if (= hk 0) nil
+          (let ((s (reg-string hk name))) (reg-close hk) s))))
+    ;; Case-insensitive prefix test; "/" counts as "\".
+    (odefun fold-ch (c)
+      (cond ((= c 47) 92) ((and (>= c 65) (<= c 90)) (+ c 32)) (t c)))
+    (odefun path-prefix-p (s pre)
+      (let ((n (length pre)) (i 0) (ok 1))
+        (if (< (length s) n) nil
+          (progn
+            (while (< i n)
+              (when (/= (fold-ch (aref s i)) (fold-ch (aref pre i))) (setq ok 0))
+              (setq i (+ i 1)))
+            (= ok 1)))))
+    ;; The runtime engine's private files (%LOCALAPPDATA%\DDSKK) are never
+    ;; read or written by this method.
+    (odefun ddskk-private-p (path)
+      (let ((la (env-string "LOCALAPPDATA")))
+        (if la (path-prefix-p path (concat la "\\DDSKK\\")) nil)))
     (odefun jisyo-path ()
       (let ((a (env-string "NATIVEIME_SKK_JISYO")))
-        (if a a (env-string "DDSKK_DICTIONARY_FILES"))))
+        (if a a
+          (let ((b (env-string "DDSKK_DICTIONARY_FILES")))
+            (if b b (reg-config-string "DictionaryFiles"))))))
+    ;; SPEC is ';'-separated.  Files are loaded last to first so that on a
+    ;; duplicate reading the earlier file wins.
+    (odefun load-dict-spec (spec)
+      (let ((end (length spec)) (j (- (length spec) 1)))
+        (while (>= j -1)
+          (when (or (< j 0) (= (aref spec j) 59))
+            (when (> end (+ j 1))
+              (let ((piece (substring spec (+ j 1) end)))
+                (when (not (ddskk-private-p piece)) (load-file piece (dict-table)))))
+            (setq end j))
+          (setq j (- j 1)))
+        0))
     (odefun load-file (path dict)
       (let* ((cp (string-data path))
              (size (box (skk_fsize (unbox cp)))))
@@ -703,22 +785,43 @@
         0))
     (odefun load-dict ()
       (let ((path (jisyo-path)))
-        (when path (load-file path (dict-table)))
+        (when path (load-dict-spec path))
         0))
+    ;; DDSKK_USER_JISYO belongs to the runtime engine and is deliberately not
+    ;; consulted; the default is this method's own file.
     (odefun user-jisyo-path ()
-      (let ((a (env-string "NATIVEIME_SKK_USER_JISYO")))
-        (if a a
-          (let ((b (env-string "DDSKK_USER_JISYO")))
-            (if b b
-              (let ((c (env-string "LOCALAPPDATA")))
-                (if c (concat c "\\NativeIME\\skk-min-user.jisyo") nil)))))))
+      (let* ((a (env-string "NATIVEIME_SKK_USER_JISYO"))
+             (p (if a a
+                  (let ((c (env-string "LOCALAPPDATA")))
+                    (if c (concat c "\\NativeIME\\skk-min-user.jisyo") nil)))))
+        (if (and p (ddskk-private-p p)) nil p)))
+    ;; 1 when the first 64 KB are well-formed UTF-8 (a truncated final sequence
+    ;; is tolerated).  Converted dictionaries such as SKK-JISYO.L.utf8 keep the
+    ;; original "coding: euc-jp" header line, so the header alone is not proof.
+    (odefun utf8-valid-p (p n)
+      (let ((lim (if (< n 65536) n 65536)) (j 0) (ok 1))
+        (while (and (= ok 1) (< j lim))
+          (let* ((c (byte-at p j))
+                 (need (cond ((< c 128) 0)
+                             ((and (>= c 194) (< c 224)) 1)
+                             ((and (>= c 224) (< c 240)) 2)
+                             ((and (>= c 240) (< c 245)) 3)
+                             (t -1))))
+            (if (< need 0) (setq ok 0)
+              (let ((k 1))
+                (while (and (= ok 1) (<= k need) (< (+ j k) lim))
+                  (let ((d (byte-at p (+ j k))))
+                    (when (not (and (>= d 128) (< d 192))) (setq ok 0)))
+                  (setq k (+ k 1)))
+                (setq j (+ (+ j need) 1))))))
+        (= ok 1)))
     (odefun euc-declared-p (p n)
       (let* ((e (line-end p n 0)) (j 0) (found 0))
         (while (< (+ j 2) e)
           (when (and (= (byte-at p j) 101) (= (byte-at p (+ j 1)) 117) (= (byte-at p (+ j 2)) 99))
             (setq found 1))
           (setq j (+ j 1)))
-        (= found 1)))
+        (and (= found 1) (not (utf8-valid-p p n)))))
     (odefun refcount () (box (ptr-read-u64 (+ (unbox (g)) 8) 0)))
     (odefun refcount-set (v) (box (ptr-write-u64 (+ (unbox (g)) 8) 0 (unbox v))))
     (odefun global-acquire ()
@@ -840,7 +943,8 @@
                          (append (cdr (car nelisp-aot-dll-objects-imports))
                                  (cdr (car skk-min-imports)))
                          :test #'equal :from-end t))
-                  (cons "ws2_32.dll" skk-min-ws2-imports))
+                  (cons "ws2_32.dll" skk-min-ws2-imports)
+                  (cons "advapi32.dll" skk-min-advapi-imports))
    :dll-name (file-name-nondirectory path))
   path)
 

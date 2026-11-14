@@ -42,11 +42,16 @@ function Dll([string]$variant) {
   $name = if ($variant) { "skk-min-$variant.dll" } else { 'skk-min.dll' }
   return Join-Path $dlls $name
 }
-function Invoke-Case([string]$name, [string]$module, [string]$keys, [string]$dict, [string]$user, [string]$server = '') {
+function Invoke-Case([string]$name, [string]$module, [string]$keys, [string]$dict, [string]$user, [string]$server = '',
+                     [switch]$RegistryConfig, [string[]]$HarnessArgs = @()) {
   $ErrorActionPreference = 'Continue'
   $env:DDSKK_HARNESS_DLL_PATH = Join-Path $bin 'ddskk-ime.dll'
   $env:NELISP_IME_ENGINE = 'quail'
-  $env:NATIVEIME_SKK_JISYO = $dict
+  # RegistryConfig: no dictionary environment variable at all; the method must
+  # read the harness private key (DictionaryFiles, SkkServ*) instead.
+  Remove-Item Env:DDSKK_DICTIONARY_FILES -ErrorAction SilentlyContinue
+  if ($RegistryConfig) { Remove-Item Env:NATIVEIME_SKK_JISYO -ErrorAction SilentlyContinue }
+  else { $env:NATIVEIME_SKK_JISYO = $dict }
   $env:NATIVEIME_SKK_USER_JISYO = $user
   if ($server) { $env:NATIVEIME_SKK_SERVER = $server } else { Remove-Item Env:NATIVEIME_SKK_SERVER -ErrorAction SilentlyContinue }
   $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$harness,
@@ -56,7 +61,7 @@ function Invoke-Case([string]$name, [string]$module, [string]$keys, [string]$dic
     '-RepositoryPath',[IO.Path]::GetFullPath($RepositoryPath),
     '-TsfHostExe',(Join-Path $bin 'tsf-host.exe'),
     '-CoreDllPath',(Join-Path $bin 'ddskk-ime-core.dll'),
-    '-NativeMethodModule',$module,'-DebugLog')
+    '-NativeMethodModule',$module,'-DebugLog') + $HarnessArgs
   $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" })
   $log = Join-Path $LogDirectory "native-skk-$name.log"
   [IO.File]::WriteAllLines($log, $lines, $utf8)
@@ -143,6 +148,13 @@ try {
   $regUser = NewUser 'regc2'
   Expect 'register-cancel-not-learned' (Invoke-Case 'register-cancel-2' $good 'P a p a p i SPACE t e CTRLG CTRLG P a p a p i SPACE ENTER' $jisyo $regUser) ((U 0x25BD) + $PAPI)
 
+  # Live-style configuration: no environment variables, only the harness
+  # private registry key (DictionaryFiles / SkkServEnable / SkkServPort).
+  Expect 'registry-dictionary' (Invoke-Case 'registry-dict' $good 'K a n a SPACE ENTER' '' (NewUser 'rg1') -RegistryConfig -HarnessArgs @('-DictionaryFilesPath', $jisyo)) $KANA
+  # Negative control: the same run with an empty DictionaryFiles value has no
+  # candidate for the reading, so the conversion text must differ.
+  ExpectNot 'negative-registry-empty' (Invoke-Case 'registry-empty' $good 'K a n a SPACE ENTER' '' (NewUser 'rg2') -RegistryConfig -HarnessArgs @('-EmptyDictionaryFiles')) $KANA
+
   # skkserv: a fake server (the sk1 fixture, loopback ports 31100-31199) is the
   # only source of the candidate for a reading missing from the file jisyo.
   $port = 31100 + (Get-Random -Maximum 40)
@@ -154,6 +166,9 @@ try {
     Expect 'skkserv' (Invoke-Case 'skkserv' $good $nazo $jisyo (NewUser 'srv') "127.0.0.1:$port") $SERVER_ONLY
     # The server's candidate list is appended after the file jisyo candidates.
     Expect 'skkserv-file-first' (Invoke-Case 'skkserv-file-first' $good 'K a n a SPACE ENTER' $jisyo (NewUser 'srv2') "127.0.0.1:$port") $KANA
+    # Same server selected through the registry (SkkServEnable=1, host 127.0.0.1, SkkServPort), no env var.
+    Expect 'skkserv-registry' (Invoke-Case 'skkserv-registry' $good $nazo '' (NewUser 'srvr') -RegistryConfig -HarnessArgs @('-SkkServEnable', '1', '-SkkServPort', "$port")) $SERVER_ONLY
+    ExpectNot 'negative-skkserv-registry-disabled' (Invoke-Case 'skkserv-registry-off' $good $nazo '' (NewUser 'srvo') -RegistryConfig -HarnessArgs @('-SkkServPort', "$port")) $SERVER_ONLY
     ExpectNot 'negative-no-server' (Invoke-Case 'negative-no-server' (Dll 'no-server') $nazo $jisyo (NewUser 'nsrv') "127.0.0.1:$port") $SERVER_ONLY
   } finally { Stop-Process -Id $fixture.Id -ErrorAction SilentlyContinue }
   # Server down (nothing listens on the port): no hang, the file jisyo still works.

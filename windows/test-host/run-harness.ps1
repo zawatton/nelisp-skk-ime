@@ -75,6 +75,7 @@ param(
   # Private-key only: select the native (in-process) backend with this method DLL.
   [string]$NativeMethodModule = "",
   [string]$DictionaryFilesPath = "",
+  [switch]$EmptyDictionaryFiles,
   [string]$RomajiProbePath = "",
   [switch]$RomajiRulesOnly,
 
@@ -255,7 +256,7 @@ if ($InputMethod) { $initialEngine = 'quail' }
 foreach ($entry in @{
   EngineHost=$engineHost; EngineExecutable=$engineExecutable; Repository=$repository
   Engine=$initialEngine; UserJisyoPath=$tempJisyo
-  DictionaryFiles=$(if ($DictionaryFilesPath) { [IO.Path]::GetFullPath($DictionaryFilesPath) } else { Join-Path $PSScriptRoot 'data\behavior-jisyo.utf8' })
+  DictionaryFiles=$(if ($EmptyDictionaryFiles) { '' } elseif ($DictionaryFilesPath) { [IO.Path]::GetFullPath($DictionaryFilesPath) } else { Join-Path $PSScriptRoot 'data\behavior-jisyo.utf8' })
 }.GetEnumerator()) {
   New-ItemProperty -Path $regPath -Name $entry.Key -Value $entry.Value -PropertyType String -Force | Out-Null
 }
