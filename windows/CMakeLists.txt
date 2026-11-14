@@ -13,7 +13,7 @@ set(NATIVEIME_CORE_SOURCES
   src/display_attribute.cpp src/langbar_button.cpp src/mode_indicator.cpp
   src/realtime_frontend.cpp src/engine_client.cpp src/engine_protocol.cpp
   src/inline_preedit.cpp src/auto_pair.cpp src/local_conversion.cpp
-  src/background_dispatcher.cpp src/background_input.cpp)
+  src/background_dispatcher.cpp src/background_input.cpp src/inproc_backend.cpp)
 function(nativeime_dll target)
   target_compile_features(${target} PRIVATE cxx_std_20)
   target_compile_definitions(${target} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
@@ -304,3 +304,8 @@ target_compile_features(tsf-host PRIVATE cxx_std_20)
 target_compile_definitions(tsf-host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(tsf-host PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(tsf-host PRIVATE ole32 oleaut32 uuid user32 advapi32)
+
+# Test-only native input method (echo) for the EngineBackend seam harness.
+add_library(nativeime-stub-method SHARED test-host/stub_method.cpp)
+target_compile_features(nativeime-stub-method PRIVATE cxx_std_20)
+target_compile_options(nativeime-stub-method PRIVATE /W4 /permissive- /utf-8)

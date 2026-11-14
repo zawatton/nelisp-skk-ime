@@ -30,11 +30,14 @@
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory)][ValidateSet('quail','ddskk','lattice')][string]$Engine,
+  [Parameter(Mandatory)][ValidateSet('quail','ddskk','lattice','native')][string]$Engine,
   [Parameter(Mandatory)][string]$BuildDirectory,
   [Parameter(Mandatory)][string]$EngineExecutablePath,
   [Parameter(Mandatory)][string]$RepositoryPath,
   [string]$MethodStagePath = '',
+  # Engine 'native': the DDSKK scenarios run against this native method DLL
+  # (InputMethodBackend=native in the harness private key) with the fixture jisyo.
+  [string]$NativeMethodDll = '',
   [string]$LogDirectory = '',
   [string[]]$Only = @(),
   [int]$ColdLoadSleepSec = 12
@@ -50,6 +53,10 @@ $harness = Join-Path $PSScriptRoot 'run-harness.ps1'
 $bin = [IO.Path]::GetFullPath($BuildDirectory)
 $repo = [IO.Path]::GetFullPath($RepositoryPath)
 if ($Engine -eq 'quail' -and -not $MethodStagePath) { throw 'quail needs -MethodStagePath' }
+if ($Engine -eq 'native' -and -not $NativeMethodDll) { throw 'native needs -NativeMethodDll' }
+# The native method runs the scenarios written for the DDSKK engine.
+$scenarioEngine = if ($Engine -eq 'native') { 'ddskk' } else { $Engine }
+$nativeUser = Join-Path ([IO.Path]::GetTempPath()) ('mode-authority-native-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.jisyo')
 if (-not $LogDirectory) { $LogDirectory = Join-Path $PSScriptRoot '..\..\target\mode-authority-20261111' }
 $LogDirectory = [IO.Path]::GetFullPath($LogDirectory)
 New-Item -ItemType Directory -Force $LogDirectory | Out-Null
@@ -147,7 +154,12 @@ $scenarios += @(
 function Invoke-Scenario($scenario) {
   $ErrorActionPreference = 'Continue'
   $env:DDSKK_HARNESS_DLL_PATH = Join-Path $bin 'ddskk-ime.dll'
-  $env:NELISP_IME_ENGINE = if ($Engine -eq 'lattice') { 'lattice' } else { '' }
+  $env:NELISP_IME_ENGINE = if ($Engine -eq 'lattice') { 'lattice' } elseif ($Engine -eq 'native') { 'quail' } else { '' }
+  if ($Engine -eq 'native') {
+    Remove-Item $nativeUser -ErrorAction SilentlyContinue
+    $env:NATIVEIME_SKK_JISYO = [IO.Path]::GetFullPath((Join-Path (Join-Path $PSScriptRoot 'data') 'behavior-jisyo.utf8'))
+    $env:NATIVEIME_SKK_USER_JISYO = $nativeUser
+  }
   # Under the Quail transport the default repository serves the generic Quail
   # adapter (q, l and L are plain letters and Shift is dropped). METHODSTAGE
   # relaunches the provider from the staged package, which serves the DDSKK
@@ -163,6 +175,7 @@ function Invoke-Scenario($scenario) {
     '-CoreDllPath',(Join-Path $bin 'ddskk-ime-core.dll'),
     '-ColdLoadSleepSec',$ColdLoadSleepSec,'-DebugLog')
   if ($Engine -eq 'quail') { $arguments += @('-InputMethod','ddskk','-MethodStagePath',$MethodStagePath) }
+  if ($Engine -eq 'native') { $arguments += @('-NativeMethodModule',[IO.Path]::GetFullPath($NativeMethodDll)) }
   $envNames = @($scenario.Env.Keys)
   foreach ($name in $envNames) { Set-Item -Path "Env:$name" -Value $scenario.Env[$name] }
   try { $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" }) }
@@ -174,7 +187,7 @@ function Invoke-Scenario($scenario) {
 
 $failed = 0
 foreach ($scenario in $scenarios) {
-  if ($scenario.Engines -notcontains $Engine) { continue }
+  if ($scenario.Engines -notcontains $scenarioEngine) { continue }
   if ($Only.Count -and $Only -notcontains $scenario.Name) { continue }
   if ($scenario.Skip) { Write-Host ("SKIP {0}/{1}: {2}" -f $Engine, $scenario.Name, $scenario.Skip); continue }
   $result = Invoke-Scenario $scenario
@@ -188,6 +201,7 @@ foreach ($scenario in $scenarios) {
     Write-Host ("FAIL {0}/{1}  exit={2} final=[{3}] log={4}" -f $Engine, $scenario.Name, $result.Exit, $final, $result.Log)
   }
 }
+Remove-Item $nativeUser -ErrorAction SilentlyContinue
 if ($failed) { Write-Host "RESULT FAIL ($failed scenario(s))"; exit 1 }
 Write-Host 'RESULT PASS'
 exit 0

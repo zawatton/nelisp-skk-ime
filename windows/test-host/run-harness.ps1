@@ -72,6 +72,8 @@ param(
   [string]$RepositoryPath = "",
   [string]$InputMethod = "",
   [string]$MethodStagePath = "",
+  # Private-key only: select the native (in-process) backend with this method DLL.
+  [string]$NativeMethodModule = "",
   [string]$DictionaryFilesPath = "",
   [string]$RomajiProbePath = "",
   [switch]$RomajiRulesOnly,
@@ -259,6 +261,10 @@ foreach ($entry in @{
 }
 if ($CoreDllPath) {
   New-ItemProperty -Path $regPath -Name CoreDll -Value ([IO.Path]::GetFullPath($CoreDllPath)) -PropertyType String -Force | Out-Null
+}
+if ($NativeMethodModule) {
+  New-ItemProperty -Path $regPath -Name InputMethodBackend -Value native -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $regPath -Name InputMethodModule -Value ([IO.Path]::GetFullPath($NativeMethodModule)) -PropertyType String -Force | Out-Null
 }
 if ($InputMethod) {
   foreach ($entry in @{InputMethodTransport='quail';InputMethod=$InputMethod;

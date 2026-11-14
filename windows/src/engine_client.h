@@ -16,6 +16,7 @@
 #pragma once
 
 #include "background_dispatcher.h"
+#include "engine_backend.h"
 #include "engine_protocol.h"
 
 #include <atomic>
@@ -28,16 +29,18 @@
 
 namespace ddskk {
 
-class EngineClient {
+// PipeBackend: the runtime path. Behaviour is unchanged by the seam.
+class EngineClient : public EngineBackend {
  public:
   EngineClient();
-  ~EngineClient();
+  ~EngineClient() override;
   EngineClient(const EngineClient&) = delete;
   EngineClient& operator=(const EngineClient&) = delete;
+  const char* BackendName() const override { return "pipe"; }
 
-  bool Connect(DWORD timeout_ms = 25);
-  bool IsConnected() const { return pipe_.load() != INVALID_HANDLE_VALUE; }
-  DWORD ConnectionError() const { return connection_error_.load(); }
+  bool Connect(DWORD timeout_ms = 25) override;
+  bool IsConnected() const override { return pipe_.load() != INVALID_HANDLE_VALUE; }
+  DWORD ConnectionError() const override { return connection_error_.load(); }
   enum class MetadataReplyKind : uint32_t {
     none = 0, disconnected_none, state_frame, state_malformed, state_valid,
     err_request, err_session_not_prepared, err_session_lost, err_session_other,
@@ -46,75 +49,75 @@ class EngineClient {
   };
   static MetadataReplyKind ClassifyMetadataReply(std::string_view reply, bool state_valid, bool connected);
   static const wchar_t* MetadataReplyLabel(MetadataReplyKind kind);
-  DWORD ConversionDiagnostic() const { return conversion_diagnostic_.load(); }
+  DWORD ConversionDiagnostic() const override { return conversion_diagnostic_.load(); }
   static std::wstring Endpoint();
   // Worker only: pipe-scoped startup lease and existing host singleton.
   static bool TryStartHost(const std::wstring& host, const std::wstring& executable,
                            const std::wstring& repository, const std::wstring& pipe);
-  void Disconnect();
+  void Disconnect() override;
   // Interrupt an overlapped read/write without closing the pipe. Safe to
   // call from the UI thread while a provider worker owns Transact().
-  void CancelPendingIo();
+  void CancelPendingIo() override;
   // Defer RESET until this client next performs a real transaction.  Used
   // on focus/composition abandonment so an old application's late callback
   // cannot reset the single shared engine while another app is typing.
-  void MarkNeedsResync();
-  const std::string& CoreSession() const { return session_id_; }
-  bool CoreNeedsResync() const { return needs_resync_; }
-  HRESULT ExportCorePipe(HANDLE* duplicate) const;
-  HRESULT RestoreCoreSession(const char* session, bool resync, HANDLE borrowed_pipe);
-  void SetConnectionFailureHandler(std::function<void()> handler) {
+  void MarkNeedsResync() override;
+  const std::string& CoreSession() const override { return session_id_; }
+  bool CoreNeedsResync() const override { return needs_resync_; }
+  HRESULT ExportCorePipe(HANDLE* duplicate) const override;
+  HRESULT RestoreCoreSession(const char* session, bool resync, HANDLE borrowed_pipe) override;
+  void SetConnectionFailureHandler(std::function<void()> handler) override {
     connection_failure_ = std::move(handler);
   }
-  std::optional<EngineState> Reset(DWORD timeout_ms = 25);
-  std::optional<EngineState> SendKey(char32_t codepoint, DWORD timeout_ms = 25);
-  bool PrepareKeys(const std::u32string& keys, DWORD timeout_ms = 1500);
+  std::optional<EngineState> Reset(DWORD timeout_ms = 25) override;
+  std::optional<EngineState> SendKey(char32_t codepoint, DWORD timeout_ms = 25) override;
+  bool PrepareKeys(const std::u32string& keys, DWORD timeout_ms = 1500) override;
   // Worker-only optional reading hint: preflight external I/O outside the
   // interpreter, then perform the same genuine conversion. Mismatched or
   // absent hints retain legacy lookup; one deadline covers the whole call.
   std::optional<EngineState> ConvertKeys(const std::u32string& keys,
                                          DWORD timeout_ms = 1500,
-                                         const std::wstring& dictionary_reading = {});
+                                         const std::wstring& dictionary_reading = {}) override;
   std::optional<EngineState> SendKeys(const std::u32string& keys,
-                                      DWORD timeout_ms = 1500);
+                                      DWORD timeout_ms = 1500) override;
   std::optional<EngineState> SendControl(EngineControl control,
-                                         DWORD timeout_ms = 25);
+                                         DWORD timeout_ms = 25) override;
   // Worker-only atomic index jump. Legacy stepping is used solely after an
   // explicit unsupported reply, with one total deadline rather than N waits.
   std::optional<EngineState> SelectCandidate(UINT index, int current, size_t count,
       bool commit = false, DWORD timeout_ms = 1500,
-      const std::function<bool()>& cancelled = {});
+      const std::function<bool()>& cancelled = {}) override;
   // Host-local immutable dictionary preview. This never evaluates NeLisp or
   // mutates the provider session; authoritative conversion still follows.
   std::optional<std::vector<std::wstring>> PreviewCandidates(
-      const std::wstring& reading, DWORD timeout_ms = 8);
-  std::optional<std::vector<std::string>> ListEngines(DWORD timeout_ms = 1000);
-  std::optional<std::string> CurrentEngine(DWORD timeout_ms = 1000);
-  bool SelectEngine(const std::string& engine_id, DWORD timeout_ms = 1000);
-  bool ReloadEngine(DWORD timeout_ms = 1000);
+      const std::wstring& reading, DWORD timeout_ms = 8) override;
+  std::optional<std::vector<std::string>> ListEngines(DWORD timeout_ms = 1000) override;
+  std::optional<std::string> CurrentEngine(DWORD timeout_ms = 1000) override;
+  bool SelectEngine(const std::string& engine_id, DWORD timeout_ms = 1000) override;
+  bool ReloadEngine(DWORD timeout_ms = 1000) override;
   // Sends a lightweight "GC\n" request and reports whether the host
   // answered within timeout_ms. Used by TextService::Activate's warm-up
   // thread to pay the engine's cold-load cost off the UI thread instead of
   // on the user's first keystroke.
-  bool Ping(DWORD timeout_ms);
-  std::optional<std::vector<RomajiRule>> RomajiRules(DWORD timeout_ms = 8);
+  bool Ping(DWORD timeout_ms) override;
+  std::optional<std::vector<RomajiRule>> RomajiRules(DWORD timeout_ms = 8) override;
   // Metadata/learning uses a separate client, never an editing session.
   std::optional<uint64_t> LearnLocal(const std::string& id, const std::string& key,
-                  const std::string& candidate, DWORD timeout_ms = 1500, const std::string& okuri = {});
-  std::optional<EngineState> RegisterLocal(const std::u32string& keys, DWORD timeout_ms = 5000);
+                  const std::string& candidate, DWORD timeout_ms = 1500, const std::string& okuri = {}) override;
+  std::optional<EngineState> RegisterLocal(const std::u32string& keys, DWORD timeout_ms = 5000) override;
   // Completion metadata uses registration STATE fields: reading, word and
   // okuri (in pending_romaji). It never describes an editor/document state.
-  std::optional<EngineState> RegistrationLearning(DWORD timeout_ms = 1500);
+  std::optional<EngineState> RegistrationLearning(DWORD timeout_ms = 1500) override;
   std::optional<EngineState> SyncKeys(const std::u32string& keys,
-                                     DWORD timeout_ms = 1500);
+                                     DWORD timeout_ms = 1500) override;
   // Opt-in background profile (NELISP_IME_BACKGROUND_POLL): scoped POLL
   // returns the normal STATE plus a proposal token and a pending flag; it
   // never publishes backend-visible state. PUBLISH/DISCARD settle one token.
   // Called only by the single background command worker.
-  BackgroundReply PollBackground(DWORD timeout_ms = 1500);
-  BackgroundReply PublishProposal(uint64_t token, DWORD timeout_ms = 1500);
-  bool DiscardProposal(uint64_t token, DWORD timeout_ms = 1500);
-  const std::string& last_response() const { return last_response_; }
+  BackgroundReply PollBackground(DWORD timeout_ms = 1500) override;
+  BackgroundReply PublishProposal(uint64_t token, DWORD timeout_ms = 1500) override;
+  bool DiscardProposal(uint64_t token, DWORD timeout_ms = 1500) override;
+  const std::string& last_response() const override { return last_response_; }
 
  private:
   bool OpenPersistentSession(DWORD timeout_ms);

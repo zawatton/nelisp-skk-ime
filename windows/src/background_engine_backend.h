@@ -7,7 +7,7 @@
 // mutex or waits on the pipe. The EngineClient must outlive the dispatcher
 // (TextService stops the dispatcher before the engine member is destroyed).
 #include "background_dispatcher.h"
-#include "engine_client.h"
+#include "engine_backend.h"
 
 #include <atomic>
 
@@ -20,7 +20,7 @@ class EngineClientBackend final : public BackgroundBackend {
   static constexpr DWORD kStatefulTimeoutMs = 30000;
   static constexpr DWORD kPollTimeoutMs = 5000;
 
-  explicit EngineClientBackend(EngineClient* client) : client_(client) {}
+  explicit EngineClientBackend(EngineBackend* client) : client_(client) {}
 
   BackgroundReply Feed(const std::u32string& keys) override {
     return Wrap(cancelled_ ? std::nullopt : client_->SendKeys(keys, kStatefulTimeoutMs));
@@ -73,7 +73,7 @@ class EngineClientBackend final : public BackgroundBackend {
     return reply;
   }
 
-  EngineClient* client_;
+  EngineBackend* client_;
   std::atomic<bool> cancelled_{false};
   EngineState last_;  // worker-only: current candidate selection for SELECT
 };

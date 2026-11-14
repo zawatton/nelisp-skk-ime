@@ -454,7 +454,7 @@ struct TextService::RegistrationLearningResult {
 
 TextService::TextService() {
   InterlockedIncrement(&g_object_count);
-  engine_.SetConnectionFailureHandler([this] { EnsureEngineHost(); });
+  engine_->SetConnectionFailureHandler([this] { EnsureEngineHost(); });
 }
 
 TextService::~TextService() {
@@ -576,7 +576,7 @@ LRESULT CALLBACK TextService::ProviderWindowProc(HWND window, UINT message,
     }
     if (service->TryLocalConversionFallback()) {
       KillTimer(window, 9); service->ReplayDeferredProviderKeys();
-    } else if (!service->provider_pending_.load() && service->engine_.IsConnected() &&
+    } else if (!service->provider_pending_.load() && service->engine_->IsConnected() &&
                service->provider_settings_.load() == service->applied_provider_settings_.load()) {
       if (service->BeginProviderConversion(service->realtime_frontend_.raw_keys(),
           service->provider_conversion_registration_, service->provider_conversion_skip_)) {
@@ -703,7 +703,7 @@ void TextService::PrepareProviderReading() {
         // Coalesce typing bursts. Conversion/focus cancellation invalidates
         // queued preparation before it can modify the live context.
         if (preparation_sequence_.load() == sequence && ApplyProviderSettings())
-          engine_.PrepareKeys(keys, kConversionTimeoutMs);
+          engine_->PrepareKeys(keys, kConversionTimeoutMs);
       }
       Release();
     }).detach();
@@ -713,7 +713,7 @@ void TextService::PrepareProviderReading() {
 bool TextService::BeginProviderConversion(const std::u32string& keys, bool registration, size_t skip,
                                           std::wstring preview_reading) {
   if (!registration && !skip && !provider_pending_.load() &&
-      (provider_settings_.load() != applied_provider_settings_.load() || !engine_.IsConnected()) &&
+      (provider_settings_.load() != applied_provider_settings_.load() || !engine_->IsConnected()) &&
       TryLocalConversionFallback()) return true;
   preparation_sequence_.fetch_add(1);
   CancelLocalRetry();
@@ -755,7 +755,7 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
             std::printf("PROVIDER_PREVIEW_WORKER delay_ms=%lu\n", ms);
             Sleep(ms); // Private negative control, never on the TSF key callback.
           }
-          if (ApplyProviderSettings(25)) preview = engine_.PreviewCandidates(preview_reading, 8);
+          if (ApplyProviderSettings(25)) preview = engine_->PreviewCandidates(preview_reading, 8);
         }
         TracePhase(L"provider-preview-end", key_sequence, L"engine-worker");
         if (preview && !preview->empty()) {
@@ -788,11 +788,11 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
             (registration || local_enabled_ ? kModeReplayTimeoutMs : kConversionTimeoutMs);
         const auto trace_reply = [&](const wchar_t* phase, bool conversion) {
           if (!metadata_until_.load(std::memory_order_relaxed)) return;
-          const bool connected = engine_.IsConnected();
-          const auto diagnostic = conversion ? engine_.ConversionDiagnostic() : 0u;
+          const bool connected = engine_->IsConnected();
+          const auto diagnostic = conversion ? engine_->ConversionDiagnostic() : 0u;
           const auto* label = conversion && !(diagnostic & (1u << 16)) ? L"not-attempted" :
               ddskk::EngineClient::MetadataReplyLabel(
-                  ddskk::EngineClient::ClassifyMetadataReply(engine_.last_response(), state.has_value(), connected));
+                  ddskk::EngineClient::ClassifyMetadataReply(engine_->last_response(), state.has_value(), connected));
           MetadataTrace(phase, key_sequence, label, state ? S_OK : E_FAIL, (connected ? 1u : 0u) | diagnostic);
         };
         // An unavailable selector is a transient worker condition, not an
@@ -804,8 +804,8 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
           const auto now = GetTickCount64();
           if (now < deadline) {
             const auto remaining = static_cast<DWORD>(deadline - now);
-            state = registration ? engine_.RegisterLocal(keys, remaining)
-                                 : engine_.ConvertKeys(keys, remaining, dictionary_reading);
+            state = registration ? engine_->RegisterLocal(keys, remaining)
+                                 : engine_->ConvertKeys(keys, remaining, dictionary_reading);
             trace_reply(registration ? L"register-reply" : L"convert-reply", !registration);
           } else settings_ready = false;
         }
@@ -813,26 +813,26 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
         // than an ordinary lookup. Retry entry once, never retry selection
         // merely because a sent conversion returned no state.
         if (settings_ready && !state && local_enabled_ && !registration) {
-          state = engine_.RegisterLocal(keys, kModeReplayTimeoutMs);
+          state = engine_->RegisterLocal(keys, kModeReplayTimeoutMs);
           trace_reply(L"register-reply", false);
         }
         for (size_t n = 0; n < skip && state && state->mode == L"candidate"; ++n)
-          state = engine_.SendControl(ddskk::EngineControl::kConvert,
+          state = engine_->SendControl(ddskk::EngineControl::kConvert,
               local_enabled_ ? kModeReplayTimeoutMs : kConversionTimeoutMs);
-        const auto error = engine_.ConnectionError();
-        provider_unavailable = !engine_.IsConnected() &&
+        const auto error = engine_->ConnectionError();
+        provider_unavailable = !engine_->IsConnected() &&
             (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
       }
       TracePhase(L"engine-lookup-end", key_sequence, L"engine", state ? S_OK : E_FAIL);
       DebugLog(L"Provider convert done seq=%llu state=%d raw=%hs",
                static_cast<unsigned long long>(sequence), state ? 1 : 0,
-               engine_.last_response().c_str());
+               engine_->last_response().c_str());
       wchar_t harness_diagnostics[2]{};
       if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS",
                                   harness_diagnostics, 2) > 0) {
         std::printf("PROVIDER done seq=%llu state=%d raw=%.160s\n",
                     static_cast<unsigned long long>(sequence), state ? 1 : 0,
-                    engine_.last_response().c_str());
+                    engine_->last_response().c_str());
         std::fflush(stdout);
       }
       const bool settings_pending = ProviderConversionSettingsPending(settings_ready, provider_unavailable);
@@ -919,22 +919,22 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
           if (candidate_target >= 0 && candidate && candidate_target == candidate->candidate_index &&
               control != ddskk::EngineControl::kCommit) state = candidate;
           else if (candidate_target >= 0 && candidate)
-            state = engine_.SelectCandidate(static_cast<UINT>(candidate_target), candidate->candidate_index,
+            state = engine_->SelectCandidate(static_cast<UINT>(candidate_target), candidate->candidate_index,
                 candidate->candidates.size(), control == ddskk::EngineControl::kCommit, kConversionTimeoutMs,
                 [this, sequence] { return sequence != provider_sequence_.load(std::memory_order_acquire); });
-          else state = engine_.SendControl(control, registration ? kModeReplayTimeoutMs : kConversionTimeoutMs);
+          else state = engine_->SendControl(control, registration ? kModeReplayTimeoutMs : kConversionTimeoutMs);
           // An input-mode request is one ordered provider transaction: CANCEL
           // reaches hiragana, then the raw DDSKK key (l, L or q) selects the
           // target. The engine mutex is held across both, so nothing can
           // interleave between them.
-          if (follow_key && state) state = engine_.SendKey(follow_key, kInteractiveTimeoutMs);
+          if (follow_key && state) state = engine_->SendKey(follow_key, kInteractiveTimeoutMs);
         }
         if (test_failure_delay) {
           // Simulate a timed-out read after the engine accepted the control.
           // Recovery must not assume the old session stayed unchanged.
           Sleep(test_failure_delay);
           state.reset();
-          engine_.MarkNeedsResync();
+          engine_->MarkNeedsResync();
           std::printf("CANDIDATE_TEST lost-reply seq=%llu delay_ms=%lu\n",
                       static_cast<unsigned long long>(sequence), test_failure_delay);
           std::fflush(stdout);
@@ -963,13 +963,13 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
             if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0)) {
               std::printf("PROVIDER retry seq=%llu control=%d raw=%.160s\n",
                           static_cast<unsigned long long>(sequence), static_cast<int>(control),
-                          engine_.last_response().c_str());
+                          engine_->last_response().c_str());
               std::fflush(stdout);
             }
             Sleep(100);
             // CONVERT-KEYS resets and replays the reading. Never resend the
             // failed control against a session whose outcome is unknown.
-            auto restored = engine_.ConvertKeys(reading, kConversionTimeoutMs);
+            auto restored = engine_->ConvertKeys(reading, kConversionTimeoutMs);
             if (!restored || restored->mode != L"candidate") continue;
             const auto found = std::find(restored->candidates.begin(),
                                          restored->candidates.end(), wanted);
@@ -979,7 +979,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
               const auto now = GetTickCount64();
               if (now >= recovery_deadline) break;
               if (select_only && restored->candidate_index == index) { state = restored; continue; }
-              state = engine_.SelectCandidate(static_cast<UINT>(index), restored->candidate_index,
+              state = engine_->SelectCandidate(static_cast<UINT>(index), restored->candidate_index,
                   restored->candidates.size(), !select_only,
                   static_cast<DWORD>(std::min<ULONGLONG>(kConversionTimeoutMs, recovery_deadline - now)),
                   [this, sequence] { return sequence != provider_sequence_.load(std::memory_order_acquire); });
@@ -990,14 +990,14 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
             for (size_t attempts = 0; restored && restored->candidate_index != index &&
                  attempts < candidate->candidates.size(); ++attempts) {
               if (sequence != provider_sequence_.load(std::memory_order_acquire)) break;
-              restored = engine_.SendControl(restored->candidate_index < index
+              restored = engine_->SendControl(restored->candidate_index < index
                   ? ddskk::EngineControl::kConvert : ddskk::EngineControl::kPrevious,
                   kConversionTimeoutMs);
             }
             if (sequence != provider_sequence_.load(std::memory_order_acquire)) break;
             if (!restored || restored->candidate_index != index) continue;
             state = select_only ? std::move(restored)
-                                : engine_.SendControl(control, kConversionTimeoutMs);
+                                : engine_->SendControl(control, kConversionTimeoutMs);
             if (state && GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0)) {
               std::printf("PROVIDER recovered seq=%llu control=%d candidate=%d\n",
                           static_cast<unsigned long long>(sequence), static_cast<int>(control), index);
@@ -1011,7 +1011,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
                                       diagnostics, 2) > 0) {
             std::printf("ENGINE_RELEASE ok=%d candidates=%zu raw=%s\n",
                         state ? 1 : 0, state ? state->candidates.size() : 0,
-                        engine_.last_response().c_str());
+                        engine_->last_response().c_str());
             std::fflush(stdout);
           }
         }
@@ -1019,7 +1019,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
           std::printf("PROVIDER control seq=%llu control=%d state=%d ms=%llu raw=%.160s\n",
                       static_cast<unsigned long long>(sequence), static_cast<int>(control),
                       state ? 1 : 0, GetTickCount64() - started,
-                      engine_.last_response().c_str());
+                      engine_->last_response().c_str());
           std::fflush(stdout);
         }
         if (registration && bounded_recovery && control == ddskk::EngineControl::kCommit && state) {
@@ -1044,8 +1044,8 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
             else Release();
             TracePhase(L"registration-learning-start", key_sequence, L"engine");
             try {
-              learning_result->learning = engine_.RegistrationLearning();
-              learning_result->status = learning_result->learning || engine_.last_response() == "OK NONE"
+              learning_result->learning = engine_->RegistrationLearning();
+              learning_result->status = learning_result->learning || engine_->last_response() == "OK NONE"
                   ? RegistrationLearningStatus::completed : RegistrationLearningStatus::failed;
             } catch (...) { learning_result->status = RegistrationLearningStatus::failed; }
             TracePhase(L"registration-learning-end", key_sequence, L"engine",
@@ -1070,7 +1070,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
             }
           } else {
             learning_result.reset();
-            registration_learning = engine_.RegistrationLearning(); // Allocation failure keeps the old combined path.
+            registration_learning = engine_->RegistrationLearning(); // Allocation failure keeps the old combined path.
           }
         }
       }
@@ -1130,7 +1130,7 @@ bool TextService::BeginProviderKey(char32_t key, bool may_convert) {
       std::optional<ddskk::EngineState> state;
       {
         std::lock_guard<std::mutex> lock(provider_engine_mutex_);
-        if (ApplyProviderSettings()) state = engine_.SendKey(key, registration ? kModeReplayTimeoutMs : may_convert ? kConversionTimeoutMs
+        if (ApplyProviderSettings()) state = engine_->SendKey(key, registration ? kModeReplayTimeoutMs : may_convert ? kConversionTimeoutMs
                                                : kInteractiveTimeoutMs);
       }
       TracePhase(L"engine-lookup-end", key_sequence, L"engine", state ? S_OK : E_FAIL);
@@ -1206,8 +1206,8 @@ bool TextService::BeginProviderKeys(const std::u32string& keys, bool sync) {
           std::fflush(stdout);
         }
         if (!test_drop_reply && ApplyProviderSettings()) {
-          state = sync ? engine_.SyncKeys(keys, kModeReplayTimeoutMs)
-                       : engine_.SendKeys(keys, kConversionTimeoutMs);
+          state = sync ? engine_->SyncKeys(keys, kModeReplayTimeoutMs)
+                       : engine_->SendKeys(keys, kConversionTimeoutMs);
         }
       }
       TracePhase(L"engine-lookup-end", key_sequence, L"engine", state ? S_OK : E_FAIL);
@@ -1237,7 +1237,7 @@ void TextService::ResolveLocalFallback() {
   // A rejected document write did not accept the provider state. Rebuild
   // from the native reading on the next worker transaction, not its live
   // candidate/navigation history. This flag never waits for engine I/O.
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   provider_composition_active_ = false;
   provider_candidate_state_.reset();
   local_conversion_.Reset();
@@ -1282,7 +1282,7 @@ void TextService::CancelPendingProvider() {
   provider_pending_.store(false, std::memory_order_release);
   deferred_provider_keys_.clear();
   provider_conversion_active_ = false;
-  engine_.CancelPendingIo();
+  engine_->CancelPendingIo();
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1345,7 @@ void TextService::ForwardInputModeToProvider(const std::wstring& mode) {
   if (!busy && (deferred_provider_keys_.empty() || replaying)) {
     if (BeginProviderModeRequest(code)) return;
     // Could not schedule: have the next transaction resynchronize the session.
-    engine_.MarkNeedsResync();
+    engine_->MarkNeedsResync();
     return;
   }
   DeferredProviderKey entry;
@@ -1647,7 +1647,7 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
       // already owns exactly. Return typing to it instead of serializing
       // each following letter through the provider transaction queue.
       provider_composition_active_ = false;
-      engine_.MarkNeedsResync();
+      engine_->MarkNeedsResync();
       DebugLog(L"LOCAL_RECLAIM seq=%llu mode=preedit", key_sequence_);
     }
   }
@@ -1718,7 +1718,7 @@ void TextService::ReplayDeferredProviderKeys() {
       // A queued input-mode change reaches the provider exactly where it was
       // typed, before any key that followed it.
       if (BeginProviderModeRequest(key.mode_target)) return;
-      engine_.MarkNeedsResync();
+      engine_->MarkNeedsResync();
       continue;
     }
     // Quail keys always replay through OnKeyDown's quail-provider path: the
@@ -2038,6 +2038,8 @@ HRESULT TextService::Activate(ITfThreadMgr* thread_manager,
   // switch and switch the shared host back to a stale engine.
   // The warm-up owns a module lease, not a service reference. Keeping a
   // service alive here could run its window destructor on this worker.
+  // An in-process method has no pipe to warm up or poll.
+  if (std::string_view(engine_->BackendName()) == "pipe") {
   InterlockedIncrement(&g_object_count);
   try {
     fallback_rules_ = std::make_shared<std::atomic<std::shared_ptr<const RuleExport>>>();
@@ -2064,11 +2066,12 @@ HRESULT TextService::Activate(ITfThreadMgr* thread_manager,
       } catch (...) { /* Warm-up is optional; key requests report failures. */ }
     }).detach();
   } catch (...) { InterlockedDecrement(&g_object_count); }
+  }
 
   if (shim_.query_service) {
     keyboard_open_ = ReadKeyboardOpen(true);
     QueuePublishedState(nullptr);
-    engine_.MarkNeedsResync();
+    engine_->MarkNeedsResync();
     return S_OK;
   }
   ITfKeystrokeMgr* keystroke_manager = nullptr;
@@ -2098,7 +2101,7 @@ HRESULT TextService::Activate(ITfThreadMgr* thread_manager,
   // Every TextService instance shares one out-of-process DDSKK session.
   // Its first actual input must establish ownership instead of inheriting
   // whatever a previously focused application left in that session.
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   return S_OK;
 }
 
@@ -2136,7 +2139,7 @@ HRESULT TextService::Deactivate() {
     // never to the keystroke path.
     provider_settings_.store(nullptr);
     std::lock_guard<std::mutex> lock(provider_engine_mutex_);
-    engine_.Disconnect();
+    engine_->Disconnect();
   }
   if (active_context_ != nullptr) {
     active_context_->Release();
@@ -2336,7 +2339,7 @@ void TextService::ApplyKeyboardOpenChange() {
   realtime_frontend_.Reset();
   } else if (!open &&
       (engine_pending_ || registration_mode_ || composition_ != nullptr)) {
-    const auto state = engine_.Reset(kInteractiveTimeoutMs);
+    const auto state = engine_->Reset(kInteractiveTimeoutMs);
     CloseCandidateUi();
     if (registration_range_ != nullptr) {
       registration_range_->Release();
@@ -2367,7 +2370,7 @@ void TextService::ApplyKeyboardOpenChange() {
       // checkpoints at this explicit application boundary, never in a key
       // callback, then ask the provider (in order) for the configured mode.
       CancelPendingProvider();
-      if (!local_enabled_) engine_.MarkNeedsResync();
+      if (!local_enabled_) engine_->MarkNeedsResync();
       RequestInputMode(application_open_mode_);
     } else {
       RestoreModeAfterReopen();
@@ -2583,7 +2586,7 @@ void TextService::SelectInputEngine(bool ddskk) {
   // Re-enabling returns to the configured engine, which is not necessarily
   // DDSKK now that the settings offer others.
   const std::string target = ddskk ? engine_id_ : std::string("passthrough");
-  if (!engine_.SelectEngine(target, 1000)) return;
+  if (!engine_->SelectEngine(target, 1000)) return;
   const bool was_ddskk = ddskk_engine_;
   ddskk_engine_ = ddskk && engine_id_ != "passthrough";
   if (!ddskk) {
@@ -2607,7 +2610,7 @@ void TextService::SelectInputEngine(bool ddskk) {
     // instead: the same unconditional-kana CONTROL CANCEL Ctrl+J uses
     // above. It is a safe no-op on the document here, because passthrough
     // guarantees no composition was ever started while it was active.
-    const auto state = engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
+    const auto state = engine_->SendControl(ddskk::EngineControl::kCancel, 1000);
     if (state) AdoptProviderMode(*state);
   }
   // No ITfContext is available from this langbar-triggered path; the
@@ -2655,8 +2658,8 @@ void TextService::ToggleInputMode() {
   // visible text while nothing is composing (guaranteed by the
   // engine_pending_ check above), so no document edit is needed either.
   const auto state = kana_mode_
-      ? engine_.SendKey(U'l', 1000)
-      : engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
+      ? engine_->SendKey(U'l', 1000)
+      : engine_->SendControl(ddskk::EngineControl::kCancel, 1000);
   if (!state) return;
   AdoptProviderMode(*state);
   MaybeShowModeIndicator(nullptr, nullptr);
@@ -2676,14 +2679,14 @@ void TextService::ToggleInputMode() {
 // itself sends.
 void TextService::SelectInputMode(const std::wstring& label) {
   if (!ddskk_engine_ || engine_pending_) return;
-  auto state = engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
+  auto state = engine_->SendControl(ddskk::EngineControl::kCancel, 1000);
   if (!state) return;
   if (label == L"カナ") {
-    state = engine_.SendKey(U'q', 1000);
+    state = engine_->SendKey(U'q', 1000);
   } else if (label == L"全英") {
-    state = engine_.SendKey(U'L', 1000);
+    state = engine_->SendKey(U'L', 1000);
   } else if (label == L"SKK") {
-    state = engine_.SendKey(U'l', 1000);
+    state = engine_->SendKey(U'l', 1000);
   }
   // かな (or anything unrecognized): CANCEL alone already reached it.
   if (!state) return;
@@ -2987,7 +2990,7 @@ void TextService::LoadSettings() {
     // The engine was switched away from Meltype: leave the profile (the worker
     // is joined, so the session can be resynchronised) and use the legacy path.
     StopBackground();
-    engine_.MarkNeedsResync();
+    engine_->MarkNeedsResync();
   }
   fallback_rule_snapshot_.reset();
   local_enabled_ = engine_id_ == "ddskk" &&
@@ -3084,7 +3087,7 @@ bool TextService::CommitNativeKatakana(ITfContext* context, bool replay) {
   auto following = std::move(deferred_provider_keys_);
   CancelPendingProvider();
   deferred_provider_keys_ = std::move(following);
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   const auto state = realtime_frontend_.CommitKatakana();
   if (!state) return false;
   if (FAILED(ApplyLocalState(context, *state))) realtime_frontend_ = saved;
@@ -3179,21 +3182,21 @@ bool TextService::ApplyProviderSettings(DWORD timeout_ms) {
     if (!desired || desired == applied_provider_settings_.load()) return true;
     if (desired != connecting_provider_settings_) {
       // Invalidate once per configuration, never reuse a stale handle.
-      engine_.Disconnect();
-      engine_.MarkNeedsResync();
+      engine_->Disconnect();
+      engine_->MarkNeedsResync();
       connecting_provider_settings_ = desired;
     }
     EnsureEngineHost();
     const auto started = GetTickCount64();
-    const bool selected = engine_.SelectEngine(desired->engine, timeout_ms);
+    const bool selected = engine_->SelectEngine(desired->engine, timeout_ms);
     if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0)) {
       std::printf("PROVIDER_SETTINGS select=%d budget_ms=%lu elapsed_ms=%llu connected=%d connection_error=%lu engine=%s\n",
                   selected ? 1 : 0, timeout_ms, GetTickCount64() - started,
-                  engine_.IsConnected() ? 1 : 0, engine_.ConnectionError(), desired->engine.c_str());
+                  engine_->IsConnected() ? 1 : 0, engine_->ConnectionError(), desired->engine.c_str());
       std::fflush(stdout);
     }
     if (!selected) return false;
-    engine_.MarkNeedsResync();
+    engine_->MarkNeedsResync();
     applied_provider_settings_.store(desired);
     if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0)) {
       std::printf("PROVIDER_SETTINGS engine=%s applied=1\n", desired->engine.c_str());
@@ -3251,8 +3254,8 @@ void TextService::RetainProviderConversion() {
   provider_pending_.store(false);
   provider_deadline_ = 0;
   if (provider_window_) KillTimer(provider_window_, 1);
-  engine_.CancelPendingIo();
-  engine_.MarkNeedsResync();
+  engine_->CancelPendingIo();
+  engine_->MarkNeedsResync();
   if (TryLocalConversionFallback()) ReplayDeferredProviderKeys();
   else {
     provider_conversion_retry_ = true;
@@ -3264,9 +3267,9 @@ void TextService::RetainProviderConversion() {
 }
 
 void TextService::EnsureEngineHost() {
-  if (engine_.Connect(1)) return;
+  if (engine_->Connect(1)) return;
   // Timeout/busy means an existing pipe, not permission to launch another host.
-  const DWORD error = engine_.ConnectionError();
+  const DWORD error = engine_->ConnectionError();
   if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return;
   wchar_t disable_spawn[2]{};
   if (GetEnvironmentVariableW(L"NELISP_IME_DISABLE_HOST_SPAWN", disable_spawn,
@@ -3656,7 +3659,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       if (realtime_frontend_.okuri_started()) realtime_frontend_.CancelOkuri();
       const auto confirmed = realtime_frontend_.Commit();
       provider_composition_active_ = false;
-      engine_.MarkNeedsResync();
+      engine_->MarkNeedsResync();
       if (confirmed) confirm = ApplyLocalState(context, *confirmed, true);
     } else if (provider_composition_active_) {
       if (BeginProviderControl(ddskk::EngineControl::kCommit)) confirmation_pending_ = true;
@@ -3685,7 +3688,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     local_conversion_.Reset(); local_okuri_snapshot_ = {};
     local_server_next_ = local_server_menu_ = false;
     provider_composition_active_ = false; provider_candidate_state_.reset();
-    engine_.MarkNeedsResync();
+    engine_->MarkNeedsResync();
     // `l' is an ordinary mode request: Latin is applied locally for latency
     // and the same CANCEL + `l' goes to the provider in key order, so the
     // provider no longer stays in kana while the document is in Latin. The
@@ -4265,7 +4268,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         last_engine_mode_ != L"candidate")
       state = local_okuri_snapshot_.index ? realtime_frontend_.BackspaceOkuri() : realtime_frontend_.Backspace();
     else
-      state = engine_.SendControl(ddskk::EngineControl::kBackspace,
+      state = engine_->SendControl(ddskk::EngineControl::kBackspace,
                                   kInteractiveTimeoutMs);
   } else if (wparam == VK_SPACE) {
     branch = L"space";
@@ -4336,7 +4339,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
           debug_exit(*eaten);
           return S_OK;
         }
-        state = engine_.ConvertKeys(realtime_frontend_.raw_keys(),
+        state = engine_->ConvertKeys(realtime_frontend_.raw_keys(),
                                     kConversionTimeoutMs);
         if (state) realtime_frontend_.Reset();
       } else {
@@ -4344,7 +4347,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
             key_sequence_, !realtime_frontend_.preedit() ? L"not-preedit" :
                 provider_composition_active_ ? L"provider-composition" : L"candidate-mode",
             realtime_frontend_.preedit(), provider_composition_active_, last_engine_mode_.c_str());
-        state = engine_.SendControl(ddskk::EngineControl::kConvert,
+        state = engine_->SendControl(ddskk::EngineControl::kConvert,
                                     kConversionTimeoutMs);
       }
     }
@@ -4356,7 +4359,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         debug_exit(*eaten);
         return S_OK;
       }
-      state = engine_.SendControl(wparam == VK_LEFT
+      state = engine_->SendControl(wparam == VK_LEFT
           ? ddskk::EngineControl::kPrevious : ddskk::EngineControl::kConvert,
           wparam == VK_RIGHT ? kConversionTimeoutMs : kInteractiveTimeoutMs);
     } else {
@@ -4367,11 +4370,11 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         return S_OK;
       }
       if (key_shift) {
-        state = engine_.SendControl(wparam == VK_LEFT
+        state = engine_->SendControl(wparam == VK_LEFT
             ? ddskk::EngineControl::kSegmentShrink
             : ddskk::EngineControl::kSegmentExtend, kInteractiveTimeoutMs);
       } else {
-        state = engine_.SendControl(wparam == VK_LEFT
+        state = engine_->SendControl(wparam == VK_LEFT
             ? ddskk::EngineControl::kSegmentPrev
             : ddskk::EngineControl::kSegmentNext, kInteractiveTimeoutMs);
       }
@@ -4404,7 +4407,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       }
       deferred_provider_keys_.pop_back();
     } else {
-      state = engine_.SendControl(controls[wparam - VK_F6],
+      state = engine_->SendControl(controls[wparam - VK_F6],
                                   kInteractiveTimeoutMs);
     }
   } else if (katakana_q || local_katakana_q) {
@@ -4416,7 +4419,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     if (realtime_frontend_.preedit())
       state = realtime_frontend_.CommitKatakana();
     else
-      state = engine_.SendControl(ddskk::EngineControl::kToKatakana,
+      state = engine_->SendControl(ddskk::EngineControl::kToKatakana,
                                   kInteractiveTimeoutMs);
   } else if (wparam == VK_RETURN) {
     branch = L"return";
@@ -4428,7 +4431,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
         last_engine_mode_ != L"candidate")
       state = realtime_frontend_.Commit();
     else
-      state = engine_.SendControl(ddskk::EngineControl::kCommit,
+      state = engine_->SendControl(ddskk::EngineControl::kCommit,
                                   kInteractiveTimeoutMs);
   } else if (wparam == VK_ESCAPE) {
     branch = L"escape";
@@ -4611,7 +4614,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       }
       if (state) PrepareProviderReading();
     } else
-      state = engine_.SendKey(*codepoint, kInteractiveTimeoutMs);
+      state = engine_->SendKey(*codepoint, kInteractiveTimeoutMs);
   }
   if (!state) {
     // OnTestKeyDown already claimed this key, so letting it fall through
@@ -4750,7 +4753,7 @@ void TextService::ResetAbandonedComposition() {
   // client dirty and let EngineClient reset immediately before THIS client
   // next transacts, when it actually owns input again.
   CancelPendingProvider();
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
   if (composition_ != nullptr) {
@@ -4779,7 +4782,7 @@ void TextService::ForceCancelComposition(ITfContext* context) {
   // is lazy and scoped to this client; neither disconnect nor an engine
   // round trip may block this document's cancellation callback.
   CancelPendingProvider();
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
   CloseCandidateUi();
@@ -4857,7 +4860,7 @@ void TextService::SettleContextComposition(ITfContext* context) {
   }
   ClearInlineEpisode();
   CancelPendingProvider();
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
   CloseCandidateUi();
@@ -5433,7 +5436,7 @@ void TextService::ApplyRequestedInlineMode() {
   // mode change, never a frontend-only switch. Lattice has no Latin state and
   // ignores a Latin request.
   const auto mode = request.mode == L"latin" ? L"latin" : L"hiragana";
-  engine_.MarkNeedsResync();
+  engine_->MarkNeedsResync();
   RequestInputMode(mode);
   ddskk::EngineState state; state.mode = mode;
   if (local_enabled_) PublishLocalObserver(state);
@@ -5936,12 +5939,12 @@ HRESULT TextService::ExportCoreState(NativeImeSnapshot* state) {
   if (!CoreQuiescent()) return E_PENDING;
   state->open = keyboard_open_; state->kana = kana_mode_;
   state->closed_kana = mode_before_close_kana_;
-  state->needs_resync = engine_.CoreNeedsResync();
+  state->needs_resync = engine_->CoreNeedsResync();
   wcscpy_s(state->mode, last_engine_mode_.c_str());
   wcscpy_s(state->closed_mode, engine_mode_before_close_.c_str());
-  strcpy_s(state->session, engine_.CoreSession().c_str());
+  strcpy_s(state->session, engine_->CoreSession().c_str());
   HANDLE duplicate = INVALID_HANDLE_VALUE;
-  const HRESULT result = engine_.ExportCorePipe(&duplicate);
+  const HRESULT result = engine_->ExportCorePipe(&duplicate);
   state->engine_pipe = reinterpret_cast<uintptr_t>(duplicate);
   return result;
 }
@@ -5952,7 +5955,7 @@ HRESULT TextService::ImportCoreState(const NativeImeSnapshot* state) {
     return E_INVALIDARG;
   keyboard_open_ = state->open != 0;
   RestoreSnapshotMode(state->kana != 0, state->closed_kana != 0, state->mode, state->closed_mode);
-  const HRESULT restored = engine_.RestoreCoreSession(state->session, state->needs_resync != 0, reinterpret_cast<HANDLE>(state->engine_pipe));
+  const HRESULT restored = engine_->RestoreCoreSession(state->session, state->needs_resync != 0, reinterpret_cast<HANDLE>(state->engine_pipe));
   if (FAILED(restored)) return restored;
   last_mode_label_ = CurrentModeLabel();
   publications_.clear(); last_publication_ = {}; published_composing_ = 0;
@@ -6013,7 +6016,7 @@ void TextService::StartBackgroundIfRequested() {
     DebugLog(L"Background input profile not enabled: engine is not the supported Meltype profile");
     return;
   }
-  background_backend_ = std::make_unique<ddskk::EngineClientBackend>(&engine_);
+  background_backend_ = std::make_unique<ddskk::EngineClientBackend>(engine_.get());
   background_sink_ = std::make_unique<BackgroundSink>(this);
   background_post_pending_ = std::make_shared<std::atomic<bool>>(false);
   // The notify callback runs on the worker and does nothing but PostMessage to

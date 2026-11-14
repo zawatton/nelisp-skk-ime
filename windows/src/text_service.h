@@ -17,6 +17,7 @@
 
 #include "core_abi.h"
 #include "engine_client.h"
+#include "inproc_backend.h"
 #include "background_engine_backend.h"
 #include "background_input.h"
 #include "realtime_frontend.h"
@@ -338,7 +339,7 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   LONG ref_count_ = 1;
   ITfThreadMgr* thread_manager_ = nullptr;
   TfClientId client_id_ = TF_CLIENTID_NULL;
-  ddskk::EngineClient engine_;
+  std::unique_ptr<ddskk::EngineBackend> engine_ = ddskk::CreateEngineBackend();
   ddskk::RealtimeFrontend realtime_frontend_;
   ddskk::AutoPair auto_pair_;
   ddskk::AutoPairCaret auto_pair_caret_ = ddskk::AutoPairCaret::Selection;
