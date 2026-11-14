@@ -324,7 +324,7 @@
     (odefun do-commit (s)
       (let* ((phase (word-ref s 4)) (mode (word-ref s 3))
              (word (if (= phase 2) (nth-cand (word-ref s 7) (word-ref s 8)) ""))
-             (com (cond ((= phase 2) (concat word (word-ref s 11)))
+             (com (cond ((= phase 2) (concat word (kata-conv mode (word-ref s 11))))
                         ((= phase 1) (kata-conv mode (word-ref s 5)))
                         (t ""))))
         (when (= phase 2) (learn (concat (word-ref s 5) (word-ref s 10)) word))
@@ -465,7 +465,9 @@
         (cond
          ((= cp 32) (do-convert s))
          ((and (= cp 113) (= (length pend) 0) (= (length ol) 0))
-          (let ((r (to-kata (word-ref s 5)))) (clear-state s) r))
+          ;; q in preedit commits the reading in the other kana (DDSKK).
+          (let* ((rd (word-ref s 5)) (r (if (= (word-ref s 3) 1) rd (to-kata rd))))
+            (clear-state s) r))
          ((upper-p cp)
           (if (and (= (okuri-on) 1) (= (length ol) 0) (= (length pend) 0)
                    (> (length (word-ref s 5)) 0))
@@ -623,9 +625,11 @@
              ;; until the composition ends; the core commits only then.
              (carry (concat (word-ref s 17) com))
              (head (if (= reg 1) draft (concat carry draft)))
-             (comp (cond ((= phase 1) (concat (char-to-string 9661) reading))
+             ;; The reading stays hiragana for lookup; katakana mode only
+             ;; changes how the reading and the okurigana are shown.
+             (comp (cond ((= phase 1) (concat (char-to-string 9661) (kata-conv mode reading)))
                          ((= phase 2) (concat (char-to-string 9660) (nth-cand cands idx)
-                                              (word-ref s 11)))
+                                              (kata-conv mode (word-ref s 11))))
                          (t "")))
              (text (concat head comp))
              (mname (cond ((= reg 1) "registration") ((= phase 1) "preedit")

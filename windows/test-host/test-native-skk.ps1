@@ -116,6 +116,12 @@ try {
   # Okurigana: "kie" + R + u -> okuri-ari entry, candidate + okurigana.
   $KIERU = U 0x6D88,0x3048,0x308B
   Expect 'okuri' (Invoke-Case 'okuri' $good 'K i e R u ENTER' $jisyo (NewUser 'okuri')) $KIERU
+  # Katakana mode (DDSKK): the reading is shown in katakana, looked up in
+  # hiragana, the okurigana follows the mode, and q in preedit commits hiragana.
+  Expect 'kata-preedit' (Invoke-Case 'kata-preedit' $good 'q K a n a' $jisyo (NewUser 'kp')) ((U 0x25BD) + (U 0x30AB,0x30CA))
+  Expect 'kata-convert' (Invoke-Case 'kata-convert' $good 'q K a n a SPACE ENTER' $jisyo (NewUser 'kc')) $KANA
+  Expect 'kata-preedit-q' (Invoke-Case 'kata-preedit-q' $good 'q K a n a q' $jisyo (NewUser 'kq')) $ka_na
+  Expect 'kata-okuri' (Invoke-Case 'kata-okuri' $good 'q K i e R u ENTER' $jisyo (NewUser 'ko')) ($KIERU.Substring(0, 2) + (U 0x30EB))
   ExpectNot 'negative-no-okuri' (Invoke-Case 'negative-no-okuri' (Dll 'no-okuri') 'K i e R u ENTER' $jisyo (NewUser 'nok')) $KIERU
 
   # EUC-JP jisyo: the fixture re-encoded with a coding cookie.
