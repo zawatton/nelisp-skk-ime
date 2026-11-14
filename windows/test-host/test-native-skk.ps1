@@ -99,6 +99,10 @@ try {
     @{ Name='next-cand';    Keys='K a n a SPACE SPACE ENTER'; Want=$KANA2 },
     @{ Name='katakana-q';   Keys='q k a';                     Want=(U 0x30AB) },
     @{ Name='shift-1';      Keys='S1';                        Want='!' },
+    # A printable key while a candidate is shown commits it first (DDSKK
+    # implicit kakutei); the next reading must not replace the committed word.
+    @{ Name='implicit-commit-upper'; Keys='K a n a SPACE K a n a SPACE ENTER'; Want=($KANA + $KANA) },
+    @{ Name='implicit-commit-lower'; Keys='K a n a SPACE k a';     Want=($KANA + (U 0x304B)) },
     # In Latin mode the core passes keys to the application (nothing is typed
     # in the harness); C-j returns to kana and the next key is composed again.
     @{ Name='latin-ctrlj';  Keys='l a CTRLJ a';               Want=(U 0x3042) }
