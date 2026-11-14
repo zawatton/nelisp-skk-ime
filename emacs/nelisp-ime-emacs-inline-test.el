@@ -317,14 +317,27 @@ charge scheduling stalls or time spent in filters against that budget."
       (process-send-string first "PREEDIT 9 0 old\n")
       (nelisp-ime-emacs-inline-test--sequence 9)
       (let ((old nelisp-ime-emacs--inline-client))
+        ;; A second text service instance of the same process connects: the
+        ;; first connection stays (no eviction loop), the newest is current.
         (nelisp-ime-emacs-inline-test--hello second)
-        (should-not (process-live-p old))
-        (should-not nelisp-ime-emacs--inline-overlay))
-      (process-send-string second "PREEDIT 0 0 new\n")
-      (nelisp-ime-emacs-inline-test--sequence 0)
-      (should (equal (substring-no-properties (nelisp-ime-emacs-inline-test--display)) "new"))
-      (delete-process second)
-      (nelisp-ime-emacs-inline-test--wait (lambda () (not nelisp-ime-emacs--inline-overlay))))))
+        (should (process-live-p old))
+        (should (process-get old 'authenticated))
+        (should-not (eq old nelisp-ime-emacs--inline-client))
+        (should-not nelisp-ime-emacs--inline-overlay)
+        (process-send-string second "PREEDIT 0 0 new\n")
+        (nelisp-ime-emacs-inline-test--sequence 0)
+        (should (equal (substring-no-properties (nelisp-ime-emacs-inline-test--display)) "new"))
+        ;; Drawing from the first instance makes it current again.
+        (process-send-string first "PREEDIT 10 0 again\n")
+        (nelisp-ime-emacs-inline-test--wait
+         (lambda () (eq nelisp-ime-emacs--inline-client old)))
+        (should (equal (substring-no-properties (nelisp-ime-emacs-inline-test--display)) "again"))
+        ;; Losing the current connection falls back to the remaining one.
+        (delete-process first)
+        (nelisp-ime-emacs-inline-test--wait (lambda () (not nelisp-ime-emacs--inline-overlay)))
+        (should (eq nelisp-ime-emacs--inline-client
+                    (car (nelisp-ime-emacs--inline-authenticated-clients))))
+        (should nelisp-ime-emacs--inline-client)))))
 
 (ert-deftest nelisp-ime-emacs-inline-s21-unauthenticated-client-cannot-replace ()
   (nelisp-ime-emacs-inline-test--with-server

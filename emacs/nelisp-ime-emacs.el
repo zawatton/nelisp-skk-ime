@@ -25,13 +25,15 @@ reasserts a mode during typing: C-j remains free to switch latin to kana."
 (defvar nelisp-ime-emacs--pending-open-mode nil)
 
 (defun nelisp-ime-emacs--send-open-mode ()
-  (when (and nelisp-ime-emacs--pending-open-mode
-             (process-live-p nelisp-ime-emacs--inline-client)
-             (process-get nelisp-ime-emacs--inline-client 'authenticated))
-    (when (nelisp-ime-emacs--inline-send
-           nelisp-ime-emacs--inline-client
-           (format "MODE %s\n" nelisp-ime-emacs--pending-open-mode))
-      (setq nelisp-ime-emacs--pending-open-mode nil))))
+  ;; Every authenticated connection gets the request: one Emacs process can
+  ;; host several text service instances (one per TSF thread), and only the
+  ;; instance that handles the next key knows it.
+  (when nelisp-ime-emacs--pending-open-mode
+    (let ((line (format "MODE %s\n" nelisp-ime-emacs--pending-open-mode))
+          sent)
+      (dolist (client (nelisp-ime-emacs--inline-authenticated-clients))
+        (when (nelisp-ime-emacs--inline-send client line) (setq sent t)))
+      (when sent (setq nelisp-ime-emacs--pending-open-mode nil)))))
 
 (defun nelisp-ime-emacs--request-open-mode (open &optional force)
   "Request the selected context's mode once; FORCE marks a new opening."
@@ -516,13 +518,26 @@ An opener already inserted at point may also be up to two seconds old."
     (nelisp-ime-emacs--inline-pair-apply)))
 
 
+(defun nelisp-ime-emacs--inline-authenticated-clients ()
+  "Return the live authenticated inline connections, the current one first."
+  (cl-remove-if-not
+   (lambda (client)
+     (and client (process-live-p client) (process-get client 'authenticated)))
+   (cl-remove-duplicates
+    (cons nelisp-ime-emacs--inline-client
+          (copy-sequence nelisp-ime-emacs--inline-connections))
+    :test #'eq :from-end t)))
+
 (defun nelisp-ime-emacs--inline-forget-client (client)
-  "Clear CLIENT's connection state without disturbing its replacement."
+  "Clear CLIENT's connection state without disturbing other connections."
   (setq nelisp-ime-emacs--inline-connections
         (delq client nelisp-ime-emacs--inline-connections))
   (when (eq client nelisp-ime-emacs--inline-client)
     (nelisp-ime-emacs--inline-pair-clear)
+    ;; Another text service instance of this process may still be connected.
     (setq nelisp-ime-emacs--inline-client nil)
+    (setq nelisp-ime-emacs--inline-client
+          (car (nelisp-ime-emacs--inline-authenticated-clients)))
     (nelisp-ime-emacs--inline-clear)))
 
 (defun nelisp-ime-emacs--inline-disconnect (client)
@@ -584,17 +599,23 @@ Return non-nil on success and contain hook errors."
         (if (and (string-match "\\`HELLO 1 \\([0-9a-f]\\{32\\}\\) \\([0-9]+\\)\\'" line)
                  (equal (match-string 1 line) nelisp-ime-emacs--inline-token)
                  (= (string-to-number (match-string 2 line)) (nelisp-ime-emacs--inline-pid)))
-            (let ((old nelisp-ime-emacs--inline-client))
+            (progn
+              ;; Keep earlier connections: one Emacs process can host several
+              ;; text service instances (one per TSF thread), each with its own
+              ;; connection.  Closing the older one made the instances evict
+              ;; each other in a reconnect loop, and during every gap the IME
+              ;; fell back to drawing its own composition over Emacs.
               (setq nelisp-ime-emacs--inline-client client)
               (process-put client 'authenticated t)
               (nelisp-ime-emacs--inline-clear)
               (nelisp-ime-emacs--inline-pair-clear)
-              (when (and old (not (eq old client)))
-                (nelisp-ime-emacs--inline-disconnect old))
               (when (nelisp-ime-emacs--inline-send client "OK 1 pair\n")
                 (nelisp-ime-emacs--send-open-mode)
                 (nelisp-ime-emacs--inline-update)))
           (error "Invalid inline preedit handshake"))
+      (unless (member line '("MODE-APPLIED latin" "MODE-APPLIED kana"))
+        ;; The instance that draws is the one handling keys.
+        (setq nelisp-ime-emacs--inline-client client))
       (cond
        ((member line '("MODE-APPLIED latin" "MODE-APPLIED kana")) nil)
        ((string-match-p "\\`PAIR\\(?:[ \t\r]\\|\\'\\)" line)
