@@ -74,6 +74,10 @@ param(
   [string]$MethodStagePath = "",
   # Private-key only: select the native (in-process) backend with this method DLL.
   [string]$NativeMethodModule = "",
+  # Per-application native method: written under <key>\Apps\<PerAppExe> only
+  # (the global backend stays runtime). PerAppExe is a lower-case file name.
+  [string]$PerAppNativeModule = "",
+  [string]$PerAppExe = "tsf-host.exe",
   [string]$DictionaryFilesPath = "",
   [switch]$EmptyDictionaryFiles,
   [string]$RomajiProbePath = "",
@@ -266,6 +270,12 @@ if ($CoreDllPath) {
 if ($NativeMethodModule) {
   New-ItemProperty -Path $regPath -Name InputMethodBackend -Value native -PropertyType String -Force | Out-Null
   New-ItemProperty -Path $regPath -Name InputMethodModule -Value ([IO.Path]::GetFullPath($NativeMethodModule)) -PropertyType String -Force | Out-Null
+}
+if ($PerAppNativeModule) {
+  $appPath = "$regPath\Apps\$($PerAppExe.ToLowerInvariant())"
+  New-Item -Path $appPath -Force | Out-Null
+  New-ItemProperty -Path $appPath -Name InputMethodBackend -Value native -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $appPath -Name InputMethodModule -Value ([IO.Path]::GetFullPath($PerAppNativeModule)) -PropertyType String -Force | Out-Null
 }
 if ($InputMethod) {
   foreach ($entry in @{InputMethodTransport='quail';InputMethod=$InputMethod;
