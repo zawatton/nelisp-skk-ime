@@ -50,6 +50,16 @@ target_compile_definitions(ddskk-ime-core-bad-abi PRIVATE NATIVEIME_CORE_BAD_ABI
 target_compile_definitions(ddskk-ime-core-bad-init PRIVATE NATIVEIME_CORE_FAIL_INIT)
 
 enable_testing()
+function(nativeime_script_test name script)
+  add_test(NAME ${name} COMMAND powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-script-test.ps1"
+    -TestScript "${CMAKE_CURRENT_SOURCE_DIR}/${script}")
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+endfunction()
+nativeime_script_test(nativeime-policy-switch test-host/policy-switch/test-live-host-switch.ps1)
+nativeime_script_test(nativeime-graceful-deployment test-host/test-graceful-deployment.ps1)
+nativeime_script_test(nativeime-graceful-rollback test-host/test-graceful-rollback.ps1)
+nativeime_script_test(nativeime-release-rollback test-host/test-release-rollback.ps1)
 add_executable(ddskk-machine-loader-guard-test test/machine_loader_guard_test.cpp)
 target_include_directories(ddskk-machine-loader-guard-test PRIVATE src)
 target_compile_features(ddskk-machine-loader-guard-test PRIVATE cxx_std_20)

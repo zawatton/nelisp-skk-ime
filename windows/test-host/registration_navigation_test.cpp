@@ -230,7 +230,7 @@ struct CandidateActionRegression {
   static void DropDispatcher(TextService* service) { DestroyWindow(service->provider_window_); service->provider_window_ = nullptr; }
   static CandidateUI* UI(TextService* service) { service->candidate_ui_->AddRef(); return service->candidate_ui_; }
   static void Restart(TextService* service, ITfContext* context, DocumentStore* store, unsigned count = 12) {
-    Require(service->engine_.Reset(1000).has_value(), "Fixture RESET");
+    Require(service->engine_->Reset(1000).has_value(), "Fixture RESET");
     service->CancelPendingProvider();
     store->ApplicationClear();
     service->provider_candidate_state_ = Candidate(0, count);
@@ -253,7 +253,7 @@ struct CandidateActionRegression {
   static bool ProviderReturned(TextService* service) { return !service->provider_pending_; }
   static void Cancel(TextService* service) { service->CancelPendingProvider(); }
   static void Detach(TextService* service) {
-    service->CancelPendingProvider(); service->engine_.Disconnect();
+    service->CancelPendingProvider(); service->engine_->Disconnect();
     service->CloseCandidateUi();
     if (service->thread_manager_) service->thread_manager_->Release();
     service->thread_manager_ = nullptr;

@@ -5,6 +5,107 @@ replaces four session-only scratchpad scripts that had accumulated the
 real deployment procedure ad hoc; `deploy-live.ps1` is the single
 supported entry point going forward.
 
+## Bound-policy host updates and complete release rollback
+
+Obtain approval for each live deployment. Before replacing a running host,
+commit or cancel composition and registration in every client and pause IME
+input until the operation completes. `-IdleConfirmed` records that operator
+assertion; approval, `STATUS`, `-Force`, or a pipe connection does not imply
+idle input. Without the assertion, an occupied host singleton is refused.
+With it, the script verifies the registered pipe peer, requests `SHUTDOWN`,
+and waits on that same singleton before publishing pointers. It never kills
+the host. Private prewarm and verified HP2 policy inputs remain required.
+
+Keep a new backup directory for each release. Before publication, save the
+application's two string overrides, preserving absent properties:
+
+```powershell
+$appKey = 'HKCU:\Software\NativeIME\Apps\notepad.exe'
+$appBefore = [ordered]@{}
+if (Test-Path -LiteralPath $appKey) {
+  $app = Get-ItemProperty -LiteralPath $appKey
+  foreach ($name in 'InputMethodBackend', 'InputMethodModule') {
+    if ($app.PSObject.Properties[$name]) { $appBefore[$name] = $app.$name }
+  }
+}
+# $backupDirectory is a fresh operator-selected directory.
+$appBackup = Join-Path $backupDirectory 'notepad-before.json'
+if (Test-Path -LiteralPath $appBackup) { throw 'Application backup already exists' }
+$appBefore | ConvertTo-Json | Set-Content -LiteralPath $appBackup -Encoding UTF8
+```
+
+Use independently verified build/package paths. The framework publisher is
+`platform/windows/input-methods.ps1` in the **nelisp-ime** repository, while
+these deployment scripts belong to **nelisp-skk-ime**. Supply those paths
+explicitly; a linked worktree does not have to sit inside the framework.
+
+```powershell
+# $build, $payload and $publisher are reviewed paths supplied by the operator.
+.\windows\scripts\deploy-live.ps1 -Core -BuildDirectory $build
+$settings = Get-ItemProperty -LiteralPath 'HKCU:\Software\NativeIME'
+$coreManifest = Join-Path (Split-Path -Parent $settings.CoreDll) 'rollback.json'
+$policy = $settings.HostPolicyExecutable
+.\windows\scripts\deploy-live.ps1 -HostExe -BuildDirectory $build `
+  -PolicyExecutable $policy -IdleConfirmed
+$settings = Get-ItemProperty -LiteralPath 'HKCU:\Software\NativeIME'
+$hostManifest = Join-Path (Split-Path -Parent $settings.EngineHost) 'rollback.json'
+& $publisher -Action Publish -Payload $payload
+& $publisher -Action Select -Method skkmin -App notepad.exe
+$catalog = (Get-ItemProperty -LiteralPath 'HKCU:\Software\NativeIME').InputMethodCatalog
+$packageBackup = Join-Path (Split-Path -Parent (Split-Path -Parent $catalog)) 'rollback.json'
+```
+
+The adjacent policy `.build.json` receipt is used by default. Use
+`-PolicyBuildReceipt` only when the independently verified receipt is elsewhere.
+Policy enable flags and the native policy executable are preserved; a fresh
+binding manifest records the new host hash. Core replacement takes effect when
+each client's loader is idle. An app-specific method change takes effect when
+that application's text service is next created.
+
+The backup formats are different: host deployment uses schema 1, core-only
+rollback uses schema 2, and the framework publisher saves a settings array.
+Do not pass the publisher array directly to `rollback-live.ps1`. Build one
+guarded schema-1 release manifest immediately after successful publication:
+
+```powershell
+. .\windows\scripts\release-rollback.ps1
+$releaseManifest = Join-Path $backupDirectory 'release-rollback.json'
+New-NativeImeReleaseRollbackManifest -HostManifest $hostManifest `
+  -CoreManifest $coreManifest -PackageBackup $packageBackup `
+  -ApplicationBackup $appBackup -Application notepad.exe `
+  -InstalledCatalog $catalog -OutputPath $releaseManifest
+```
+
+The builder checks the installed catalog, current host/core guards, exact
+allowed registry paths, string value kinds and the application's native module.
+It refuses conflicting entries and existing output. Absent original values
+remain absent on restore. Unchanged DWORDs such as application `PublishState`
+and the five policy flags are deliberately outside this string-pointer bundle.
+
+For an approved rollback, confirm idle input again, inspect a dry run, then
+restore the complete bundle under one graceful host gate:
+
+```powershell
+.\windows\scripts\rollback-live.ps1 -Manifest $releaseManifest -DryRun
+.\windows\scripts\rollback-live.ps1 -Manifest $releaseManifest -IdleConfirmed
+```
+
+Any stale guarded value aborts before shutdown or writes. `-Force` only
+overrides the value comparison; it never supplies idle confirmation. The host
+starts with the restored package/policy/application settings after the mutex
+is released. A schema-2 core-only rollback does not restart a process.
+Indicator/UI restart is outside this safe rollback path and is refused before
+changes. No deployed directory is overwritten or deleted.
+
+`-RegistryKey` and `-PipeName` on rollback support private tests: the production
+registry and production pipe must be paired, or both must be private. Default
+pipe spelling is canonicalized before constructing the singleton name.
+The private gates are `test-live-host-switch.ps1`,
+`test-graceful-deployment.ps1`, `test-graceful-rollback.ps1`, and
+`test-release-rollback.ps1` under `windows/test-host/`. CTest registers all four,
+so `verify-v1.ps1` includes them. Their common Windows PowerShell bootstrap
+restores its built-in module path when invoked through MSYS.
+
 ## v1 automated verification
 
 From the repository root, the single command of record is:

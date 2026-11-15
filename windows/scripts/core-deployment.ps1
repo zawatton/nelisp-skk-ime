@@ -154,18 +154,41 @@ function Copy-NativeImePolicy {
 }
 
 function Enter-NativeImePolicySwitch {
-  param([string]$PipeName = 'ddskk-ime-v1', [string]$RegisteredHost, [switch]$DryRun)
+  param([string]$PipeName = 'ddskk-ime-v1', [string]$RegisteredHost, [switch]$DryRun,
+        [switch]$IdleConfirmed, [scriptblock]$ConfirmRegisteredHost)
   # This is the host's existing real singleton name, not a new native flag.
-  # Never kill a running host to manufacture an idle boundary.
+  # Never kill a running host to manufacture an idle boundary. An occupied
+  # singleton is handed over only with the operator's explicit -IdleConfirmed
+  # assertion AND a RegisteredHost identity (graceful SHUTDOWN, never a kill).
+  # The optional ConfirmRegisteredHost callback rejects stale configuration on
+  # the free path as well as before SHUTDOWN/ownership on the occupied path.
   $name = 'Local\ddskk-engine-host-' + ('\\.\pipe\' + $PipeName).Replace('\','_')
   if ($DryRun) { Write-Host "[DRYRUN] would require idle host and acquire singleton $name before publication"; return $null }
+  if ($IdleConfirmed -and $RegisteredHost) {
+    # Loaded lazily so copies of this file without the helper keep working.
+    . (Join-Path $PSScriptRoot 'live-host-switch.ps1')
+    $switchArguments = @{ PipeName = $PipeName; RegisteredHost = $RegisteredHost; IdleConfirmed = $true }
+    if ($ConfirmRegisteredHost) { $switchArguments.ConfirmRegisteredHost = $ConfirmRegisteredHost }
+    return (Enter-NativeImeGracefulPolicySwitch @switchArguments)
+  }
   $gate = [Threading.Mutex]::new($false, $name)
+  $owned = $false
   try {
-    $owned = $false
     try { $owned = $gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
-    if (-not $owned) { throw "Policy switch blocked by the existing host singleton $name; stop registered host [$RegisteredHost] at an independently established idle boundary. No live handover API exists; no process was stopped" }
+    if (-not $owned) {
+      if ($IdleConfirmed) { throw "Policy switch blocked by the existing host singleton $name; -IdleConfirmed needs the registered host identity (RegisteredHost is empty). No process was stopped" }
+      throw "Policy switch blocked by the existing host singleton $name; stop registered host [$RegisteredHost] at an independently established idle boundary, or assert that boundary with -IdleConfirmed for a graceful SHUTDOWN handover. No process was stopped"
+    }
+    if ($ConfirmRegisteredHost) {
+      try { $verdict = @(& { $ErrorActionPreference = 'Stop'; & $ConfirmRegisteredHost $RegisteredHost }) }
+      catch { throw "ConfirmRegisteredHost failed before returning ownership: $($_.Exception.Message)" }
+      if (@($verdict | Where-Object { $_ -is [bool] -and -not $_ }).Count -gt 0) { throw 'ConfirmRegisteredHost rejected the configuration before returning ownership' }
+    }
     return $gate
-  } catch { $gate.Dispose(); throw }
+  } catch {
+    if ($owned) { $gate.ReleaseMutex() }
+    $gate.Dispose(); throw
+  }
 }
 
 function Publish-NativeImeCore {

@@ -99,9 +99,23 @@
   Deploy a verified native HP2 executable and its build receipt. Requires an
   independently established idle boundary: a running live host is never killed.
   The default-pipe singleton is held during publication to prevent auto-relaunch.
+  Without -IdleConfirmed, a running live host makes publication fail before any
+  pipe contact (no SHUTDOWN, no kill).
 
 .PARAMETER PolicyBuildReceipt
   Native build receipt; defaults to the executable stem plus .build.json.
+
+.PARAMETER IdleConfirmed
+  Operator assertion (default off): pending composition/registration was
+  committed or cancelled and IME input is paused until this deployment
+  completes. It is never inferred from approval, status or peer existence.
+  With -PolicyExecutable and a running live host, the verified registered host
+  (pipe server image must equal the old EngineHost pointer) is asked to SHUTDOWN
+  gracefully and the same singleton is transferred to this script exactly once;
+  the old EngineHost/EngineExecutable/Repository pointers are rechecked
+  unchanged before SHUTDOWN and before publication. No process is ever killed.
+  Private prewarm and HP2 receipt verification still finish before this short
+  boundary. Rejected without -PolicyExecutable.
 
 .PARAMETER RuntimeExecutable
   Explicit runtime source; otherwise NELISP_BIN or sibling ../nelisp is used.
@@ -158,6 +172,7 @@ param(
   [string]$PreparedRepository,
   [string]$PolicyExecutable,
   [string]$PolicyBuildReceipt,
+  [switch]$IdleConfirmed,
   [switch]$Indicator,
   [switch]$DryRun,
   [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
@@ -411,9 +426,26 @@ Write-Host "=== deploy-live.ps1 $(if ($DryRun) { '(DRY RUN -- nothing will be ch
 
 # Validate every policy input before any copying or process action. The guard
 # stays owned until publication, and is released even on a failed private boot.
-$policyInputs = $null; $policySelection = $null; $policySwitch = $null
+$policyInputs = $null; $policySelection = $null; $policySwitch = $null; $policyOldPointers = $null; $policyConfirm = $null
+if ($IdleConfirmed -and -not $PolicyExecutable) { throw '-IdleConfirmed applies only to -PolicyExecutable publication' }
 if ($PolicyExecutable) {
   if ($Dll -or $Indicator) { throw 'Policy publication excludes DLL/UI changes; deploy them separately' }
+  # Pointers the operator approved: captured before immutable preparation and
+  # native-policy input validation, rechecked unchanged at the live boundary.
+  $policyOldPointers = @{}
+  foreach ($policyPointerName in 'EngineHost', 'EngineExecutable', 'Repository') {
+    $policyOldPointers[$policyPointerName] = Get-NativeImePointer $NativeImeKey $policyPointerName
+  }
+  $policyConfirm = {
+    param([string]$ConfirmedHost)
+    foreach ($policyPointerName in 'EngineHost', 'EngineExecutable', 'Repository') {
+      $policyPointerNow = Get-NativeImePointer $NativeImeKey $policyPointerName
+      if ($policyPointerNow -cne $policyOldPointers[$policyPointerName]) {
+        throw "stale $policyPointerName pointer: approved [$($policyOldPointers[$policyPointerName])] now [$policyPointerNow]; policy publication aborted"
+      }
+    }
+    $true
+  }
   if ($Runtime -and -not $RuntimeExecutable) {
     $RuntimeExecutable = if ($env:NELISP_BIN) { $env:NELISP_BIN } else { Join-Path (Split-Path -Parent $RepoRoot) 'nelisp/target/nelisp.exe' }
   }
@@ -573,8 +605,12 @@ if ($Engine -or $Runtime -or $PolicyExecutable) {
 
 # Complete immutable preparation and private prewarm before requiring the short
 # idle publication boundary. Hold the native singleton through every pointer write.
+# Free singleton: acquired without pipe contact. Occupied: refused without
+# SHUTDOWN unless -IdleConfirmed, which gracefully transfers this same mutex
+# once (released at step 6 or in the final block; never reacquired).
 if ($PolicyExecutable) {
-  $policySwitch = Enter-NativeImePolicySwitch -RegisteredHost (Get-NativeImePointer $NativeImeKey 'EngineHost') -DryRun:$DryRun
+  $policySwitch = Enter-NativeImePolicySwitch -RegisteredHost $policyOldPointers['EngineHost'] -DryRun:$DryRun `
+    -IdleConfirmed:$IdleConfirmed -ConfirmRegisteredHost $policyConfirm
 }
 # 4. Save exact old pointers before any registry write. The manifest lives
 #    inside this deployment's immutable directory.

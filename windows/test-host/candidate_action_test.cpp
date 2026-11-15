@@ -142,7 +142,7 @@ struct CandidateActionRegression {
   static bool Idle(TextService* service) { return !service->provider_pending_ && service->pending_state_edits_ == 0; }
   static CandidateUI* UI(TextService* service) { service->candidate_ui_->AddRef(); return service->candidate_ui_; }
   static void Restart(TextService* service, ITfContext* context, DocumentStore* store, unsigned count = 12) {
-    Require(service->engine_.Reset(1000).has_value(), "Fixture RESET");
+    Require(service->engine_->Reset(1000).has_value(), "Fixture RESET");
     service->CancelPendingProvider();
     store->ApplicationClear();
     service->provider_candidate_state_ = Candidate(0, count);
@@ -165,7 +165,7 @@ struct CandidateActionRegression {
   static bool ProviderReturned(TextService* service) { return !service->provider_pending_; }
   static void Cancel(TextService* service) { service->CancelPendingProvider(); }
   static void Detach(TextService* service) {
-    service->CancelPendingProvider(); service->engine_.Disconnect();
+    service->CancelPendingProvider(); service->engine_->Disconnect();
     service->CloseCandidateUi(); service->thread_manager_ = nullptr;
   }
 };
