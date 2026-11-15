@@ -48,6 +48,13 @@ $KYOU = [string][char]0x304d + [string][char]0x3087 + [string][char]0x3046
 $KARI_NA = [string][char]0x4eee + [string][char]0x540d
 $KANJI_KANA = [string][char]0x304b + [string][char]0x3093 + [string][char]0x3058
 
+# Personal jisyo seeded for f7: a reading no system dictionary knows.
+$purgeJisyo = Join-Path ([IO.Path]::GetTempPath()) ('ddskk-purge-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.jisyo')
+function Initialize-PurgeJisyo {
+  Remove-Item "$purgeJisyo*" -ErrorAction SilentlyContinue
+  [IO.File]::WriteAllText($purgeJisyo, (';; okuri-ari entries.' + "`n" + ';; okuri-nasi entries.' + "`n" + [string][char]0x3077 + [string][char]0x3061 + ' /' + [string][char]0x500b + [string][char]0x4eba + '/' + "`n"), (New-Object Text.UTF8Encoding($false)))
+}
+
 $scenarios = @(
   @{ Name='f3-abbrev'; Engines=@('ddskk','quail')
      Script='WAIT500 SLASH f i l e SPACE SETTLE30000 ENTER SETTLE30000:END'
@@ -63,19 +70,30 @@ $scenarios = @(
      Match='AFTER END BUF=\[\u7684(?![\s\S]*[\u25bd\u25bc])'; Reject='' },
   @{ Name='f5-tab-complete'; Engines=@('ddskk','quail')
      Script='WAIT500 S a k u TAB SETTLE30000 ENTER SETTLE30000:END'
+     Env=@{ DDSKK_INIT_FILE=(Join-Path (Join-Path $PSScriptRoot 'data') 'skk-init-comp.el'); DDSKK_COMP_JISYO=(Join-Path (Join-Path $PSScriptRoot 'data') 'behavior-jisyo.utf8') }
      Match='AFTER END BUF=\[\u3055\u304f\u3089(?!\u3093)'; Reject='' },
   @{ Name='f5-tab-period-next'; Engines=@('ddskk','quail')
      Script='WAIT500 S a k u TAB SETTLE30000 PERIOD SETTLE30000 ENTER SETTLE30000:END'
+     Env=@{ DDSKK_INIT_FILE=(Join-Path (Join-Path $PSScriptRoot 'data') 'skk-init-comp.el'); DDSKK_COMP_JISYO=(Join-Path (Join-Path $PSScriptRoot 'data') 'behavior-jisyo.utf8') }
      Match='AFTER END BUF=\[\u3055\u304f\u3089\u3093\u307c'; Reject='' },
   @{ Name='f5-tab-comma-prev'; Engines=@('ddskk','quail')
      Script='WAIT500 S a k u TAB SETTLE30000 PERIOD SETTLE30000 COMMA SETTLE30000 ENTER SETTLE30000:END'
+     Env=@{ DDSKK_INIT_FILE=(Join-Path (Join-Path $PSScriptRoot 'data') 'skk-init-comp.el'); DDSKK_COMP_JISYO=(Join-Path (Join-Path $PSScriptRoot 'data') 'behavior-jisyo.utf8') }
      Match='AFTER END BUF=\[\u3055\u304f\u3089(?!\u3093)'; Reject='' },
   @{ Name='f6-q-start'; Engines=@('ddskk','quail')
      Script='WAIT500 Q k a n a SPACE SETTLE30000 ENTER SETTLE30000:END'
      Match='AFTER END BUF=\[\u4eee\u540d'; Reject='' },
+  # Stock X: delete the candidate from the PERSONAL jisyo only, erase the
+  # text and end henkan (the y-or-n prompt is skipped; there is no minibuffer).
+  # The seeded personal entry exists in no system dictionary.
   @{ Name='f7-x-purge'; Engines=@('ddskk','quail')
-     Script='WAIT500 K a n a SPACE SETTLE30000 X SETTLE30000 y SETTLE30000 K a n a SPACE SETTLE30000 ENTER SETTLE30000:END'
-     Match='AFTER END BUF=\[\u54c9'; Reject='AFTER END BUF=\[\u4eee\u540d' },
+     Script='WAIT500 P u t i SPACE SETTLE30000 X SETTLE30000:END'
+     Env=@{ DDSKK_USER_JISYO=$purgeJisyo }
+     Match='AFTER END BUF=\[\]'; Reject='' },
+  @{ Name='f7-x-purge-gone'; Engines=@('ddskk','quail')
+     Script='WAIT500 P u t i SPACE SETTLE30000 X SETTLE30000 P u t i SPACE SETTLE30000 ENTER SETTLE30000:END'
+     Env=@{ DDSKK_USER_JISYO=$purgeJisyo }
+     Match='AFTER END'; Reject='AFTER END BUF=\[.*個人' },
   @{ Name='f8-list-select'; Engines=@('ddskk','quail')
      Script='WAIT500 K a n a SPACE SPACE SPACE SPACE SPACE SETTLE30000 s SETTLE30000:END'
      Match='AFTER END BUF=\[\u9999\u5948'; Reject='' },
@@ -140,6 +158,7 @@ function Invoke-Scenario($scenario) {
     '-ColdLoadSleepSec',$ColdLoadSleepSec,'-DebugLog')
   if ($Engine -eq 'quail') { $arguments += @('-InputMethod','ddskk','-MethodStagePath',$MethodStagePath) }
   if ($Engine -eq 'native') { $arguments += @('-NativeMethodModule',[IO.Path]::GetFullPath($NativeMethodDll)) }
+  if ($scenario.Env -and $scenario.Env.ContainsKey('DDSKK_USER_JISYO')) { Initialize-PurgeJisyo }
   $envNames = @(if ($scenario.Env) { $scenario.Env.Keys })
   foreach ($name in $envNames) { Set-Item -Path "Env:$name" -Value $scenario.Env[$name] }
   try { $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" }) }

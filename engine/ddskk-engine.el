@@ -1755,7 +1755,157 @@ midasi before evaluating each element of that list."
             (condition-case err (eval (car form) t)
               (error (ddskk-engine--init-file-log err)))))))))
 
+;; --- Completion (TAB in the ▽ state) -----------------------------------
+;;
+;; Stock `skk-completion-prog-list' reads `skk-jisyo' (nil here) through a
+;; buffer search this runtime lacks, so the completion sources are replaced
+;; by two engine programs.  Each is evaluated by `skk-comp-get-candidate'
+;; once per candidate and returns one midasi (the whole word, like
+;; `skk-comp-from-jisyo'), or nil when exhausted; `skk-comp-first' is t on
+;; the first call of a new completion.
+;;   1. `ddskk-engine-comp-user': the engine's personal jisyo.
+;;   2. `ddskk-engine-comp-system': the files in `skk-large-jisyo' and
+;;      `skk-extra-jisyo-file-list' (the stock way to name a system
+;;      dictionary).  The host owns the shared dictionaries (an engine
+;;      heap cannot hold a multi-MB file for long), so files over
+;;      `ddskk-engine-comp-max-file-bytes' are skipped.
+(defvar ddskk-engine-comp-max-file-bytes 8388608
+  "Largest system dictionary file, in characters, scanned for completion.")
+(defvar ddskk-engine--comp-user-queue nil)
+(defvar ddskk-engine--comp-system-queue nil)
+
+(defun ddskk-engine--comp-okuri-ari-p (midasi)
+  (let ((last (aref midasi (1- (length midasi)))))
+    (and (>= last ?a) (<= last ?z) (> (aref midasi 0) 127))))
+
+(defun ddskk-engine--comp-add (midasi key acc)
+  (if (or (<= (length midasi) (length key))
+          (ddskk-engine--comp-okuri-ari-p midasi)
+          (member midasi acc))
+      acc
+    (cons midasi acc)))
+
+(defun ddskk-engine--comp-user-list (key)
+  (let ((acc nil))
+    (maphash (lambda (midasi _v)
+               (when (and (stringp midasi) (> (length midasi) (length key))
+                          (equal (substring midasi 0 (length key)) key))
+                 (setq acc (ddskk-engine--comp-add midasi key acc))))
+             ddskk-user-jisyo--table)
+    (sort acc #'string<)))
+
+(defun ddskk-engine--comp-file-list (key)
+  (let ((files (append (and (stringp skk-large-jisyo) (list skk-large-jisyo))
+                       (and (listp skk-extra-jisyo-file-list)
+                            (mapcar (lambda (e) (if (consp e) (car e) e))
+                                    skk-extra-jisyo-file-list))))
+        (acc nil))
+    (dolist (file files)
+      (let ((text (and (stringp file) (fboundp 'nelisp--syscall-read-file)
+                       (ignore-errors (nelisp--syscall-read-file file))))
+            (pos 0)
+            (re (concat "\n" (regexp-quote key) "[^ \n]+ ")))
+        (when (and (stringp text) (<= (length text) ddskk-engine-comp-max-file-bytes))
+          (setq text (concat "\n" text))
+          (while (string-match re text pos)
+            (setq acc (ddskk-engine--comp-add
+                       (substring text (1+ (match-beginning 0)) (1- (match-end 0)))
+                       key acc)
+                  pos (match-end 0))))))
+    (nreverse acc)))
+
+(defun ddskk-engine-comp-user ()
+  "Completion program: personal jisyo midasi that start with `skk-comp-key'."
+  (when skk-comp-first
+    (setq ddskk-engine--comp-user-queue
+          (and (> (length skk-comp-key) 0)
+               (ddskk-engine--comp-user-list skk-comp-key))))
+  (pop ddskk-engine--comp-user-queue))
+
+(defun ddskk-engine-comp-system ()
+  "Completion program: system jisyo midasi that start with `skk-comp-key'."
+  (when skk-comp-first
+    (setq ddskk-engine--comp-system-queue
+          (and (> (length skk-comp-key) 0)
+               (ddskk-engine--comp-file-list skk-comp-key))))
+  (pop ddskk-engine--comp-system-queue))
+
+(unless (fboundp 'skk-comp-do) (load "vendor/ddskk/skk-comp.el"))
+(setq skk-completion-prog-list
+      '((skk-comp-by-history)
+        (ddskk-engine-comp-user)
+        (ddskk-engine-comp-system)))
+
+;; Stock DDSKK binds C-q (`skk-toggle-katakana', half-width katakana) only
+;; with `skk-use-jisx0201-input-method'.  Enable it by default so the stock
+;; keys work; the init file may set the variable to nil.
+;; Minimal `japan-util' for JIS X 0201 kana: the vendor file needs char-tables
+;; this runtime lacks.  Katakana and hiragana <-> half-width katakana only.
+(unless (fboundp 'japanese-hankaku-region)
+  (defvar ddskk-engine--hankaku-table
+    '(("、" . "､") ("。" . "｡") ("「" . "｢") ("」" . "｣") ("゙" . "ﾞ") ("゚" . "ﾟ") ("゛" . "ﾞ") ("゜" . "ﾟ") ("ァ" . "ｧ") ("ア" . "ｱ") ("ィ" . "ｨ") ("イ" . "ｲ") ("ゥ" . "ｩ") ("ウ" . "ｳ") ("ェ" . "ｪ") ("エ" . "ｴ") ("ォ" . "ｫ") ("オ" . "ｵ") ("カ" . "ｶ") ("ガ" . "ｶﾞ") ("キ" . "ｷ") ("ギ" . "ｷﾞ") ("ク" . "ｸ") ("グ" . "ｸﾞ") ("ケ" . "ｹ") ("ゲ" . "ｹﾞ") ("コ" . "ｺ") ("ゴ" . "ｺﾞ") ("サ" . "ｻ") ("ザ" . "ｻﾞ") ("シ" . "ｼ") ("ジ" . "ｼﾞ") ("ス" . "ｽ") ("ズ" . "ｽﾞ") ("セ" . "ｾ") ("ゼ" . "ｾﾞ") ("ソ" . "ｿ") ("ゾ" . "ｿﾞ") ("タ" . "ﾀ") ("ダ" . "ﾀﾞ") ("チ" . "ﾁ") ("ヂ" . "ﾁﾞ") ("ッ" . "ｯ") ("ツ" . "ﾂ") ("ヅ" . "ﾂﾞ") ("テ" . "ﾃ") ("デ" . "ﾃﾞ") ("ト" . "ﾄ") ("ド" . "ﾄﾞ") ("ナ" . "ﾅ") ("ニ" . "ﾆ") ("ヌ" . "ﾇ") ("ネ" . "ﾈ") ("ノ" . "ﾉ") ("ハ" . "ﾊ") ("バ" . "ﾊﾞ") ("パ" . "ﾊﾟ") ("ヒ" . "ﾋ") ("ビ" . "ﾋﾞ") ("ピ" . "ﾋﾟ") ("フ" . "ﾌ") ("ブ" . "ﾌﾞ") ("プ" . "ﾌﾟ") ("ヘ" . "ﾍ") ("ベ" . "ﾍﾞ") ("ペ" . "ﾍﾟ") ("ホ" . "ﾎ") ("ボ" . "ﾎﾞ") ("ポ" . "ﾎﾟ") ("マ" . "ﾏ") ("ミ" . "ﾐ") ("ム" . "ﾑ") ("メ" . "ﾒ") ("モ" . "ﾓ") ("ャ" . "ｬ") ("ヤ" . "ﾔ") ("ュ" . "ｭ") ("ユ" . "ﾕ") ("ョ" . "ｮ") ("ヨ" . "ﾖ") ("ラ" . "ﾗ") ("リ" . "ﾘ") ("ル" . "ﾙ") ("レ" . "ﾚ") ("ロ" . "ﾛ") ("ワ" . "ﾜ") ("ヲ" . "ｦ") ("ン" . "ﾝ") ("ヴ" . "ｳﾞ") ("ヷ" . "ﾜﾞ") ("ヺ" . "ｦﾞ") ("・" . "･") ("ー" . "ｰ")))
+  (defun ddskk-engine--hankaku-string (text)
+    (let ((out nil))
+      (dolist (c (string-to-list text))
+        (when (and (>= c #x3041) (<= c #x3093)) (setq c (+ c 96)))
+        (let ((hit (assoc (string c) ddskk-engine--hankaku-table)))
+          (push (if hit (cdr hit) (string c)) out)))
+      (apply #'concat (nreverse out))))
+  (defun ddskk-engine--zenkaku-string (text)
+    (let ((out nil) (i 0) (n (length text)))
+      (while (< i n)
+        (let ((hit nil))
+          (when (< (1+ i) n)
+            (let ((two (substring text i (+ i 2))))
+              (dolist (e ddskk-engine--hankaku-table)
+                (when (and (not hit) (equal (cdr e) two)) (setq hit e)))
+              (when hit (push (car hit) out) (setq i (+ i 2)))))
+          (unless hit
+            (let ((one (substring text i (1+ i))))
+              (dolist (e ddskk-engine--hankaku-table)
+                (when (and (not hit) (equal (cdr e) one)) (setq hit e)))
+              (push (if hit (car hit) one) out)
+              (setq i (1+ i))))))
+      (apply #'concat (nreverse out))))
+  (defun ddskk-engine--convert-region (start end fn)
+    (let ((text (buffer-substring-no-properties start end)))
+      (goto-char start)
+      (delete-region start end)
+      (insert (funcall fn text))))
+  (defun japanese-hankaku-region (start end &optional _ascii-only)
+    (ddskk-engine--convert-region start end #'ddskk-engine--hankaku-string))
+  (defun japanese-zenkaku-region (start end &optional _katakana-only)
+    (ddskk-engine--convert-region start end #'ddskk-engine--zenkaku-string)))
+(provide 'japan-util)
+(unless (featurep 'skk-jisx0201)
+  (condition-case nil (load "vendor/ddskk/skk-jisx0201.el") (error nil)))
+(setq skk-use-jisx0201-input-method (featurep 'skk-jisx0201))
+
 (ddskk-engine--load-init-file)
+
+;; Keys stock DDSKK binds in `skk-setup-j-mode-map-options', which this
+;; engine's rule-driven keymap never runs: TAB completes in the ▽ state
+;; (`skk-insert' dispatches it to `skk-comp'), C-q toggles JIS X0201.
+(define-key skk-j-mode-map "\t" #'skk-insert)
+(when skk-use-jisx0201-input-method
+  (define-key skk-j-mode-map "\C-q" #'skk-toggle-katakana))
+
+;; X (`skk-purge-from-jisyo') in the ▼ state: stock deletes the current
+;; candidate from the PERSONAL jisyo only (`skk-update-jisyo' with PURGE,
+;; here `ddskk-user-jisyo--update'), erases the ▼ text and ends henkan.  It
+;; first asks `yes-or-no-p'; an engine has no minibuffer, so the question is
+;; answered yes (the user pressed X deliberately).  System dictionaries are
+;; untouched, as in stock.
+(unless (fboundp 'ddskk-engine--vendor-purge-from-jisyo)
+  (defalias 'ddskk-engine--vendor-purge-from-jisyo (symbol-function 'skk-purge-from-jisyo)))
+(defun skk-purge-from-jisyo (&optional arg)
+  (let ((old-yes (symbol-function 'yes-or-no-p))
+        (old-y (symbol-function 'y-or-n-p)))
+    (fset 'yes-or-no-p (lambda (&rest _) t))
+    (fset 'y-or-n-p (lambda (&rest _) t))
+    (unwind-protect (ddskk-engine--vendor-purge-from-jisyo arg)
+      (fset 'yes-or-no-p old-yes)
+      (fset 'y-or-n-p old-y))))
 
 ;; Learning: DDSKK's own file-backed jisyo machinery is disabled (`skk-jisyo'
 ;; is nil -- see the comment above `skk-ime-session--initialize-native-
