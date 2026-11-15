@@ -184,6 +184,8 @@ be semantically wrong rather than merely an arity mismatch:
   an unprefixed key press must pass nil so it keeps auto-detecting
   first-vs-continue from `last-command' (repeated presses cycle
   candidates instead of restarting the search every time).
+- `skk-toggle-katakana' takes a JIS X 0201 selector, not a count; an
+  unprefixed key press must pass the raw prefix nil, not 1.
 
 `skk-toggle-characters' has a mandatory but unused ARG parameter, so it is
 deliberately left out of this `cond': the default branch below already
@@ -193,6 +195,12 @@ calls it with 1, which is both arity-correct and semantically harmless."
    ((eq command 'skk-backward-and-set-henkan-point)
     (skk-backward-and-set-henkan-point nil))
    ((eq command 'skk-try-completion) (skk-try-completion nil))
+   ;; `skk-toggle-katakana' (Ctrl+Q in this engine's keymap) takes an
+   ;; optional ARG that is a JIS X 0201 selector, not a repeat count: a
+   ;; non-nil ARG reaches `skk-jisx0201-region' with the wrong arity.  Pass
+   ;; the raw interactive prefix of an unprefixed key press, i.e. nil (not
+   ;; an optional repeat argument).
+   ((eq command 'skk-toggle-katakana) (skk-toggle-katakana nil))
    (t
     ;; Most DDSKK insert commands take a numeric prefix argument; a few take
     ;; none.  Try the prefix form first and fall back on an arity error.

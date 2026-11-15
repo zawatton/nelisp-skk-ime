@@ -10,6 +10,8 @@
   2. Generates a unique named-pipe name and points DDSKK_PIPE_NAME at it,
      and DDSKK_USER_JISYO at a fresh temp file, so this run never touches
      anyone else's dictionary or collides with another running host.
+     Optional DDSKK_HARNESS_SEED_JISYO (a file path) is copied into that temp
+     jisyo first; a set-but-missing/unreadable seed fails the run.
   3. Starts ddskk-engine-host.exe with those paths (it inherits both env
      vars) and waits for the pipe to come up.
   4. The engine's cold load measures ~3.4 s *after* the host (and its
@@ -225,6 +227,20 @@ if (-not (Test-Path -LiteralPath $DllPath)) { throw "Private test DLL not found:
 $pipeShortName = "ddskk-test-$runId"
 $pipeFullName = "\\.\pipe\$pipeShortName"
 $tempJisyo = Join-Path $env:TEMP "ddskk-test-jisyo-$runId.jisyo"
+# A scenario may seed the private personal jisyo: DDSKK_HARNESS_SEED_JISYO names
+# a fixture file copied over the fresh temp jisyo before the host starts.
+# DDSKK_USER_JISYO itself stays harness-managed (always the temp file). A seed
+# that is set but missing/unreadable is a hard failure, never silently ignored.
+if (-not [string]::IsNullOrEmpty($env:DDSKK_HARNESS_SEED_JISYO)) {
+  $seedJisyo = $env:DDSKK_HARNESS_SEED_JISYO
+  if (-not (Test-Path -LiteralPath $seedJisyo -PathType Leaf)) { throw "DDSKK_HARNESS_SEED_JISYO not found: $seedJisyo" }
+  try { Copy-Item -LiteralPath $seedJisyo -Destination $tempJisyo -Force -ErrorAction Stop }
+  catch { throw "DDSKK_HARNESS_SEED_JISYO unreadable: $seedJisyo ($($_.Exception.Message))" }
+  if (-not (Test-Path -LiteralPath $tempJisyo -PathType Leaf) -or
+      (Get-Item -LiteralPath $tempJisyo).Length -ne (Get-Item -LiteralPath $seedJisyo).Length) {
+    throw "DDSKK_HARNESS_SEED_JISYO copy failed: $seedJisyo -> $tempJisyo"
+  }
+}
 
 # Set before starting the host: System.Diagnostics.Process inherits the
 # current process's environment block at start time, same as the

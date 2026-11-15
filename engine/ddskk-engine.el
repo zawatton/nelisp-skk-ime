@@ -319,6 +319,36 @@ Answers nil without loading anything unless the reading actually asks for
                   skk-henkan-key)))
   nil)
 
+;; Stock `skk-process-prefix-or-suffix' calls (insert-and-inherit ?>), but this
+;; runtime aliases `insert-and-inherit' to `nelisp-insert', which accepts
+;; strings only and signals (wrong-type-argument stringp 62).  Accept the
+;; character form GNU Emacs allows by delegating to the same primitive.
+(defun insert-and-inherit (&rest args)
+  "Insert ARGS (strings or characters) at point, as GNU Emacs does."
+  (dolist (arg args)
+    (nelisp-insert (if (characterp arg) (string arg) arg))))
+
+;; Stock `skk-insert' types the `>' of "▽>" through `skk-kana-input', which
+;; has no rule for it and so falls back to `skk-emulate-original-map'.  That
+;; function resolves the key through `key-binding', which this runtime stubs
+;; to nil, so it never inserts anything and the suffix key lost its ">".
+;; Emulate the original (global) binding, `self-insert-command', for the
+;; special midashi characters only; every other call delegates unchanged to
+;; the vendor definition (skk.el, already loaded above), saved once under an
+;; engine-private alias.  The `fboundp' guard keeps a second load of this file
+;; from saving the wrapper below as its own original.
+(unless (fboundp 'ddskk-engine--original-skk-emulate-original-map)
+  (defalias 'ddskk-engine--original-skk-emulate-original-map
+    (symbol-function 'skk-emulate-original-map)))
+
+(defun skk-emulate-original-map (arg)
+  "Insert the special midashi character in `last-command-event' ARG times.
+Anything else is handled by the original `skk-emulate-original-map'."
+  (if (and (eq this-command 'skk-insert)
+           (memq last-command-event skk-special-midashi-char-list))
+      (self-insert-command (prefix-numeric-value arg))
+    (ddskk-engine--original-skk-emulate-original-map arg)))
+
 (load "engine/skk-ime-session.el")
 (load "engine/skk-user-jisyo.el")
 
@@ -593,7 +623,31 @@ from entering the line protocol."
   "Frame TEXT by Unicode scalar count without walking its characters."
   (concat (number-to-string (length text)) ":" text))
 
-(defun ddskk-engine--raw-state-line (state &optional registration-reading)
+(defun ddskk-engine--code-state-line (state reading)
+  "Return the code-registration STATE line: READING plus purpose `code'."
+  (let ((reading (if (stringp reading) reading "")))
+    (if ddskk-engine--utf8-wire
+        (concat "STATE2 " (symbol-name (plist-get state :mode)) " "
+                (number-to-string (plist-get state :cursor)) " "
+                (number-to-string (or (plist-get state :composition-start) -1)) " "
+                (number-to-string (or (plist-get state :candidate-index) -1))
+                " 0 3\n"
+                (ddskk-engine--utf8-field (plist-get state :text))
+                (ddskk-engine--utf8-field (plist-get state :pending-romaji))
+                (ddskk-engine--utf8-field reading)
+                (ddskk-engine--utf8-field "code"))
+      (concat "STATE "
+              (symbol-name (plist-get state :mode)) " "
+              (number-to-string (plist-get state :cursor)) " "
+              (number-to-string (or (plist-get state :composition-start) -1)) " "
+              (ddskk-engine--hex (plist-get state :text)) " "
+              (ddskk-engine--hex (plist-get state :pending-romaji)) " "
+              (number-to-string (or (plist-get state :candidate-index) -1))
+              " - "
+              (if (> (length reading) 0) (ddskk-engine--hex reading) "-")
+              " code"))))
+
+(defun ddskk-engine--raw-state-line (state &optional registration-reading registration-purpose)
   "Return the wire STATE line for STATE.
 
 Assembled with `concat' rather than one `format'.  Measured on this
@@ -609,7 +663,18 @@ Every numeric field here is an
 integer -- `skk-ime-session-snapshot' derives them from `point',
 `marker-position' and `skk-henkan-count' -- so `number-to-string' and
 %d agree; `%s' on a string and on `symbol-name' output is likewise the
-identity.  `:candidates' is read once instead of twice."
+identity.  `:candidates' is read once instead of twice.
+REGISTRATION-PURPOSE is nil or the string \"code\"; any other value, or
+purpose \"code\" outside `registration' mode, signals an error rather
+than emitting a packet the host would reject."
+  (when registration-purpose
+    (unless (equal registration-purpose "code")
+      (error "ddskk-engine: invalid registration-purpose: %S" registration-purpose))
+    (unless (eq (plist-get state :mode) 'registration)
+      (error "ddskk-engine: registration-purpose code outside registration mode: %S"
+             (plist-get state :mode))))
+  (if (equal registration-purpose "code")
+      (ddskk-engine--code-state-line state registration-reading)
   (let ((candidates (plist-get state :candidates)))
     (if ddskk-engine--utf8-wire
         (concat "STATE2 " (symbol-name (plist-get state :mode)) " "
@@ -634,7 +699,7 @@ identity.  `:candidates' is read once instead of twice."
                 (mapconcat #'ddskk-engine--hex candidates ",")
               "-")
             (if registration-reading
-                (concat " " (ddskk-engine--hex registration-reading)) "")))))
+                (concat " " (ddskk-engine--hex registration-reading)) ""))))))
 
 ;; CorvusSKK keeps dictionary registration inside the TIP rather than
 ;; focusing an ordinary edit control.  Mirror that architecture with a
@@ -646,6 +711,12 @@ identity.  `:candidates' is read once instead of twice."
 
 (defun ddskk-engine--registration-state-line ()
   "Return the nine-field STATE extension used only during registration."
+  (if (ddskk-code-ui-active-p)
+      (let ((state (ddskk-code-ui-display-state)))
+        (ddskk-engine--raw-state-line
+         state (plist-get state :registration-reading)
+         (plist-get state :registration-purpose)))
+  (progn
   (when ddskk-engine--registration-pending
     (let ((pending ddskk-engine--registration-pending))
       (setq ddskk-engine--registration-pending nil)
@@ -675,7 +746,7 @@ identity.  `:candidates' is read once instead of twice."
       (setq wire-state
             (plist-put wire-state :composition-start (+ cursor start))))
       (ddskk-engine--raw-state-line wire-state
-                                    (aref (car ddskk-engine--registration-stack) 1)))))
+                                    (aref (car ddskk-engine--registration-stack) 1)))))))
 
 (defun ddskk-engine--registration-flush (state)
   "Move finalized DDSKK text in STATE into the registration editor."
@@ -925,6 +996,10 @@ misses exhaustion after one or more real candidates."
        (let ((state (skk-ime-session-snapshot
                     ddskk-engine--session)))
         (cond
+         ((ddskk-code-ui-active-p)
+          (ddskk-code-ui-dispatch line)
+          (ddskk-engine--state-line
+           (skk-ime-session-snapshot ddskk-engine--session)))
          ((string-match "\\`REGISTER \\([0-9a-f]+\\)\\'" line)
           (let ((word (ddskk-engine--unhex (match-string 1 line))))
             (if (and word (> (length word) 0))
@@ -1880,6 +1955,19 @@ midasi before evaluating each element of that list."
 (unless (featurep 'skk-jisx0201)
   (condition-case nil (load "vendor/ddskk/skk-jisx0201.el") (error nil)))
 (setq skk-use-jisx0201-input-method (featurep 'skk-jisx0201))
+
+;; DDSKK backslash code input.  Stock `skk-kcode' supplies the code parser;
+;; the client-local code UI replaces the actual command bound to the bare
+;; backslash rule leaf (`skk-input-by-code-or-menu', KEY 92).  This runs
+;; before the init file so a user definition still takes precedence.
+(unless (featurep 'skk-kcode)
+  ;; Mandatory packaged provider: a load failure must propagate.
+  (load "vendor/ddskk/skk-kcode.el"))
+(unless (featurep 'skk-kcode)
+  (error "ddskk-engine: skk-kcode provider did not load"))
+(load "engine/skk-code-input.el")
+(load "engine/skk-code-ui.el")
+(fset 'skk-input-by-code-or-menu (symbol-function 'ddskk-code-ui-begin))
 
 (ddskk-engine--load-init-file)
 
