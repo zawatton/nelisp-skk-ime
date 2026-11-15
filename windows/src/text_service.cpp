@@ -2444,7 +2444,17 @@ bool TextService::WouldClaimKey(WPARAM wparam, bool composing, const BYTE* event
   // Ctrl+J is handled before this predicate by both key callbacks and
   // Ctrl+G was handled immediately above.  Never reinterpret any other
   // Ctrl shortcut as a kana letter.
-  if (control_down) return false;
+  if (control_down) {
+    // Ctrl+Q is DDSKK's JIS X 0201 toggle. Claim it only for the quail
+    // transport while a kana mode or a preedit is active; in latin modes
+    // (and with no IME open, which never reaches here) it stays an
+    // application shortcut.
+    const bool plain_chord = !event_state || !((event_state[VK_SHIFT] & 0x80) ||
+        (event_state[VK_MENU] & 0x80) || (event_state[VK_LWIN] & 0x80) || (event_state[VK_RWIN] & 0x80));
+    return wparam == 'Q' && engine_id_ == "quail" && kana_mode_ && plain_chord &&
+        (last_engine_mode_.empty() || last_engine_mode_ == L"hiragana" ||
+         last_engine_mode_ == L"katakana" || last_engine_mode_ == L"preedit");
+  }
   if (event_state && ((event_state[VK_MENU] & 0x80) ||
       (event_state[VK_LWIN] & 0x80) || (event_state[VK_RWIN] & 0x80))) return false;
   if (provider_composition_active_ && last_engine_mode_ == L"candidate" &&
@@ -2453,7 +2463,9 @@ bool TextService::WouldClaimKey(WPARAM wparam, bool composing, const BYTE* event
        wparam == VK_END || wparam == VK_PRIOR || wparam == VK_NEXT)) return true;
   if (wparam == VK_TAB) {
     if (engine_id_ == "quail")
-      return composing && last_engine_mode_ == L"candidate" &&
+      // Candidate mode cycles forward; a visible preedit sends Tab to DDSKK
+      // for completion. Outside a composition Tab belongs to the application.
+      return composing && (last_engine_mode_ == L"candidate" || last_engine_mode_ == L"preedit") &&
           !(event_state && (event_state[VK_SHIFT] & 0x80));
     // Inline preedit is not in the application document. Passing Tab to
     // Emacs completion would operate on the preceding committed word.
@@ -4003,6 +4015,21 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       return S_OK;
     }
   }
+  // Stock DDSKK candidate list: after the 5th SPACE (index >= 4) the keys
+  // a s d f j k l pick the 1st..7th candidate of the page being shown and
+  // accept it. The engine disables DDSKK's own list, so the core does it.
+  if (!registration_mode_ && !control_down && !key_shift && provider_candidate_state_ &&
+      last_engine_mode_ == L"candidate" && provider_candidate_state_->candidate_index >= 4) {
+    const auto key = event_codepoint();
+    const size_t slot = key ? std::u32string_view(U"asdfjkl").find(*key) : std::u32string_view::npos;
+    if (slot != std::u32string_view::npos) {
+      const int index = provider_candidate_state_->candidate_index;
+      const int target = 4 + (index - 4) / 7 * 7 + static_cast<int>(slot);
+      if (target < static_cast<int>(provider_candidate_state_->candidates.size()))
+        QueueCandidateAction(target, ddskk::EngineControl::kCommit);
+      *eaten = TRUE; branch = L"candidate-list-select"; debug_exit(*eaten); return S_OK;
+    }
+  }
   if (engine_id_ == "ddskk" && provider_composition_active_ && !registration_mode_ &&
       !control_down && provider_candidate_state_ && last_engine_mode_ == L"candidate") {
     const auto navigation = CandidateNavigation(*provider_candidate_state_, wparam, key_shift);
@@ -4244,6 +4271,10 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       scheduled = BeginProviderControl(ddskk::EngineControl::kCommit);
     else if (wparam == VK_ESCAPE && composing)
       scheduled = BeginProviderControl(ddskk::EngineControl::kCancel);
+    else if (wparam == 'Q' && control_down)
+      scheduled = BeginProviderKey(U'\x11', false);  // KEY 17
+    else if (wparam == VK_TAB && last_engine_mode_ == L"preedit")
+      scheduled = BeginProviderKey(U'\t', false);  // KEY 9: DDSKK completion
     else if (last_engine_mode_ == L"candidate" &&
              (wparam == VK_UP || wparam == VK_LEFT))
       scheduled = BeginProviderControl(ddskk::EngineControl::kPrevious);
