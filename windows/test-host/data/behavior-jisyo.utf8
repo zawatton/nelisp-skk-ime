@@ -1,7 +1,16 @@
 ;;; -*- coding: utf-8 -*-
 ;; okuri-ari entries.
 きえr /消え/[る/消え/]/
+かt /勝/[っ/勝/]/
 ;; okuri-nasi entries.
 か /蚊/
 かな /仮名/哉/金/加奈/佳奈/香奈/
 #えん /#3円/#0円/#1円/
+;; DDSKK feature scenarios (test-ddskk-features.ps1).
+file /ファイル/
+lisptest /(concat "ab" "cd")/
+かんじ /漢字/
+かんたん /簡単/
+ちゅうしゃく /注釈;note/
+ちょう> /超/
+>てき /的/
