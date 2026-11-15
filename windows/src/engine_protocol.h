@@ -40,6 +40,9 @@ struct EngineState {
   // `text'/`pending_romaji'/`candidates' then describe the nested
   // registration session, while this preserves the parked main reading.
   std::wstring registration_reading;
+  // Empty for ordinary states. L"code" only for the ten-token registration
+  // STATE whose tenth token is the exact ASCII `code'.
+  std::wstring registration_purpose;
 };
 
 struct RomajiRule {

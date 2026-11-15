@@ -1395,6 +1395,22 @@ HRESULT SetKeyboardOpen(ITfThreadMgr* thread_mgr, TfClientId client_id,
   return result;
 }
 
+// MODEUI observer: counts top-level windows of class DdskkModeIndicatorWindow
+// owned by this process (read-only; never touches focus or other windows).
+struct ModeUiScan { DWORD pid; int matches; int visible; };
+static BOOL CALLBACK ModeUiEnumProc(HWND hwnd, LPARAM param) {
+  auto* scan = reinterpret_cast<ModeUiScan*>(param);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid != scan->pid) return TRUE;
+  wchar_t cls[64]{};
+  if (GetClassNameW(hwnd, cls, _countof(cls)) == 0 ||
+      std::wstring(cls) != L"DdskkModeIndicatorWindow") return TRUE;
+  ++scan->matches;
+  if (IsWindowVisible(hwnd)) ++scan->visible;
+  return TRUE;
+}
+
 #include "inline_context_alias.h"
 #include "../src/state_mirror.h"
 
@@ -1626,6 +1642,16 @@ void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
       std::printf("CORE_REQUEST version=%s status=%ld pid=%lu\n",
           Utf8FromWide(variant).c_str(), status, GetCurrentProcessId()); std::fflush(stdout);
       if (status != ERROR_SUCCESS) std::exit(1);
+    } else if (token.starts_with(L"MODEUI:")) {
+      PumpMessages(30);
+      ModeUiScan scan{GetCurrentProcessId(), 0, 0};
+      EnumWindows(ModeUiEnumProc, reinterpret_cast<LPARAM>(&scan));
+      std::string label = Utf8FromWide(token.substr(7));
+      for (auto& ch : label) if (ch < 0x21 || ch > 0x7e) ch = '?';
+      if (label.size() > 32) label.resize(32);
+      std::printf("MODEUI label=%s visible=%d matches=%d\n", label.c_str(),
+                  scan.visible > 0 ? 1 : 0, scan.matches);
+      std::fflush(stdout);
     } else if (token == L"CLIENT") {
       PumpMessages(30);
       wchar_t root[1024]{};

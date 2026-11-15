@@ -86,9 +86,23 @@ size_t InlineCursor(const ddskk::EngineState& state) {
         IS_LOW_SURROGATE(display[i + 1])) ++i;
   return points;
 }
+// Dedicated code editor: a registration-mode state whose purpose is "code".
+bool IsCodePurpose(const ddskk::EngineState& state) {
+  return state.mode == L"registration" && state.registration_purpose == L"code";
+}
 std::optional<std::pair<std::wstring, size_t>> InlinePresentation(const ddskk::EngineState& state) {
   if (state.mode != L"registration")
     return std::pair{state.text + state.pending_romaji, InlineCursor(state)};
+  if (IsCodePurpose(state)) {
+    // state.text is the rendered prompt/field/list and state.cursor is already a
+    // Unicode scalar offset into it: clamp in scalars, never as a UTF-16 index.
+    size_t scalars = 0;
+    const auto& text = state.text;
+    for (size_t i = 0; i < text.size(); ++i, ++scalars)
+      if (IS_HIGH_SURROGATE(text[i]) && i + 1 < text.size() && IS_LOW_SURROGATE(text[i + 1])) ++i;
+    const size_t cursor = state.cursor < 0 ? 0 : std::min<size_t>(static_cast<size_t>(state.cursor), scalars);
+    return std::pair{text, cursor};
+  }
   if (state.registration_reading.empty()) return {};
   // The popup owns the editor draft. The application retains only its reading.
   size_t points = 0;
@@ -442,6 +456,9 @@ struct TextService::ProviderResult {
   bool candidate_action = false;
   bool registration_learning_pending = false;
   bool mode_request = false;
+  // This result answers an explicit mode command (Ctrl+J): show the indicator
+  // even when the mode label did not change. Owned by this one request.
+  bool explicit_indicator = false;
 };
 struct TextService::RegistrationLearningResult {
   TextService* owner;
@@ -755,7 +772,8 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
             std::printf("PROVIDER_PREVIEW_WORKER delay_ms=%lu\n", ms);
             Sleep(ms); // Private negative control, never on the TSF key callback.
           }
-          if (ApplyProviderSettings(25)) preview = engine_->PreviewCandidates(preview_reading, 8);
+          if (ProviderWorkCurrent(sequence) && ApplyProviderSettings(25))
+            preview = engine_->PreviewCandidates(preview_reading, 8);
         }
         TracePhase(L"provider-preview-end", key_sequence, L"engine-worker");
         if (preview && !preview->empty()) {
@@ -799,7 +817,7 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
         // empty conversion reply. Retain this request while it reconnects.
         // Selection retries belong to the background worker. A missing host
         // must promptly return ownership to native fallback/retention.
-        settings_ready = ApplyProviderSettings(25);
+        settings_ready = ProviderWorkCurrent(sequence) && ApplyProviderSettings(25);
         if (settings_ready) {
           const auto now = GetTickCount64();
           if (now < deadline) {
@@ -858,7 +876,8 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
 
 bool TextService::BeginProviderControl(ddskk::EngineControl control,
                                        bool apply_state, int candidate_target, bool candidate_action,
-                                       char32_t follow_key, bool mode_request) {
+                                       char32_t follow_key, bool mode_request,
+                                       bool explicit_indicator) {
   if (apply_state) { local_observer_retry_.reset(); local_store_.ReleaseState(); }
   if (provider_window_ == nullptr) return false;
   DWORD test_failure_delay = 0;
@@ -892,14 +911,19 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
   const HWND destination = provider_window_;
   const bool bounded_recovery = local_enabled_ || candidate_action;
   const bool registration = registration_mode_;
+  // Purpose is captured before the request: a code-editor job (or one that
+  // leaves code mode) must never schedule detached word learning.
+  const bool code_registration = registration && registration_code_;
   AddRef();
   try {
-    const bool capture_learning = registration && bounded_recovery && control == ddskk::EngineControl::kCommit;
+    const bool capture_learning = registration && !code_registration && bounded_recovery &&
+                                  control == ddskk::EngineControl::kCommit;
     const auto registration_reading = capture_learning ? registration_reading_ : std::wstring{};
     const auto registration_okuri = capture_learning ? registration_okuri_ : std::wstring{};
     std::thread([this, control, sequence, key_sequence, destination, apply_state, test_failure_delay,
                  candidate, reading, bounded_recovery, registration, candidate_target, candidate_action,
-                 registration_reading, registration_okuri, follow_key, mode_request] {
+                 registration_reading, registration_okuri, follow_key, mode_request,
+                 code_registration, explicit_indicator] {
       const ULONGLONG started = GetTickCount64();
       TracePhase(L"engine-lookup-start", key_sequence, L"engine");
       DelayTestProvider();
@@ -912,7 +936,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
         std::lock_guard<std::mutex> lock(provider_engine_mutex_);
         // A new conversion resets the engine session itself. If it acquired
         // the mutex first, an old cleanup must not cancel that new episode.
-        const bool current = sequence == provider_sequence_.load(std::memory_order_acquire);
+        const bool current = ProviderWorkCurrent(sequence);
         const bool settings_ready = current && (apply_state ||
             sequence == provider_sequence_.load(std::memory_order_acquire)) && ApplyProviderSettings();
         if (settings_ready && sequence == provider_sequence_.load(std::memory_order_acquire)) {
@@ -1022,7 +1046,8 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
                       engine_->last_response().c_str());
           std::fflush(stdout);
         }
-        if (registration && bounded_recovery && control == ddskk::EngineControl::kCommit && state) {
+        if (registration && !code_registration && bounded_recovery &&
+            control == ddskk::EngineControl::kCommit && state) {
           // The successful terminal already follows the host's durable producer
           // append. Publish it before the independent cache metadata query.
           std::unique_ptr<ProviderResult> early;
@@ -1084,6 +1109,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
       if (result) result->registration_learning = std::move(registration_learning);
       if (result) result->candidate_action = candidate_action;
       if (result) result->mode_request = mode_request;
+      if (result) result->explicit_indicator = explicit_indicator;
       if (result == nullptr ||
           !PostMessageW(destination, kProviderResultMessage, 0,
                         reinterpret_cast<LPARAM>(result))) {
@@ -1112,6 +1138,7 @@ bool TextService::BeginProviderKey(char32_t key, bool may_convert) {
   provider_conversion_active_ = false;
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  provider_printable_sequence_ = key >= U' ' && key != U'\x7f' ? sequence : 0;
   provider_pending_.store(true, std::memory_order_release);
   if (local_enabled_) {
     provider_deadline_ = GetTickCount64() + (registration_mode_ ? 10000 : 5000);
@@ -1130,8 +1157,13 @@ bool TextService::BeginProviderKey(char32_t key, bool may_convert) {
       std::optional<ddskk::EngineState> state;
       {
         std::lock_guard<std::mutex> lock(provider_engine_mutex_);
-        if (ApplyProviderSettings()) state = engine_->SendKey(key, registration ? kModeReplayTimeoutMs : may_convert ? kConversionTimeoutMs
-                                               : kInteractiveTimeoutMs);
+        if (ProviderWorkCurrent(sequence) && ApplyProviderSettings()) {
+          // Ctrl+Q can transform an entire reading; retain the typing deadline
+          // for ordinary keys and the existing conversion semantics separately.
+          const DWORD timeout = registration ? kModeReplayTimeoutMs
+              : (may_convert || key == U'\x11') ? kConversionTimeoutMs : kInteractiveTimeoutMs;
+          state = engine_->SendKey(key, timeout);
+        }
       }
       TracePhase(L"engine-lookup-end", key_sequence, L"engine", state ? S_OK : E_FAIL);
       auto* result = new (std::nothrow) ProviderResult{
@@ -1180,6 +1212,9 @@ bool TextService::BeginProviderKeys(const std::u32string& keys, bool sync) {
   provider_conversion_active_ = false;
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  provider_printable_sequence_ = std::all_of(keys.begin(), keys.end(), [](char32_t c) {
+    return c >= U' ' && c != U'\x7f';
+  }) ? sequence : 0;
   provider_pending_.store(true, std::memory_order_release);
   if (local_enabled_) {
     provider_deadline_ = GetTickCount64() + 5000;
@@ -1205,7 +1240,7 @@ bool TextService::BeginProviderKeys(const std::u32string& keys, bool sync) {
                       static_cast<unsigned long long>(sequence), test_failure_delay);
           std::fflush(stdout);
         }
-        if (!test_drop_reply && ApplyProviderSettings()) {
+        if (!test_drop_reply && ProviderWorkCurrent(sequence) && ApplyProviderSettings()) {
           state = sync ? engine_->SyncKeys(keys, kModeReplayTimeoutMs)
                        : engine_->SendKeys(keys, kConversionTimeoutMs);
         }
@@ -1243,6 +1278,7 @@ void TextService::ResolveLocalFallback() {
   local_conversion_.Reset();
   local_okuri_snapshot_ = {};
   registration_mode_ = false;
+  registration_code_ = false;
   registration_commit_pending_ = false;
   if (registration_range_) { registration_range_->Release(); registration_range_ = nullptr; }
   CloseCandidateUi();
@@ -1397,8 +1433,17 @@ void TextService::SaveModeBeforeClose() {
   engine_mode_before_close_ = last_input_mode_;
   // A close with an active composition resets the provider session, which
   // also returns it to hiragana; an idle close leaves its mode untouched.
+  // Claimed keys still in flight or queued behind the provider count as
+  // composition: their replies are dropped by the close, and the session
+  // they already advanced is reset, so the mode must be requested again.
   provider_reset_on_close_ = engine_pending_ || registration_mode_ || composition_ != nullptr ||
-      provider_composition_active_ || realtime_frontend_.composing();
+      provider_composition_active_ || realtime_frontend_.composing() || HasPendingProviderWork();
+}
+
+bool TextService::HasPendingProviderWork() const {
+  return provider_pending_.load(std::memory_order_acquire) ||
+         provider_mode_request_in_flight_ || !deferred_provider_keys_.empty() ||
+         confirmation_pending_ || confirmation_replay_ || confirmation_delivery_pending_;
 }
 
 void TextService::RestoreModeAfterReopen() {
@@ -1602,7 +1647,9 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
       consume = false;
     }
     if (consume) deferred_provider_keys_.pop_front();
-    if (control && BeginProviderControl(*control, true, navigation ? navigation->second : -1)) {
+    if (control && BeginProviderControl(*control, true, navigation ? navigation->second : -1,
+                                        false, 0, false,
+                                        key.ctrl_j && *control == ddskk::EngineControl::kCancel)) {
       if (!consume || *control == ddskk::EngineControl::kCommit) confirmation_pending_ = true;
       return;
     }
@@ -1680,7 +1727,7 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
   HRESULT edit_result = E_FAIL;
   const HRESULT request = RequestEdit(active_context_, edit_session, &edit_result, L"engine", result->key_sequence);
   edit_session->Release();
-  MaybeShowModeIndicator(active_context_, &*result->state);
+  MaybeShowModeIndicator(active_context_, &*result->state, result->explicit_indicator);
   // Preserve the ownership decision above through synchronous or delayed
   // edit execution, including a certified reading reclaimed by the frontend.
   if (SUCCEEDED(request) && SUCCEEDED(edit_result)) {
@@ -1787,7 +1834,8 @@ void TextService::ReplayDeferredProviderKeys() {
       }
       else if (key.ctrl_j) control = ddskk::EngineControl::kCancel;
       else if (ddskk::IsQuitKey(key.virtual_key, key.control)) control = ddskk::EngineControl::kQuit;
-      if (control && BeginProviderControl(*control)) return;
+      if (control && BeginProviderControl(*control, true, -1, false, 0, false,
+                                          key.ctrl_j && *control == ddskk::EngineControl::kCancel)) return;
       continue;
     }
     if (key.virtual_key == VK_SPACE && realtime_frontend_.preedit()) {
@@ -1855,6 +1903,8 @@ void TextService::ReplayDeferredProviderKeys() {
     const HRESULT request = RequestEdit(active_context_, edit_session, &edit_result);
     edit_session->Release();
     if (FAILED(request) || FAILED(edit_result)) return;
+    // Replayed local Ctrl+J: explicit command, show even in the same mode.
+    if (key.ctrl_j) MaybeShowModeIndicator(active_context_, &*state, true);
   }
 }
 
@@ -2334,36 +2384,27 @@ void TextService::ApplyKeyboardOpenChange() {
   // shared engine session: this compartment is per TSF thread/application.
   if (!open && local_enabled_) {
     ForceCancelComposition(active_context_);
+    provider_close_epoch_.store(provider_sequence_.load(std::memory_order_acquire),
+                                std::memory_order_release);
     local_conversion_.Reset();
     local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
   } else if (!open &&
-      (engine_pending_ || registration_mode_ || composition_ != nullptr)) {
-    const auto state = engine_->Reset(kInteractiveTimeoutMs);
-    CloseCandidateUi();
-    if (registration_range_ != nullptr) {
-      registration_range_->Release();
-      registration_range_ = nullptr;
-    }
-    registration_commit_pending_ = false;
-    registration_mode_ = false;
-    engine_pending_ = false;
-    provider_composition_active_ = false;
-    deferred_provider_keys_.clear();
-    if (state && active_context_ != nullptr) {
-      auto* edit_session =
-          new (std::nothrow) StateEditSession(this, active_context_, *state);
-      if (edit_session != nullptr) {
-        HRESULT edit_result = E_FAIL;
-        active_context_->RequestEditSession(
-            client_id_, edit_session, TF_ES_ASYNC | TF_ES_READWRITE,
-            &edit_result);
-        edit_session->Release();
-      }
-    } else if (composition_ != nullptr) {
-      composition_->Release();
-      composition_ = nullptr;
-    }
+      (engine_pending_ || registration_mode_ || composition_ != nullptr ||
+       HasPendingProviderWork())) {
+    // Explicit close with a visible composition or claimed keys still in
+    // flight/queued. A cancelled worker is untracked, so no synchronous Reset
+    // can prove the session idle here. Reuse the lazy ForceCancelComposition
+    // resync: it bumps the provider epoch (queued workers fail
+    // ProviderWorkCurrent, late replies are stale), clears the document and
+    // queue, and never waits on engine I/O in this TSF callback.
+    ForceCancelComposition(active_context_);
+    realtime_frontend_.Reset();
+    // The first worker newer than this epoch (the reopen's mode request or
+    // the next key) RESETs the session under provider_engine_mutex_, i.e.
+    // after any older worker that was already past its guard.
+    provider_close_epoch_.store(provider_sequence_.load(std::memory_order_acquire),
+                                std::memory_order_release);
   } else if (open) {
     if (application_open_mode_ != L"restore" && ddskk_engine_) {
       // The configured open mode is a mode request like any other. Reset both
@@ -2488,6 +2529,21 @@ bool TextService::WouldClaimKey(WPARAM wparam, bool composing, const BYTE* event
         !(event_state[VK_LWIN] & 0x80) && !(event_state[VK_RWIN] & 0x80) &&
         engine_id_ == "ddskk" && (current_inline || inline_handoff);
   }
+  // A bare conversion Space behind claimed Quail input joins that ordered
+  // stream: a queued printable key, or a printable key/batch request that is
+  // still the current provider request (never a control/Ctrl+Q/Tab/cancel).
+  // A replayed Space was claimed when queued and stays claimed.
+  const bool quail_space_in_order = wparam == VK_SPACE && engine_id_ == "quail" &&
+      (replaying_key_ ||
+       (!(event_state && (event_state[VK_SHIFT] & 0x80)) &&
+        (std::any_of(deferred_provider_keys_.begin(), deferred_provider_keys_.end(),
+                     [](const DeferredProviderKey& key) {
+                       return key.mode_target == 0 && !key.latin_switch && key.has_codepoint &&
+                              !key.control && !key.ctrl_j;
+                     }) ||
+         (provider_pending_.load(std::memory_order_acquire) &&
+          provider_printable_sequence_ == provider_sequence_.load(std::memory_order_acquire) &&
+          !provider_cleanup_pending_ && !provider_mode_request_in_flight_))));
   return (wparam >= 'A' && wparam <= 'Z') ||             // letters
          // The engine now inserts 0..9 and Japanese-layout Shift+digit
          // symbols literally, including while a kana composition is open.
@@ -2496,7 +2552,7 @@ bool TextService::WouldClaimKey(WPARAM wparam, bool composing, const BYTE* event
          (wparam >= VK_OEM_4 && wparam <= VK_OEM_8) ||    // 0xDB-0xDF punctuation
          wparam == VK_OEM_102 ||                          // 0xE2 JIS backslash
          (wparam == VK_SPACE &&
-          (composing || realtime_frontend_.wide_latin())) ||
+          (composing || realtime_frontend_.wide_latin() || quail_space_in_order)) ||
          // Lattice owns segment navigation and all five standard
          // transliterations.  DDSKK has one conversion segment: map its
          // unshifted arrows to previous/next candidate and provide its
@@ -3186,6 +3242,20 @@ void TextService::StartProviderSettingsWorker() {
       Release();
     }).detach();
   } catch (...) { provider_settings_worker_.store(false); Release(); }
+}
+
+// Worker-side epoch guard; call with provider_engine_mutex_ held, before any
+// session mutation. A worker whose sequence was superseded (cancel, close,
+// newer request) must not touch the session. After an explicit close the first
+// worker newer than the close re-asserts the lazy RESET, so the reset is
+// ordered after every older worker that already passed this check.
+bool TextService::ProviderWorkCurrent(uint64_t sequence) {
+  if (sequence != provider_sequence_.load(std::memory_order_acquire)) return false;
+  uint64_t epoch = provider_close_epoch_.load(std::memory_order_acquire);
+  if (epoch != 0 && sequence > epoch &&
+      provider_close_epoch_.compare_exchange_strong(epoch, 0, std::memory_order_acq_rel))
+    engine_->MarkNeedsResync();
+  return true;
 }
 
 bool TextService::ApplyProviderSettings(DWORD timeout_ms) {
@@ -3890,6 +3960,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     }
     if (wparam == VK_RETURN || ctrl_j) {
       const HRESULT hr = CommitLocal(context);
+      if (ctrl_j && SUCCEEDED(hr)) MaybeShowModeIndicator(context, nullptr, true);
       debug_exit(*eaten, hr, hr); return S_OK;
     }
     if (key) {
@@ -4073,7 +4144,8 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
           ddskk::EngineControl::kToLatin};
       control = controls[wparam - VK_F6];
     }
-    if (control && BeginProviderControl(*control)) {
+    if (control && BeginProviderControl(*control, true, -1, false, 0, false,
+                                        ctrl_j && *control == ddskk::EngineControl::kCancel)) {
       if (*control == ddskk::EngineControl::kCommit) confirmation_pending_ = true;
       branch = L"provider-control";
       *eaten = TRUE;
@@ -4226,7 +4298,7 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       if (state) state->mode = L"hiragana";
       else state = realtime_frontend_.RestorePreedit();
     } else {
-      if (BeginProviderControl(ddskk::EngineControl::kCancel)) {
+      if (BeginProviderControl(ddskk::EngineControl::kCancel, true, -1, false, 0, false, true)) {
         *eaten = TRUE;
         debug_exit(*eaten);
         return S_OK;
@@ -4741,7 +4813,9 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   // change (l / L / q / / etc.) below it: by this point `state` always
   // holds the latest engine state, regardless of which branch produced
   // it. This never influences *eaten, which was already decided above.
-  MaybeShowModeIndicator(context, &*state);
+  // Ctrl+J reaches this tail only from the local ctrlj branch above (the
+  // provider routes return earlier): an explicit command, so force the popup.
+  MaybeShowModeIndicator(context, &*state, ctrl_j && !registration_mode_);
   if (local_enabled_ && SUCCEEDED(request) && SUCCEEDED(edit_result) &&
       !provider_composition_active_ && !provider_pending_.load()) PublishLocalObserver(*state);
   return S_OK;
@@ -4798,6 +4872,7 @@ void TextService::ResetAbandonedComposition() {
   registration_commit_pending_ = false;
   CloseCandidateUi();
   registration_mode_ = false;
+  registration_code_ = false;
   engine_pending_ = false;
   provider_composition_active_ = false;
   deferred_provider_keys_.clear();
@@ -4818,6 +4893,7 @@ void TextService::ForceCancelComposition(ITfContext* context) {
   realtime_frontend_.Reset();
   CloseCandidateUi();
   registration_mode_ = false;
+  registration_code_ = false;
   registration_commit_pending_ = false;
   if (registration_range_ != nullptr) {
     registration_range_->Release();
@@ -4859,6 +4935,7 @@ void TextService::ForceCancelComposition(ITfContext* context) {
     ResetAbandonedComposition();
   }
   registration_mode_ = false;
+  registration_code_ = false;
   engine_pending_ = false;
   provider_composition_active_ = false;
   deferred_provider_keys_.clear();
@@ -4929,6 +5006,7 @@ void TextService::SettleContextComposition(ITfContext* context) {
   }
   registration_commit_pending_ = false;
   registration_mode_ = false;
+  registration_code_ = false;
   engine_pending_ = false;
   provider_composition_active_ = false;
   deferred_provider_keys_.clear();
@@ -5211,19 +5289,33 @@ void TextService::ObserveRegistrationLearning(const ddskk::EngineState& state,
 
 void TextService::ObserveRegistrationLearning(const ddskk::EngineState& state,
     const std::optional<ddskk::EngineState>& learning, bool learning_pending) {
-  if (learning && local_enabled_) {
+  // One validity decision for word-learning metadata: code-purpose metadata is
+  // unavailable, so it can neither be learned nor suppress the normal fallback.
+  const bool valid_learning = learning && !IsCodePurpose(*learning);
+  if (valid_learning && local_enabled_) {
     const bool queued = local_store_.Learn(learning->registration_reading, learning->text,
                                           learning->pending_romaji);
     if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0))
       std::printf("REGISTRATION_LEARNING queued=%d pending=%zu\n", queued ? 1 : 0, local_store_.Unsaved());
   }
   if (state.mode == L"registration") {
+    if (IsCodePurpose(state)) {
+      // Code editor: keep the parent's original reading/okuri untouched and
+      // remember the purpose so leaving it is never treated as a word commit.
+      registration_code_ = true;
+      return;
+    }
+    registration_code_ = false;
     registration_reading_ = state.registration_reading;
     if (!registration_mode_) registration_okuri_ = realtime_frontend_.okuri_text();
     return;
   }
   if (!registration_mode_) return;
-  if (local_enabled_ && !learning && !learning_pending) {
+  // Previous purpose decides: leaving the code editor straight to a non-
+  // registration state must not fall back to word registration.
+  const bool from_code = registration_code_;
+  registration_code_ = false;
+  if (local_enabled_ && !from_code && !valid_learning && !learning_pending) {
     const bool queued = local_store_.LearnRegistration(state, registration_reading_, registration_okuri_);
     if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0))
       std::printf("REGISTRATION_LEARNING queued=%d pending=%zu\n", queued ? 1 : 0, local_store_.Unsaved());
@@ -5238,10 +5330,12 @@ void TextService::ApplyRegistrationLearning(const RegistrationLearningResult& re
   // This completion owns a committed operation, not the current presentation
   // sequence. Never alter provider/confirmation flags or the current reading.
   if (registration_learning_shutdown_ || !thread_manager_ || !local_enabled_) return;
-  if (result.learning) {
+  // Code-purpose metadata (an earlier word job queried while a code panel was
+  // open) is unavailable: never learn it, use the immutable committed state.
+  if (result.learning && !IsCodePurpose(*result.learning)) {
     local_store_.Learn(result.learning->registration_reading, result.learning->text,
                        result.learning->pending_romaji);
-  } else {
+  } else if (!IsCodePurpose(result.committed_state)) {
     // Preserve legacy/failed-query fallback using only the original immutable
     // completed state and reading, never a later word or nested editor state.
     local_store_.LearnRegistration(result.committed_state, result.reading, result.okuri);
@@ -5518,8 +5612,15 @@ HRESULT TextService::ApplyEngineState(TfEditCookie edit_cookie,
   if (thread_manager_ == nullptr) return S_FALSE;
   // Without required reading metadata, retain the previous unconfirmed display.
   // Registration editor text must never become application document content.
-  if (state.mode == L"registration" && state.registration_reading.empty()) return S_FALSE;
-  const bool registration_preview = state.mode == L"registration" && !state.registration_reading.empty();
+  // The code editor may run with no original reading (e.g. opened from normal
+  // mode); its prompt/menu is overlay-only and never document content.
+  const bool code_purpose = IsCodePurpose(state);
+  if (state.mode == L"registration" && state.registration_reading.empty() && !code_purpose) return S_FALSE;
+  // The application composition keeps the ORIGINAL reading while the popup owns
+  // the draft. state.registration_reading is authoritative even when empty; a
+  // service-side copy may belong to a prior/reset client.
+  const std::wstring& preserved_reading = state.registration_reading;
+  const bool registration_preview = state.mode == L"registration" && (code_purpose || !state.registration_reading.empty());
   const bool has_preedit = state.composition_start >= 0 || !state.pending_romaji.empty() || registration_preview;
   const bool inline_preedit = has_preedit || registration_preview;
   const bool inline_commit = state.mode != L"registration" && !has_preedit && !composition_ &&
@@ -5559,6 +5660,12 @@ HRESULT TextService::ApplyEngineState(TfEditCookie edit_cookie,
       inline_channel_.Clear(inline_epoch_);
       inline_epoch_ = 0;
     }
+  }
+  if (code_purpose && preserved_reading.empty()) {
+    // No overlay and nothing to preserve: leave the document untouched rather
+    // than writing the code prompt/menu into it.
+    if (!composition_) preedit_episode_ = false;
+    return S_FALSE;
   }
   if (!has_preedit) preedit_episode_ = false;
   if (inline_commit) {
@@ -5602,7 +5709,7 @@ HRESULT TextService::ApplyEngineState(TfEditCookie edit_cookie,
   const auto composition_closer = !direct_commit && !registration_target && !inline_commit
       ? closer : std::wstring{};
   const std::wstring display = direct_commit ? std::wstring() : registration_preview
-      ? state.registration_reading : state.text + state.pending_romaji + composition_closer;
+      ? preserved_reading : state.text + state.pending_romaji + composition_closer;
   DebugLog(L"ApplyEngineState entry comp=%d dlen=%zu",
            composition_ != nullptr ? 1 : 0, display.size());
   ITfRange* range = nullptr;
@@ -5828,14 +5935,14 @@ void TextService::CaptureCaretRect(TfEditCookie edit_cookie, ITfContext* context
 // or any edit session result -- it is purely a side effect observed
 // after the fact.
 void TextService::MaybeShowModeIndicator(ITfContext* context,
-                                         const ddskk::EngineState* state) {
+                                         const ddskk::EngineState* state, bool force) {
   // Kept fresh regardless of mode_indicator_enabled_ below: CurrentModeLabel()
   // (used by the input-mode item's GetIcon()/OnClick()) must reflect the
   // engine's last-reported mode even when the transient popup is disabled.
   if (state != nullptr) AdoptProviderMode(*state);
   QueuePublishedState(state);
   const std::wstring label = CurrentModeLabel();
-  if (label == last_mode_label_) return;
+  if (label == last_mode_label_ && !force) return;
   last_mode_label_ = label;
 
   ITfContext* caret_context = context != nullptr ? context : active_context_;
@@ -6085,6 +6192,7 @@ void TextService::BackgroundApplied(const ddskk::EngineState& state) {
   // Mirrors the state bookkeeping of the legacy OnKeyDown tail, driven only by
   // states that were actually applied to the document.
   registration_mode_ = false;  // registration is not supported by this profile
+  registration_code_ = false;
   provider_composition_active_ = false;
   engine_pending_ = state.composition_start >= 0 || !state.pending_romaji.empty();
   AdoptProviderMode(state);

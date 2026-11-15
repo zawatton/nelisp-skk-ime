@@ -140,7 +140,11 @@ std::optional<EngineState> ParseStateResponse(const std::string& line) {
   std::istringstream input(line);
   std::vector<std::string> fields;
   for (std::string field; input >> field;) fields.push_back(std::move(field));
-  if ((fields.size() != 8 && fields.size() != 9) || fields[0] != "STATE")
+  if (fields.size() < 8 || fields.size() > 10 || fields[0] != "STATE")
+    return std::nullopt;
+  // Ten tokens are an additive extension for registration only: the tenth is
+  // the exact ASCII purpose `code'. Any other purpose or mode is malformed.
+  if (fields.size() == 10 && (fields[1] != "registration" || fields[9] != "code"))
     return std::nullopt;
   EngineState state;
   if (!ParseInt(fields[2], &state.cursor) ||
@@ -164,10 +168,11 @@ std::optional<EngineState> ParseStateResponse(const std::string& line) {
       start = end + 1;
     }
   }
-  if (fields.size() == 9 && fields[1] == "registration") {
+  if (fields.size() >= 9 && fields[1] == "registration") {
     auto reading = DecodeScalarHex(fields[8]);
     if (!reading) return std::nullopt;
     state.registration_reading = std::move(*reading);
+    if (fields.size() == 10) state.registration_purpose = L"code";
   } else if (fields.size() == 9) {
     // Translate scalar offsets once; TSF ranges count UTF-16 code units.
     std::vector<int> offsets{0};

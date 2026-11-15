@@ -39,7 +39,13 @@ foreach(variant IN ITEMS B bad-abi bad-init)
     NATIVEIME_CORE_LABEL="${variant}")
 endforeach()
 # Deterministic pending-request coverage: delay only the test B provider worker.
-target_compile_definitions(ddskk-ime-core-B PRIVATE NATIVEIME_CORE_PROVIDER_DELAY_MS=400)
+set(NATIVEIME_TEST_PROVIDER_DELAY_MS "400" CACHE STRING
+  "Provider delay in ms for the ddskk-ime-core-B test variant (nonnegative integer)")
+if(NOT NATIVEIME_TEST_PROVIDER_DELAY_MS MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "NATIVEIME_TEST_PROVIDER_DELAY_MS must be a nonnegative integer, got '${NATIVEIME_TEST_PROVIDER_DELAY_MS}'")
+endif()
+target_compile_definitions(ddskk-ime-core-B PRIVATE
+  NATIVEIME_CORE_PROVIDER_DELAY_MS=${NATIVEIME_TEST_PROVIDER_DELAY_MS})
 target_compile_definitions(ddskk-ime-core-bad-abi PRIVATE NATIVEIME_CORE_BAD_ABI)
 target_compile_definitions(ddskk-ime-core-bad-init PRIVATE NATIVEIME_CORE_FAIL_INIT)
 

@@ -1470,7 +1470,10 @@ bool DecodeState2(const std::string& header, ReadByte read_byte,
   int cursor = 0, start = 0, index = 0, count = 0, registration = 0;
   if (!(input >> tag >> mode >> cursor >> start >> index >> count >> registration) ||
       (input >> extra) || tag != "STATE2" || cursor < 0 || start < -1 || index < -1 ||
-      count < 0 || count > 4096 || (registration != 0 && registration != 1)) return false;
+      count < 0 || count > 4096 ||
+      (registration != 0 && registration != 1 && registration != 3) ||
+      (registration == 3 && mode != "registration")) return false;
+  // Flag bits: 1 = original reading field, 2 = purpose field (only with 1).
   size_t bytes = 0;
   const auto next = [&](unsigned char* ch) {
     return ++bytes <= 1048576 && read_byte(ch);
@@ -1506,7 +1509,7 @@ bool DecodeState2(const std::string& header, ReadByte read_byte,
     if (encoded->empty()) *encoded = "-";
     return true;
   };
-  std::string text, pending, candidates, reading;
+  std::string text, pending, candidates, reading, purpose;
   if (!field(&text) || !field(&pending)) return false;
   for (int i = 0; i < count; ++i) {
     std::string candidate;
@@ -1515,12 +1518,16 @@ bool DecodeState2(const std::string& header, ReadByte read_byte,
     candidates += candidate;
   }
   if (registration && !field(&reading)) return false;
+  // Purpose is exactly "code" (hex-encoded scalars 63 6f 64 65); anything
+  // else, including an empty field, fails like any other malformed payload.
+  if (registration == 3 && (!field(&purpose) || purpose != "000063" "00006f" "000064" "000065"))
+    return false;
   unsigned char end = 0;
   if (!next(&end) || end != '\n') return false;
   *response = "STATE " + mode + " " + std::to_string(cursor) + " " +
       std::to_string(start) + " " + text + " " + pending + " " +
       std::to_string(index) + " " + (count ? candidates : "-") +
-      (registration ? " " + reading : "");
+      (registration ? " " + reading : "") + (registration == 3 ? " code" : "");
   return true;
 }
 

@@ -6,7 +6,12 @@
 #include <cstdlib>
 #include <mutex>
 #include <atomic>
-namespace ddskk { struct EngineState { std::wstring mode; }; }
+namespace ddskk {
+struct EngineState { std::wstring mode; };
+// Mirrors auto_pair.h; LoadApplicationSettings.inc reads the per-application strategy.
+enum class AutoPairCaret { Selection, LeftKey };
+inline AutoPairCaret ReadAutoPairCaret(const std::wstring&, HKEY) { return AutoPairCaret::Selection; }
+}
 struct TestRange {
   HRESULT Collapse(TfEditCookie, TfAnchor) { return S_OK; }
   void Release() {}
@@ -72,7 +77,7 @@ struct Channel {
 struct Popup { int shows=0, hides=0; void Show(const std::wstring&, POINT) { ++shows; } void Hide() { ++hides; } };
 struct Button { int updates=0; void NotifyUpdate(DWORD) { ++updates; } };
 struct TextService {
-  void MaybeShowModeIndicator(ITfContext*, const ddskk::EngineState*);
+  void MaybeShowModeIndicator(ITfContext*, const ddskk::EngineState*, bool force=false);
   void FlushModeIndicator(); void LoadApplicationSettings();
   TfClientId client_id_=1;
   void CaptureCaretRect(TfEditCookie, TestContext*, TestRange*);
@@ -80,11 +85,16 @@ struct TextService {
   ITfContext* active_context_=nullptr;
   void QueuePublishedState(const ddskk::EngineState*) {} void RemovePublishedState() {}
   std::wstring CurrentModeLabel() { return L"test"; }
+  void AdoptProviderMode(const ddskk::EngineState&) {}
+  void TracePhase(const wchar_t*, uint64_t, const wchar_t*, HRESULT=S_OK, DWORD=0) {}
+  uint64_t KeySequence() const { return 0; }
   std::wstring last_engine_mode_, last_mode_label_, application_open_mode_;
   RECT last_caret_rect_{10,20,10,25}; bool last_caret_valid_=false;
   POINT mode_indicator_anchor_{}; bool mode_indicator_anchor_valid_=false;
   bool indicator_update_queued_=false, mode_indicator_enabled_=true;
   int application_mode_indicator_=-1;
+  int application_local_conversion_=-1;
+  ddskk::AutoPairCaret auto_pair_caret_=ddskk::AutoPairCaret::Selection;
   HWND provider_window_=nullptr; void* thread_manager_=this;
   Channel inline_channel_; Popup mode_indicator_; Button button;
   Button* input_mode_button_=&button;
@@ -128,6 +138,18 @@ int main() {
   service.last_mode_label_.clear(); service.inline_channel_.valid=false; service.last_caret_valid_=false; context.text_ext_succeeds=false;
   service.MaybeShowModeIndicator(&context,nullptr); service.FlushModeIndicator();
   require(service.mode_indicator_anchor_.x==160 && service.mode_indicator_anchor_.y==280,"GUI-thread caret mapped to screen");
+  {  // Explicit same-mode command (Ctrl+J in hiragana) vs. ordinary same-label update.
+    const int base=service.mode_indicator_.shows;
+    service.mode_indicator_anchor_valid_=false;
+    service.MaybeShowModeIndicator(&context,nullptr);
+    require(!service.mode_indicator_anchor_valid_ && service.mode_indicator_.shows==base,"same-label normal update stays quiet");
+    service.MaybeShowModeIndicator(&context,nullptr,true); service.FlushModeIndicator();
+    require(service.mode_indicator_.shows==base+1,"same-label explicit command re-shows");
+    service.mode_indicator_enabled_=false;
+    service.MaybeShowModeIndicator(&context,nullptr,true); service.FlushModeIndicator();
+    require(service.mode_indicator_.shows==base+1,"disabled indicator stays disabled when forced");
+    service.mode_indicator_enabled_=true;
+  }
   RECT rect{}; fake_gui.hwndFocus=nullptr;
   require(!FocusedSystemCaret(&rect),"no focused window");
   fake_gui.hwndFocus=reinterpret_cast<HWND>(2);

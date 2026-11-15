@@ -90,6 +90,50 @@ int main() {
   assert(registration && registration->mode == L"registration");
   assert(registration->text == L"かな");
   assert(registration->registration_reading == L"よみ");
+  assert(registration->registration_purpose.empty());
+  auto empty_reading_registration = ddskk::ParseStateResponse(
+      "STATE registration 0 -1 - - -1 - -");
+  assert(empty_reading_registration && empty_reading_registration->registration_reading.empty());
+  assert(empty_reading_registration->registration_purpose.empty());
+  assert(!ddskk::ParseStateResponse("STATE registration 0 -1 - - -1 - - code extra"));
+
+  // Additive ten-token code-purpose registration STATE: token 9 stays the
+  // original reading, token 10 is the exact ASCII `code'.
+  auto code_empty = ddskk::ParseStateResponse(
+      "STATE registration 0 -1 - - -1 - - code");
+  assert(code_empty && code_empty->mode == L"registration");
+  assert(code_empty->registration_purpose == L"code");
+  assert(code_empty->registration_reading.empty() && code_empty->text.empty());
+  auto code_reading = ddskk::ParseStateResponse(
+      "STATE registration 2 -1 00304b00306a - -1 - 00308800307f code");
+  assert(code_reading && code_reading->registration_purpose == L"code");
+  assert(code_reading->text == L"かな");
+  assert(code_reading->registration_reading == L"よみ");
+  assert(code_reading->cursor == 2);  // cursor units unchanged
+  auto code_unicode = ddskk::ParseStateResponse(
+      "STATE registration 2 -1 004eee00540d - 0 004eee00540d,01f600 00308800307f code");
+  assert(code_unicode && code_unicode->text == L"仮名");
+  assert(code_unicode->candidates.size() == 2 && code_unicode->candidates[1] == L"\U0001F600");
+  assert(code_unicode->registration_reading == L"よみ");
+  assert(code_unicode->registration_purpose == L"code");
+  for (const char* bad : {
+           "STATE registration 0 -1 - - -1 - - Code",
+           "STATE registration 0 -1 - - -1 - - CODE",
+           "STATE registration 0 -1 - - -1 - - kanji",
+           "STATE registration 0 -1 - - -1 - - -",
+           "STATE registration 0 -1 - - -1 - - code,x",
+           "STATE registration 0 -1 - - -1 - - 00636f6465",
+           "STATE registration 0 -1 - - -1 - zz code",
+           "STATE registration 0 -1 - - -1 - - code code",
+           "STATE hiragana 0 -1 - - -1 - - code",
+           "STATE candidate 1 0 0050d5009054 - 0 - 0:1;0 code",
+           "STATE preedit 0 -1 - - -1 - - code"}) {
+    assert(!ddskk::ParseStateResponse(bad));
+  }
+  // Old nine-token candidate segment metadata is unchanged and carries no purpose.
+  auto old_segmented = ddskk::ParseStateResponse(
+      "STATE candidate 1 0 0050d5009054 - 1 00307c00304f,0050d5 0:1,1:1;0");
+  assert(old_segmented && old_segmented->registration_purpose.empty());
 
   auto empty = ddskk::ParseStateResponse("STATE hiragana 0 -1 - - -1 -");
   assert(empty && empty->text.empty() && empty->pending_romaji.empty());

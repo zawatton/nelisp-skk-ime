@@ -1,0 +1,11 @@
+#+TITLE: Show the mode indicator for explicit same-mode commands
+
+* S1 Same-mode commands show the current input mode
+
+** S1.1 Ctrl+J while already in hiragana shows the indicator through the normal TSF key path without changing document text
+#+NOTE: Actual owned HWND is visible after same-mode Ctrl+J; empty document snapshots match. It hides on its existing timer and ordinary hiragana typing does not re-show it. Old-core/new-observer negative control fails only REFLASH visibility. Native exit 0; 24 assertions pass, 2026-11-15.
+evidence: $DDSKK_INDICATOR_ROOT/target/same-mode-indicator-codex-20261115/normal.txt sha256=a19309741d43bbbbfbbd1f3b6f699142c7e30f50fbe74db416a52db52b3af1e3
+
+** S1.2 The same command shows the indicator through direct keydown without changing document text
+#+NOTE: Direct-keydown evidence and actual owned HWND visibility pass, with unchanged Ctrl+J document snapshots and quiet ordinary typing. Old core fails only visibility. Native exit 0; 24 assertions and six focused mode regressions pass, 2026-11-15. Deployed/live behavior is covered separately by the full DDSKK ledger's pending live criterion.
+evidence: $DDSKK_INDICATOR_ROOT/target/same-mode-indicator-codex-20261115/direct.txt sha256=a52f6e2aa0d151db971d0bbdc0f2f6b41d5347f4053f04ea3d17451ebc9911ec

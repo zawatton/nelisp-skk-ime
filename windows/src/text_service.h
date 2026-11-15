@@ -173,6 +173,7 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   void QueueProviderSettings(const std::string& engine);
   void StartProviderSettingsWorker();
   bool ApplyProviderSettings(DWORD timeout_ms = 5000); // provider mutex, worker only
+  bool ProviderWorkCurrent(uint64_t sequence);          // provider mutex, worker only
   bool WaitForProviderSettings(ULONGLONG deadline); // same mutex, worker only
   bool TryLocalConversionFallback();
   void RetainProviderConversion();
@@ -220,8 +221,11 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   void EnsureEngineHost();
   void CaptureCaretRect(TfEditCookie edit_cookie, ITfContext* context,
                         ITfRange* range);
+  // `force` is only for an explicit user command that targets the mode that is
+  // already current (e.g. Ctrl+J in hiragana): it bypasses the same-label
+  // dedupe below and nothing else (the enable/per-app/anchor rules still apply).
   void MaybeShowModeIndicator(ITfContext* context,
-                              const ddskk::EngineState* state);
+                              const ddskk::EngineState* state, bool force = false);
   void FlushModeIndicator();
   bool indicator_update_queued_ = false;
   POINT mode_indicator_anchor_{};
@@ -265,7 +269,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
                                std::wstring preview_reading = {});
   bool BeginProviderControl(ddskk::EngineControl control, bool apply_state = true,
                             int candidate_target = -1, bool candidate_action = false,
-                            char32_t follow_key = 0, bool mode_request = false);
+                            char32_t follow_key = 0, bool mode_request = false,
+                            bool explicit_indicator = false);
   // Input-mode authority: see the block comment before ModeRequestOutstanding
   // in text_service.cpp.
   bool RequestInputMode(const std::wstring& mode);
@@ -277,6 +282,7 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   void NoteCompositionPhase(const std::wstring& phase);
   void ResetModeState(const std::wstring& mode);
   void SaveModeBeforeClose();
+  bool HasPendingProviderWork() const;
   void RestoreModeAfterReopen();
   void RestoreSnapshotMode(bool kana, bool closed_kana, const std::wstring& mode,
                            const std::wstring& closed_mode);
@@ -350,8 +356,10 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   std::shared_ptr<const ProviderSettings> connecting_provider_settings_; // worker mutex
   std::atomic<bool> provider_settings_worker_{false};
   std::atomic<uint64_t> provider_sequence_{0};
+  std::atomic<uint64_t> provider_close_epoch_{0};  // sequence at last explicit close; 0 = none
   std::atomic<uint64_t> preparation_sequence_{0};
   std::atomic<bool> provider_pending_{false};
+  uint64_t provider_printable_sequence_ = 0;  // sequence of the current printable key/batch request; 0 = none
   std::atomic<unsigned> registration_learning_pending_{0};
   bool registration_learning_shutdown_ = false;
   // Retain a failed lookup's identity until cancellation or a new request,
@@ -416,6 +424,9 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   // editor owns input. The document composition remains parked on the
   // reading while its checkpointed engine session edits registration text.
   bool registration_mode_ = false;
+  // True while the registration editor is the dedicated code editor
+  // (EngineState::registration_purpose == L"code"). Reset with registration_mode_.
+  bool registration_code_ = false;
   std::wstring registration_reading_, registration_okuri_;
   // TSF may release/update Ctrl between OnTestKeyDown and OnKeyDown.
   // Remember the modifier decision made for G so a claimed Ctrl+G cannot
