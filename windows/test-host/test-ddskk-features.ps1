@@ -62,14 +62,14 @@ $scenarios = @(
      Script='WAIT500 SPERIOD t e k i SPACE SETTLE30000 ENTER SETTLE30000:END'
      Match='AFTER END BUF=\[\u7684(?![\s\S]*[\u25bd\u25bc])'; Reject='' },
   @{ Name='f5-tab-complete'; Engines=@('ddskk','quail')
-     Script='WAIT500 K a n n TAB SETTLE30000 ENTER SETTLE30000:END'
-     Match='AFTER END BUF=\[\u304b\u3093\u3058'; Reject='' },
+     Script='WAIT500 S a k u TAB SETTLE30000 ENTER SETTLE30000:END'
+     Match='AFTER END BUF=\[\u3055\u304f\u3089(?!\u3093)'; Reject='' },
   @{ Name='f5-tab-period-next'; Engines=@('ddskk','quail')
-     Script='WAIT500 K a n n TAB SETTLE30000 PERIOD SETTLE30000 ENTER SETTLE30000:END'
-     Match='AFTER END BUF=\[\u304b\u3093\u305f\u3093'; Reject='' },
+     Script='WAIT500 S a k u TAB SETTLE30000 PERIOD SETTLE30000 ENTER SETTLE30000:END'
+     Match='AFTER END BUF=\[\u3055\u304f\u3089\u3093\u307c'; Reject='' },
   @{ Name='f5-tab-comma-prev'; Engines=@('ddskk','quail')
-     Script='WAIT500 K a n n TAB SETTLE30000 PERIOD SETTLE30000 COMMA SETTLE30000 ENTER SETTLE30000:END'
-     Match='AFTER END BUF=\[\u304b\u3093\u3058'; Reject='' },
+     Script='WAIT500 S a k u TAB SETTLE30000 PERIOD SETTLE30000 COMMA SETTLE30000 ENTER SETTLE30000:END'
+     Match='AFTER END BUF=\[\u3055\u304f\u3089(?!\u3093)'; Reject='' },
   @{ Name='f6-q-start'; Engines=@('ddskk','quail')
      Script='WAIT500 Q k a n a SPACE SETTLE30000 ENTER SETTLE30000:END'
      Match='AFTER END BUF=\[\u4eee\u540d'; Reject='' },
@@ -108,6 +108,7 @@ $scenarios = @(
      Match='AFTER END BUF=\[\u4eee\u540d\]'; Reject='' },
   @{ Name='u2-delete-implies-kakutei-nil'; Engines=@('ddskk','quail')
      Script='WAIT500 K a n a SPACE SETTLE30000 SPACE SETTLE30000 BS SETTLE30000 ENTER SETTLE30000:END'
+     Env=@{ DDSKK_INIT_FILE=(Join-Path (Join-Path $PSScriptRoot 'data') 'skk-init-test.el') }
      Match='AFTER END BUF=\[\u4eee\u540d'; Reject='AFTER END BUF=\[\u54c9' },
   @{ Name='u3-auto-insert-paren'; Engines=@('ddskk','quail')
      Script='WAIT500 LBRACKET SETTLE30000:END'
@@ -142,7 +143,7 @@ function Invoke-Scenario($scenario) {
   $envNames = @(if ($scenario.Env) { $scenario.Env.Keys })
   foreach ($name in $envNames) { Set-Item -Path "Env:$name" -Value $scenario.Env[$name] }
   try { $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" }) }
-  finally { foreach ($name in $envNames) { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue } }
+  finally { foreach ($name in @($envNames | Where-Object { $_ })) { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue } }
   $log = Join-Path $LogDirectory ("ddskk-features-{0}-{1}.log" -f $Engine, $scenario.Name)
   [IO.File]::WriteAllLines($log, $lines, $utf8)
   return @{ Lines=$lines; Log=$log; Exit=$LASTEXITCODE }

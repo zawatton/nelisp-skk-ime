@@ -1720,6 +1720,43 @@ midasi before evaluating each element of that list."
   (setq skk-search-prog-list
         (append skk-search-prog-list '((skk-search-katakana-maybe)))))
 
+;; User settings file, the counterpart of DDSKK's `skk-init-file'.  Plain
+;; Elisp forms (typically `setq' of skk-vars.el options) read from
+;; $DDSKK_INIT_FILE, else %APPDATA%/NativeIME/skk-init.el.  The file is read
+;; through `nelisp--syscall-read-file' because the standalone runtime's
+;; file-exists-p is a stub (nil on a missing file).  Each form is evaluated
+;; under its own condition-case so a bad form only logs.  Note that
+;; `skk-input-rules-apply' still forces `skk-auto-insert-paren' to nil on
+;; every rules application: the application pairs brackets itself.
+(defun ddskk-engine--init-file-path ()
+  (let ((env (getenv "DDSKK_INIT_FILE")) (appdata (getenv "APPDATA")))
+    (cond ((and env (> (length env) 0)) env)
+          ((and appdata (> (length appdata) 0))
+           (concat appdata "/NativeIME/skk-init.el")))))
+
+(defun ddskk-engine--init-file-log (err)
+  (when (and ddskk-engine--debug-errors (fboundp 'message))
+    (message "ddskk init-file error: %S" err)))
+
+(defun ddskk-engine--load-init-file ()
+  (let* ((path (ddskk-engine--init-file-path))
+         (text (and path (fboundp 'nelisp--syscall-read-file)
+                    (condition-case nil (nelisp--syscall-read-file path)
+                      (error nil))))
+         (pos 0)
+         (done nil))
+    (when (and (stringp text) (> (length text) 0))
+      (while (not done)
+        (let ((form (condition-case err (read-from-string text pos)
+                      (error (ddskk-engine--init-file-log err) nil))))
+          (if (null form)
+              (setq done t)
+            (setq pos (cdr form))
+            (condition-case err (eval (car form) t)
+              (error (ddskk-engine--init-file-log err)))))))))
+
+(ddskk-engine--load-init-file)
+
 ;; Learning: DDSKK's own file-backed jisyo machinery is disabled (`skk-jisyo'
 ;; is nil -- see the comment above `skk-ime-session--initialize-native-
 ;; buffer'), but `skk-update-jisyo' (skk.el:4216-4217) still calls through

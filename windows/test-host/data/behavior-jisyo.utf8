@@ -9,8 +9,8 @@
 ;; DDSKK feature scenarios (test-ddskk-features.ps1).
 file /ファイル/
 lisptest /(concat "ab" "cd")/
-かんじ /漢字/
-かんたん /簡単/
+さくら /桜/
+さくらんぼ /桜桃/
 ちゅうしゃく /注釈;note/
 ちょう> /超/
 >てき /的/
