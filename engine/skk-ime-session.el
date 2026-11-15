@@ -214,6 +214,23 @@ instead of kana."
     (skk-ime-session--feed-key-in-buffer session key preserve-point)
     (unless omit-snapshot (skk-ime-session-snapshot session))))
 
+;; Rule-bound commands that only report something (the code of the char at
+;; point) and insert nothing, so Shift+4 must still insert "$" literally.
+(defconst skk-ime-session--literal-rule-commands
+  '(skk-display-code-for-char-at-point))
+
+(defun skk-ime-session--rule-command-p (key)
+  "Return non-nil when KEY is bound by a DDSKK kana rule to a real command.
+For example \"@\" runs `skk-today'.  Such a key must go through DDSKK
+instead of being inserted literally."
+  (let ((tree (and (fboundp 'ddskk-engine--rule-tree) (ddskk-engine--rule-tree)))
+        (node nil))
+    (dolist (child (and tree (skk-get-branch-list tree)))
+      (when (eq (car child) key) (setq node child)))
+    (let ((out (and node (skk-get-kana node))))
+      (and out (symbolp out) (fboundp out)
+           (not (memq out skk-ime-session--literal-rule-commands))))))
+
 (defun skk-ime-session--feed-key-in-buffer (session key preserve-point)
   "Dispatch KEY with SESSION's buffer already selected by the caller."
   ;; Any preedit key can complete a configurable automatic-conversion
@@ -249,7 +266,8 @@ instead of kana."
               ;; layouts, plus + _ | ~ which DDSKK's kana keymap also consumes
               ;; without inserting anything. Treat them as literal text, not
               ;; DDSKK commands.
-              (memq key '(33 34 35 36 37 38 39 40 41 42 43 64 94 95 124 126))))
+              (and (memq key '(33 34 35 36 37 38 39 40 41 42 43 64 94 95 124 126))
+                   (not (skk-ime-session--rule-command-p key)))))
           (progn
             ;; DDSKK's kana keymap consumes ASCII digits/Shift+digit symbols
             ;; without inserting them.  Finish a pending syllable/candidate,

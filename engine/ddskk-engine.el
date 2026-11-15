@@ -145,6 +145,32 @@ Answers nil without loading anything unless the reading actually asks for
     (if (numberp m) m (nelisp-skk--native-marker-position m))))
 
 (load "vendor/ddskk/skk.el")
+;; Numeric conversion (`#' readings).  Stock DDSKK only loads skk-num.el
+;; lazily from `skk-numeric-p', which needs `skk-num-list' already set by
+;; `skk-num-compute-henkan-key'; this engine's own search functions call
+;; that function, so load the library up front.
+(load "vendor/ddskk/skk-num.el")
+;; Rule-bound commands such as `skk-today' ("@") live in skk-gadget.el, which
+;; stock DDSKK reaches through autoloads that this runtime does not have.
+;; This runtime's `cl-multiple-value-bind' turns the value list into call
+;; arguments, so a list longer or shorter than VARS signals
+;; wrong-number-of-arguments; `skk-current-date' binds one variable more
+;; than `skk-current-date-1' returns.  Bind positionally like GNU Emacs.
+(defmacro cl-multiple-value-bind (vars form &rest body)
+  (let ((values (make-symbol "values")) (index -1))
+    `(let* ((,values ,form)
+            ,@(mapcar (lambda (var) (setq index (1+ index)) `(,var (nth ,index ,values)))
+                      vars))
+       ,@body)))
+(load "vendor/ddskk/skk-gadget.el")
+;; `current-time' returns (0 0 0 0) on this runtime, so the stock default
+;; (current-time-string nil) yields 1970-01-01.  `float-time' is correct.
+(defun skk-current-date-1 (&optional specified-time)
+  "Return (YEAR MONTH DAY DAY-OF-WEEK HOUR MINUTE SECOND) strings."
+  (cl-multiple-value-bind (dow month day time year)
+      (split-string (current-time-string (or specified-time (float-time))))
+    (append (list year month day dow)
+            (split-string time ":"))))
 
 ;; When DDSKK restores candidate zero, deleting the candidate moves its
 ;; end marker to the start before the reading is inserted. Our numeric
@@ -1606,12 +1632,28 @@ receive."
           (setq index (1+ index)))
         (ddskk-user-jisyo--clean-candidates (nreverse candidates)))))))
 
+(defun ddskk-engine--search-midasi ()
+  "Return the dictionary key for `skk-henkan-key', folding digits into `#'."
+  (if (and skk-use-numeric-conversion (fboundp 'skk-num-compute-henkan-key))
+      (skk-num-compute-henkan-key skk-henkan-key)
+    skk-henkan-key))
+
 (defun ddskk-engine-server-search ()
   "Search the host-relayed dictionary for the current midasi.
 Installed into `skk-search-prog-list'; DDSKK binds `skk-henkan-key' to the
 midasi before evaluating each element of that list."
-  (let ((reply (ddskk-engine--server-request skk-henkan-key)))
-    (and reply (ddskk-engine--parse-server-reply reply))))
+  ;; Stock DDSKK search functions fold digit runs into `#' (and record the
+  ;; digits in `skk-num-list') before the lookup, so "123えん" finds the
+  ;; "#えん" entry.  This engine replaces those functions, so do the same.
+  (let* ((midasi (ddskk-engine--search-midasi))
+         (reply (ddskk-engine--server-request midasi))
+         (found (and reply (ddskk-engine--parse-server-reply reply))))
+    ;; `skk-today' ("@") inserts "today" and converts it, relying on a
+    ;; personal "today /(skk-current-date)/" entry.  Shared dictionaries only
+    ;; have "today /トゥデイ/", so offer the date program first.
+    (if (equal midasi "today")
+        (cons "(skk-current-date)" (delete "(skk-current-date)" found))
+      found)))
 
 ;; DDSKK's stock `skk-search-prog-list' references file/CDB/server search
 ;; functions that cannot run on this runtime (no buffer search primitive).

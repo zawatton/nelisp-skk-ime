@@ -170,6 +170,22 @@ $scenarios += @(
      Env=@{ DDSKK_HARNESS_DIRECT_KEYDOWN='1'; DDSKK_HARNESS_SHIFT_SKEW='thread-lacks' } } + $regInner)
 )
 
+# DDSKK features bound to rules/readings must keep working in kana mode.
+# '@' runs skk-today (inserts today's date, so the document gains the year
+# character) instead of inserting a literal '@' (Shift+2 on a US keyboard).
+# Numeric conversion: Q 1 2 3 e n SPACE converts "123en" through the "#en"
+# entry of data/behavior-jisyo.utf8 (#3 = kanji numerals) and ENTER commits it.
+$NEN = [string][char]0x5e74; $HYAKU = [string][char]0x767e; $NI = [string][char]0x4e8c
+$JU = [string][char]0x5341; $SAN = [string][char]0x4e09
+$scenarios += @(
+  @{ Name='at-sign-today'; Engines=@('ddskk','quail')
+     Script='WAIT500 S2 SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$NEN"; Reject='AFTER END BUF=\[@' },
+  @{ Name='numeric-conversion'; Engines=@('ddskk','quail')
+     Script='WAIT500 Q 1 2 3 e n SETTLE30000 SPACE SETTLE30000 ENTER SETTLE30000:END'
+     Match="AFTER END BUF=\[$HYAKU$NI$JU$SAN"; Reject="AFTER END BUF=\[[^\]]*[$TRI$DOWN_TRI]" }
+)
+
 function Invoke-Scenario($scenario) {
   $ErrorActionPreference = 'Continue'
   $env:DDSKK_HARNESS_DLL_PATH = Join-Path $bin 'ddskk-ime.dll'

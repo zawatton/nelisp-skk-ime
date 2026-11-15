@@ -803,7 +803,13 @@ Installed at the FRONT of `skk-search-prog-list' in `ddskk-engine.el',
 ahead of `ddskk-engine-server-search'.  DDSKK binds `skk-henkan-key' to
 the midasi for the duration of the search (same contract
 `ddskk-engine-server-search' already relies on)."
-  (gethash skk-henkan-key ddskk-user-jisyo--table))
+  ;; Numeric readings ("123えん") are looked up under their "#えん" key, as
+  ;; in stock DDSKK; this also refreshes `skk-num-list'.
+  (gethash (if (and skk-use-numeric-conversion
+                    (fboundp 'skk-num-compute-henkan-key))
+               (skk-num-compute-henkan-key skk-henkan-key)
+             skk-henkan-key)
+           ddskk-user-jisyo--table))
 
 (defvar ddskk-user-jisyo-local-revision 0
   "Revision for host overlay publication; never an input-session epoch.")
@@ -866,7 +872,12 @@ usable; this function is the sole write path into the learned
 dictionary, so gating it here is sufficient on its own."
   (unless ddskk-user-jisyo-learning-disabled
     (setq word (ddskk-user-jisyo--clean-candidate word))
-    (when (and (boundp 'skk-henkan-key) (stringp skk-henkan-key) word)
+    (when (and (boundp 'skk-henkan-key) (stringp skk-henkan-key) word
+               ;; Numeric readings are searched under their "#" key, so a
+               ;; digit-bearing midasi would be learned under a key that is
+               ;; never looked up again.  Do not learn them.
+               (not (and skk-use-numeric-conversion
+                         (string-match "[0-9０-９]" skk-henkan-key))))
       (when ddskk-engine--learning-worker
         (unless (member skk-henkan-key ddskk-engine--learning-keys)
           (push skk-henkan-key ddskk-engine--learning-keys)))
