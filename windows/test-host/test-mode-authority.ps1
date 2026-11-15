@@ -89,14 +89,21 @@ $scenarios = @(
      Match="AFTER END BUF=\[[^\]]*$KATA_A$A$WIDE_A$A\]"; Reject='' },
   @{ Name='katakana-wide'; Engines=@('lattice')
      Skip='Lattice provider has a single kana state: q and L are not mode keys' },
+  # Pre: the mode is proven before close. READY drains the mode key's
+  # acknowledgement before the probe a. Latin: tsf-host inserts no app text for
+  # an unclaimed key, so the proof is the KEYLAT token=a claimed=0 event between
+  # READY and MODE plus an empty document. Kana retains the probe character:
+  # close must preserve committed text and discard only the pending reading.
   @{ Name='reopen-latin'; Engines=@('ddskk','quail')
-     Script='WAIT500 l IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Script='WAIT500 l SETTLE30000:READY a SETTLE30000:MODE IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Pre=@(@{ Label='READY'; Buf=''; Comp='-' }, @{ Label='MODE'; Buf=''; Comp='-'; Key='a'; Claimed=0 })
      Match='AFTER END BUF=\[\]'; Reject="AFTER END BUF=\[[^\]]*$A" },
   @{ Name='reopen-latin'; Engines=@('lattice')
      Skip='Lattice has no Latin state' },
   @{ Name='reopen-katakana'; Engines=@('ddskk','quail')
-     Script='WAIT500 q IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
-     Match="AFTER END BUF=\[[^\]]*$KATA_A\]"; Reject='' },
+     Script='WAIT500 q SETTLE30000:READY a SETTLE30000:MODE IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Pre=@(@{ Label='READY'; Buf=''; Comp='-' }, @{ Label='MODE'; Buf=$KATA_A; Comp='-' })
+     Match="(?m)^AFTER END BUF=\[$KATA_A$KATA_A\] SEL=2,2 COMP=-\r?$"; Reject='' },
   @{ Name='reopen-katakana'; Engines=@('lattice')
      Script='WAIT500 IMEOFF WAIT500 IMEON WAIT500 k a CTRLJ SETTLE30000:END'
      Match="AFTER END BUF=\[[^\]]*$KA\]"; Reject='' },
@@ -105,9 +112,11 @@ $scenarios = @(
   @{ Name='bs-over-marker'; Engines=@('ddskk','quail')
      Script='WAIT500 K a WAIT300 BS WAIT200 BS WAIT300 K a SETTLE30000:END'
      Match="AFTER END BUF=\[$TRI$KA\]"; Reject='' },
+  # No settle between K a and IMEOFF: the reading is still pending at close.
   @{ Name='reopen-composing'; Engines=@('ddskk','quail')
-     Script='WAIT500 q K a IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
-     Match="AFTER END BUF=\[[^\]]*$KATA_A\]"; Reject='' }
+     Script='WAIT500 q SETTLE30000:READY a SETTLE30000:MODE K a IMEOFF WAIT500 IMEON WAIT500 a SETTLE30000:END'
+     Pre=@(@{ Label='READY'; Buf=''; Comp='-' }, @{ Label='MODE'; Buf=$KATA_A; Comp='-' })
+     Match="(?m)^AFTER END BUF=\[$KATA_A$KATA_A\] SEL=2,2 COMP=-\r?$"; Reject='' }
 )
 
 # Shift-skew regression (direct OnKeyDown, no OnTestKeyDown, like Emacs). The
@@ -145,10 +154,45 @@ foreach ($skew in 'thread-lacks','thread-stale') {
 # confirming it with ENTER inserts it exactly once (no replay on the next key).
 $regInner = @{ Script='WAIT500 P a p a p a SPACE SETTLE30000:WAIT1700 K a n a SPACE SETTLE30000 ENTER SETTLE30000 K a n j i SPACE SETTLE30000 ENTER SETTLE30000 ENTER SETTLE30000:END'
                Match="AFTER END BUF=\[$KARI_NA$KANJI_KANA\]"; Reject="$KARI_NA$KARI_NA" }
+# Shift+symbol keys must insert their character in hiragana mode: plain, inside
+# a triangle reading (DDSKK converts the reading first), and after a
+# conversion (triangle-down) was started.
+# Layout-neutral symbols only (? ! $ | _ :); Shift+2 differs between layouts.
+$symPlain = @{ Script='WAIT500 k a SSLASH S1 S4 SBACKSLASH SMINUS SSEMICOLON SETTLE30000:END'
+  Match="AFTER END BUF=\[$KA\?!\`$\|_:\]"; Reject='' }
+$symReading = @{ Script='WAIT500 K a S1 S4 SBACKSLASH SMINUS SETTLE30000:END'
+  Match="AFTER END BUF=\[[^\]]*!\`$\|_\]"; Reject='' }
+$symConverted = @{ Script='WAIT500 K a SPACE SETTLE30000 SBACKSLASH SETTLE30000 SMINUS SETTLE30000:END'
+  Match="AFTER END BUF=\[[^\]]*\|_\]"; Reject="AFTER END BUF=\[[^\]]*$DOWN_TRI" }
+$symDirect = @{ DDSKK_HARNESS_DIRECT_KEYDOWN='1'; DDSKK_HARNESS_SHIFT_SKEW='thread-lacks' }
+$scenarios += @(
+  (@{ Name='shift-symbols-plain'; Engines=@('ddskk','quail'); Env=@{} } + $symPlain),
+  (@{ Name='shift-symbols-plain-direct'; Engines=@('ddskk','quail'); Env=$symDirect } + $symPlain),
+  (@{ Name='shift-symbols-reading'; Engines=@('ddskk','quail'); Env=@{} } + $symReading),
+  (@{ Name='shift-symbols-reading-direct'; Engines=@('ddskk','quail'); Env=$symDirect } + $symReading),
+  (@{ Name='shift-symbols-converted'; Engines=@('ddskk','quail'); Env=@{} } + $symConverted),
+  (@{ Name='shift-symbols-converted-direct'; Engines=@('ddskk','quail'); Env=$symDirect } + $symConverted)
+)
 $scenarios += @(
   (@{ Name='registration-inner-commit'; Engines=@('ddskk','quail') } + $regInner),
   (@{ Name='registration-inner-commit-direct'; Engines=@('ddskk','quail')
      Env=@{ DDSKK_HARNESS_DIRECT_KEYDOWN='1'; DDSKK_HARNESS_SHIFT_SKEW='thread-lacks' } } + $regInner)
+)
+
+# DDSKK features bound to rules/readings must keep working in kana mode.
+# '@' runs skk-today (inserts today's date, so the document gains the year
+# character) instead of inserting a literal '@' (Shift+2 on a US keyboard).
+# Numeric conversion: Q 1 2 3 e n SPACE converts "123en" through the "#en"
+# entry of data/behavior-jisyo.utf8 (#3 = kanji numerals) and ENTER commits it.
+$NEN = [string][char]0x5e74; $HYAKU = [string][char]0x767e; $NI = [string][char]0x4e8c
+$JU = [string][char]0x5341; $SAN = [string][char]0x4e09
+$scenarios += @(
+  @{ Name='at-sign-today'; Engines=@('ddskk','quail')
+     Script='WAIT500 S2 SETTLE30000:END'
+     Match="AFTER END BUF=\[[^\]]*$NEN"; Reject='AFTER END BUF=\[@' },
+  @{ Name='numeric-conversion'; Engines=@('ddskk','quail')
+     Script='WAIT500 Q 1 2 3 e n SETTLE30000 SPACE SETTLE30000 ENTER SETTLE30000:END'
+     Match="AFTER END BUF=\[$HYAKU$NI$JU$SAN"; Reject="AFTER END BUF=\[[^\]]*[$TRI$DOWN_TRI]" }
 )
 
 function Invoke-Scenario($scenario) {
@@ -176,13 +220,45 @@ function Invoke-Scenario($scenario) {
     '-ColdLoadSleepSec',$ColdLoadSleepSec,'-DebugLog')
   if ($Engine -eq 'quail') { $arguments += @('-InputMethod','ddskk','-MethodStagePath',$MethodStagePath) }
   if ($Engine -eq 'native') { $arguments += @('-NativeMethodModule',[IO.Path]::GetFullPath($NativeMethodDll)) }
-  $envNames = @($scenario.Env.Keys)
+  $envNames = @(if ($null -ne $scenario.Env) { $scenario.Env.Keys })
   foreach ($name in $envNames) { Set-Item -Path "Env:$name" -Value $scenario.Env[$name] }
   try { $lines = @(& powershell @arguments 2>&1 | ForEach-Object { "$_" }) }
   finally { foreach ($name in $envNames) { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue } }
   $log = Join-Path $LogDirectory ("mode-authority-{0}-{1}.log" -f $Engine, $scenario.Name)
   [IO.File]::WriteAllLines($log, $lines, $utf8)
   return @{ Lines=$lines; Log=$log; Exit=$LASTEXITCODE }
+}
+
+# Last AFTER <label> line of one run: @{ Index; Buf; Comp } or $null.
+function Get-After($lines, [string]$label) {
+  $pattern = '^AFTER ' + [regex]::Escape($label) + ' BUF=\[(.*)\] SEL=\d+,\d+ COMP=(\S+)\s*$'
+  for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+    $m = [regex]::Match($lines[$i], $pattern)
+    if ($m.Success) { return @{ Index = $i; Buf = $m.Groups[1].Value; Comp = $m.Groups[2].Value } }
+  }
+  return $null
+}
+# An entry may also carry Key/Claimed: a KEYLAT token=<Key> ... claimed=<Claimed>
+# line must lie strictly between the previous snapshot and this one.
+function Test-Pre($lines, $pre) {
+  if (-not $pre) { return @() }
+  $problems = @(); $prev = -1
+  foreach ($p in $pre) {
+    $a = Get-After $lines $p.Label
+    if (-not $a) { $problems += "missing AFTER $($p.Label)"; continue }
+    if ($a.Buf -cne $p.Buf -or $a.Comp -cne $p.Comp) { $problems += "$($p.Label) buf=[$($a.Buf)] comp=$($a.Comp)" }
+    if ($a.Index -le $prev) { $problems += "$($p.Label) out of order" }
+    if ($p.Key) {
+      $pattern = '^KEYLAT token=' + [regex]::Escape($p.Key) + ' .*claimed=' + [int]$p.Claimed + ' '
+      $seen = $false
+      for ($i = $prev + 1; $i -lt $a.Index; $i++) { if ($lines[$i] -match $pattern) { $seen = $true; break } }
+      if (-not $seen) { $problems += "$($p.Label) missing KEYLAT token=$($p.Key) claimed=$($p.Claimed)" }
+    }
+    $prev = $a.Index
+  }
+  $end = Get-After $lines 'END'
+  if ($end -and $prev -ge $end.Index) { $problems += 'precondition after END' }
+  return $problems
 }
 
 $failed = 0
@@ -195,6 +271,8 @@ foreach ($scenario in $scenarios) {
   $final = ($result.Lines | Where-Object { $_ -match '^AFTER END ' } | Select-Object -Last 1)
   $ok = $result.Exit -eq 0 -and $text -match $scenario.Match -and
         (-not $scenario.Reject -or $text -notmatch $scenario.Reject)
+  $preProblems = @(if ($scenario.Pre) { Test-Pre $result.Lines $scenario.Pre })
+  if ($preProblems.Count) { $ok = $false; Write-Host ("PRECONDITION {0}/{1}: {2}" -f $Engine, $scenario.Name, ($preProblems -join '; ')) }
   if ($ok) { Write-Host ("PASS {0}/{1}  {2}" -f $Engine, $scenario.Name, $final) }
   else {
     $failed++

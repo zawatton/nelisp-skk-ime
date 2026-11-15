@@ -145,6 +145,32 @@ Answers nil without loading anything unless the reading actually asks for
     (if (numberp m) m (nelisp-skk--native-marker-position m))))
 
 (load "vendor/ddskk/skk.el")
+;; Numeric conversion (`#' readings).  Stock DDSKK only loads skk-num.el
+;; lazily from `skk-numeric-p', which needs `skk-num-list' already set by
+;; `skk-num-compute-henkan-key'; this engine's own search functions call
+;; that function, so load the library up front.
+(load "vendor/ddskk/skk-num.el")
+;; Rule-bound commands such as `skk-today' ("@") live in skk-gadget.el, which
+;; stock DDSKK reaches through autoloads that this runtime does not have.
+;; This runtime's `cl-multiple-value-bind' turns the value list into call
+;; arguments, so a list longer or shorter than VARS signals
+;; wrong-number-of-arguments; `skk-current-date' binds one variable more
+;; than `skk-current-date-1' returns.  Bind positionally like GNU Emacs.
+(defmacro cl-multiple-value-bind (vars form &rest body)
+  (let ((values (make-symbol "values")) (index -1))
+    `(let* ((,values ,form)
+            ,@(mapcar (lambda (var) (setq index (1+ index)) `(,var (nth ,index ,values)))
+                      vars))
+       ,@body)))
+(load "vendor/ddskk/skk-gadget.el")
+;; `current-time' returns (0 0 0 0) on this runtime, so the stock default
+;; (current-time-string nil) yields 1970-01-01.  `float-time' is correct.
+(defun skk-current-date-1 (&optional specified-time)
+  "Return (YEAR MONTH DAY DAY-OF-WEEK HOUR MINUTE SECOND) strings."
+  (cl-multiple-value-bind (dow month day time year)
+      (split-string (current-time-string (or specified-time (float-time))))
+    (append (list year month day dow)
+            (split-string time ":"))))
 
 ;; When DDSKK restores candidate zero, deleting the candidate moves its
 ;; end marker to the start before the reading is inserted. Our numeric
@@ -292,6 +318,36 @@ Answers nil without loading anything unless the reading actually asks for
                   (skk-ime-session-checkpoint ddskk-engine--session)
                   skk-henkan-key)))
   nil)
+
+;; Stock `skk-process-prefix-or-suffix' calls (insert-and-inherit ?>), but this
+;; runtime aliases `insert-and-inherit' to `nelisp-insert', which accepts
+;; strings only and signals (wrong-type-argument stringp 62).  Accept the
+;; character form GNU Emacs allows by delegating to the same primitive.
+(defun insert-and-inherit (&rest args)
+  "Insert ARGS (strings or characters) at point, as GNU Emacs does."
+  (dolist (arg args)
+    (nelisp-insert (if (characterp arg) (string arg) arg))))
+
+;; Stock `skk-insert' types the `>' of "▽>" through `skk-kana-input', which
+;; has no rule for it and so falls back to `skk-emulate-original-map'.  That
+;; function resolves the key through `key-binding', which this runtime stubs
+;; to nil, so it never inserts anything and the suffix key lost its ">".
+;; Emulate the original (global) binding, `self-insert-command', for the
+;; special midashi characters only; every other call delegates unchanged to
+;; the vendor definition (skk.el, already loaded above), saved once under an
+;; engine-private alias.  The `fboundp' guard keeps a second load of this file
+;; from saving the wrapper below as its own original.
+(unless (fboundp 'ddskk-engine--original-skk-emulate-original-map)
+  (defalias 'ddskk-engine--original-skk-emulate-original-map
+    (symbol-function 'skk-emulate-original-map)))
+
+(defun skk-emulate-original-map (arg)
+  "Insert the special midashi character in `last-command-event' ARG times.
+Anything else is handled by the original `skk-emulate-original-map'."
+  (if (and (eq this-command 'skk-insert)
+           (memq last-command-event skk-special-midashi-char-list))
+      (self-insert-command (prefix-numeric-value arg))
+    (ddskk-engine--original-skk-emulate-original-map arg)))
 
 (load "engine/skk-ime-session.el")
 (load "engine/skk-user-jisyo.el")
@@ -567,7 +623,31 @@ from entering the line protocol."
   "Frame TEXT by Unicode scalar count without walking its characters."
   (concat (number-to-string (length text)) ":" text))
 
-(defun ddskk-engine--raw-state-line (state &optional registration-reading)
+(defun ddskk-engine--code-state-line (state reading)
+  "Return the code-registration STATE line: READING plus purpose `code'."
+  (let ((reading (if (stringp reading) reading "")))
+    (if ddskk-engine--utf8-wire
+        (concat "STATE2 " (symbol-name (plist-get state :mode)) " "
+                (number-to-string (plist-get state :cursor)) " "
+                (number-to-string (or (plist-get state :composition-start) -1)) " "
+                (number-to-string (or (plist-get state :candidate-index) -1))
+                " 0 3\n"
+                (ddskk-engine--utf8-field (plist-get state :text))
+                (ddskk-engine--utf8-field (plist-get state :pending-romaji))
+                (ddskk-engine--utf8-field reading)
+                (ddskk-engine--utf8-field "code"))
+      (concat "STATE "
+              (symbol-name (plist-get state :mode)) " "
+              (number-to-string (plist-get state :cursor)) " "
+              (number-to-string (or (plist-get state :composition-start) -1)) " "
+              (ddskk-engine--hex (plist-get state :text)) " "
+              (ddskk-engine--hex (plist-get state :pending-romaji)) " "
+              (number-to-string (or (plist-get state :candidate-index) -1))
+              " - "
+              (if (> (length reading) 0) (ddskk-engine--hex reading) "-")
+              " code"))))
+
+(defun ddskk-engine--raw-state-line (state &optional registration-reading registration-purpose)
   "Return the wire STATE line for STATE.
 
 Assembled with `concat' rather than one `format'.  Measured on this
@@ -583,7 +663,18 @@ Every numeric field here is an
 integer -- `skk-ime-session-snapshot' derives them from `point',
 `marker-position' and `skk-henkan-count' -- so `number-to-string' and
 %d agree; `%s' on a string and on `symbol-name' output is likewise the
-identity.  `:candidates' is read once instead of twice."
+identity.  `:candidates' is read once instead of twice.
+REGISTRATION-PURPOSE is nil or the string \"code\"; any other value, or
+purpose \"code\" outside `registration' mode, signals an error rather
+than emitting a packet the host would reject."
+  (when registration-purpose
+    (unless (equal registration-purpose "code")
+      (error "ddskk-engine: invalid registration-purpose: %S" registration-purpose))
+    (unless (eq (plist-get state :mode) 'registration)
+      (error "ddskk-engine: registration-purpose code outside registration mode: %S"
+             (plist-get state :mode))))
+  (if (equal registration-purpose "code")
+      (ddskk-engine--code-state-line state registration-reading)
   (let ((candidates (plist-get state :candidates)))
     (if ddskk-engine--utf8-wire
         (concat "STATE2 " (symbol-name (plist-get state :mode)) " "
@@ -608,7 +699,7 @@ identity.  `:candidates' is read once instead of twice."
                 (mapconcat #'ddskk-engine--hex candidates ",")
               "-")
             (if registration-reading
-                (concat " " (ddskk-engine--hex registration-reading)) "")))))
+                (concat " " (ddskk-engine--hex registration-reading)) ""))))))
 
 ;; CorvusSKK keeps dictionary registration inside the TIP rather than
 ;; focusing an ordinary edit control.  Mirror that architecture with a
@@ -620,6 +711,12 @@ identity.  `:candidates' is read once instead of twice."
 
 (defun ddskk-engine--registration-state-line ()
   "Return the nine-field STATE extension used only during registration."
+  (if (ddskk-code-ui-active-p)
+      (let ((state (ddskk-code-ui-display-state)))
+        (ddskk-engine--raw-state-line
+         state (plist-get state :registration-reading)
+         (plist-get state :registration-purpose)))
+  (progn
   (when ddskk-engine--registration-pending
     (let ((pending ddskk-engine--registration-pending))
       (setq ddskk-engine--registration-pending nil)
@@ -649,7 +746,7 @@ identity.  `:candidates' is read once instead of twice."
       (setq wire-state
             (plist-put wire-state :composition-start (+ cursor start))))
       (ddskk-engine--raw-state-line wire-state
-                                    (aref (car ddskk-engine--registration-stack) 1)))))
+                                    (aref (car ddskk-engine--registration-stack) 1)))))))
 
 (defun ddskk-engine--registration-flush (state)
   "Move finalized DDSKK text in STATE into the registration editor."
@@ -899,6 +996,10 @@ misses exhaustion after one or more real candidates."
        (let ((state (skk-ime-session-snapshot
                     ddskk-engine--session)))
         (cond
+         ((ddskk-code-ui-active-p)
+          (ddskk-code-ui-dispatch line)
+          (ddskk-engine--state-line
+           (skk-ime-session-snapshot ddskk-engine--session)))
          ((string-match "\\`REGISTER \\([0-9a-f]+\\)\\'" line)
           (let ((word (ddskk-engine--unhex (match-string 1 line))))
             (if (and word (> (length word) 0))
@@ -1606,12 +1707,28 @@ receive."
           (setq index (1+ index)))
         (ddskk-user-jisyo--clean-candidates (nreverse candidates)))))))
 
+(defun ddskk-engine--search-midasi ()
+  "Return the dictionary key for `skk-henkan-key', folding digits into `#'."
+  (if (and skk-use-numeric-conversion (fboundp 'skk-num-compute-henkan-key))
+      (skk-num-compute-henkan-key skk-henkan-key)
+    skk-henkan-key))
+
 (defun ddskk-engine-server-search ()
   "Search the host-relayed dictionary for the current midasi.
 Installed into `skk-search-prog-list'; DDSKK binds `skk-henkan-key' to the
 midasi before evaluating each element of that list."
-  (let ((reply (ddskk-engine--server-request skk-henkan-key)))
-    (and reply (ddskk-engine--parse-server-reply reply))))
+  ;; Stock DDSKK search functions fold digit runs into `#' (and record the
+  ;; digits in `skk-num-list') before the lookup, so "123えん" finds the
+  ;; "#えん" entry.  This engine replaces those functions, so do the same.
+  (let* ((midasi (ddskk-engine--search-midasi))
+         (reply (ddskk-engine--server-request midasi))
+         (found (and reply (ddskk-engine--parse-server-reply reply))))
+    ;; `skk-today' ("@") inserts "today" and converts it, relying on a
+    ;; personal "today /(skk-current-date)/" entry.  Shared dictionaries only
+    ;; have "today /トゥデイ/", so offer the date program first.
+    (if (equal midasi "today")
+        (cons "(skk-current-date)" (delete "(skk-current-date)" found))
+      found)))
 
 ;; DDSKK's stock `skk-search-prog-list' references file/CDB/server search
 ;; functions that cannot run on this runtime (no buffer search primitive).
@@ -1677,6 +1794,206 @@ midasi before evaluating each element of that list."
   (setq skk-search-katakana t)
   (setq skk-search-prog-list
         (append skk-search-prog-list '((skk-search-katakana-maybe)))))
+
+;; User settings file, the counterpart of DDSKK's `skk-init-file'.  Plain
+;; Elisp forms (typically `setq' of skk-vars.el options) read from
+;; $DDSKK_INIT_FILE, else %APPDATA%/NativeIME/skk-init.el.  The file is read
+;; through `nelisp--syscall-read-file' because the standalone runtime's
+;; file-exists-p is a stub (nil on a missing file).  Each form is evaluated
+;; under its own condition-case so a bad form only logs.  Note that
+;; `skk-input-rules-apply' still forces `skk-auto-insert-paren' to nil on
+;; every rules application: the application pairs brackets itself.
+(defun ddskk-engine--init-file-path ()
+  (let ((env (getenv "DDSKK_INIT_FILE")) (appdata (getenv "APPDATA")))
+    (cond ((and env (> (length env) 0)) env)
+          ((and appdata (> (length appdata) 0))
+           (concat appdata "/NativeIME/skk-init.el")))))
+
+(defun ddskk-engine--init-file-log (err)
+  (when (and ddskk-engine--debug-errors (fboundp 'message))
+    (message "ddskk init-file error: %S" err)))
+
+(defun ddskk-engine--load-init-file ()
+  (let* ((path (ddskk-engine--init-file-path))
+         (text (and path (fboundp 'nelisp--syscall-read-file)
+                    (condition-case nil (nelisp--syscall-read-file path)
+                      (error nil))))
+         (pos 0)
+         (done nil))
+    (when (and (stringp text) (> (length text) 0))
+      (while (not done)
+        (let ((form (condition-case err (read-from-string text pos)
+                      (error (ddskk-engine--init-file-log err) nil))))
+          (if (null form)
+              (setq done t)
+            (setq pos (cdr form))
+            (condition-case err (eval (car form) t)
+              (error (ddskk-engine--init-file-log err)))))))))
+
+;; --- Completion (TAB in the ▽ state) -----------------------------------
+;;
+;; Stock `skk-completion-prog-list' reads `skk-jisyo' (nil here) through a
+;; buffer search this runtime lacks, so the completion sources are replaced
+;; by two engine programs.  Each is evaluated by `skk-comp-get-candidate'
+;; once per candidate and returns one midasi (the whole word, like
+;; `skk-comp-from-jisyo'), or nil when exhausted; `skk-comp-first' is t on
+;; the first call of a new completion.
+;;   1. `ddskk-engine-comp-user': the engine's personal jisyo.
+;;   2. `ddskk-engine-comp-system': the files in `skk-large-jisyo' and
+;;      `skk-extra-jisyo-file-list' (the stock way to name a system
+;;      dictionary).  The host owns the shared dictionaries (an engine
+;;      heap cannot hold a multi-MB file for long), so files over
+;;      `ddskk-engine-comp-max-file-bytes' are skipped.
+(defvar ddskk-engine-comp-max-file-bytes 8388608
+  "Largest system dictionary file, in characters, scanned for completion.")
+(defvar ddskk-engine--comp-user-queue nil)
+(defvar ddskk-engine--comp-system-queue nil)
+
+(defun ddskk-engine--comp-okuri-ari-p (midasi)
+  (let ((last (aref midasi (1- (length midasi)))))
+    (and (>= last ?a) (<= last ?z) (> (aref midasi 0) 127))))
+
+(defun ddskk-engine--comp-add (midasi key acc)
+  (if (or (<= (length midasi) (length key))
+          (ddskk-engine--comp-okuri-ari-p midasi)
+          (member midasi acc))
+      acc
+    (cons midasi acc)))
+
+(defun ddskk-engine--comp-user-list (key)
+  (let ((acc nil))
+    (maphash (lambda (midasi _v)
+               (when (and (stringp midasi) (> (length midasi) (length key))
+                          (equal (substring midasi 0 (length key)) key))
+                 (setq acc (ddskk-engine--comp-add midasi key acc))))
+             ddskk-user-jisyo--table)
+    (sort acc #'string<)))
+
+(defun ddskk-engine--comp-file-list (key)
+  (let ((files (append (and (stringp skk-large-jisyo) (list skk-large-jisyo))
+                       (and (listp skk-extra-jisyo-file-list)
+                            (mapcar (lambda (e) (if (consp e) (car e) e))
+                                    skk-extra-jisyo-file-list))))
+        (acc nil))
+    (dolist (file files)
+      (let ((text (and (stringp file) (fboundp 'nelisp--syscall-read-file)
+                       (ignore-errors (nelisp--syscall-read-file file))))
+            (pos 0)
+            (re (concat "\n" (regexp-quote key) "[^ \n]+ ")))
+        (when (and (stringp text) (<= (length text) ddskk-engine-comp-max-file-bytes))
+          (setq text (concat "\n" text))
+          (while (string-match re text pos)
+            (setq acc (ddskk-engine--comp-add
+                       (substring text (1+ (match-beginning 0)) (1- (match-end 0)))
+                       key acc)
+                  pos (match-end 0))))))
+    (nreverse acc)))
+
+(defun ddskk-engine-comp-user ()
+  "Completion program: personal jisyo midasi that start with `skk-comp-key'."
+  (when skk-comp-first
+    (setq ddskk-engine--comp-user-queue
+          (and (> (length skk-comp-key) 0)
+               (ddskk-engine--comp-user-list skk-comp-key))))
+  (pop ddskk-engine--comp-user-queue))
+
+(defun ddskk-engine-comp-system ()
+  "Completion program: system jisyo midasi that start with `skk-comp-key'."
+  (when skk-comp-first
+    (setq ddskk-engine--comp-system-queue
+          (and (> (length skk-comp-key) 0)
+               (ddskk-engine--comp-file-list skk-comp-key))))
+  (pop ddskk-engine--comp-system-queue))
+
+(unless (fboundp 'skk-comp-do) (load "vendor/ddskk/skk-comp.el"))
+(setq skk-completion-prog-list
+      '((skk-comp-by-history)
+        (ddskk-engine-comp-user)
+        (ddskk-engine-comp-system)))
+
+;; Stock DDSKK binds C-q (`skk-toggle-katakana', half-width katakana) only
+;; with `skk-use-jisx0201-input-method'.  Enable it by default so the stock
+;; keys work; the init file may set the variable to nil.
+;; Minimal `japan-util' for JIS X 0201 kana: the vendor file needs char-tables
+;; this runtime lacks.  Katakana and hiragana <-> half-width katakana only.
+(unless (fboundp 'japanese-hankaku-region)
+  (defvar ddskk-engine--hankaku-table
+    '(("、" . "､") ("。" . "｡") ("「" . "｢") ("」" . "｣") ("゙" . "ﾞ") ("゚" . "ﾟ") ("゛" . "ﾞ") ("゜" . "ﾟ") ("ァ" . "ｧ") ("ア" . "ｱ") ("ィ" . "ｨ") ("イ" . "ｲ") ("ゥ" . "ｩ") ("ウ" . "ｳ") ("ェ" . "ｪ") ("エ" . "ｴ") ("ォ" . "ｫ") ("オ" . "ｵ") ("カ" . "ｶ") ("ガ" . "ｶﾞ") ("キ" . "ｷ") ("ギ" . "ｷﾞ") ("ク" . "ｸ") ("グ" . "ｸﾞ") ("ケ" . "ｹ") ("ゲ" . "ｹﾞ") ("コ" . "ｺ") ("ゴ" . "ｺﾞ") ("サ" . "ｻ") ("ザ" . "ｻﾞ") ("シ" . "ｼ") ("ジ" . "ｼﾞ") ("ス" . "ｽ") ("ズ" . "ｽﾞ") ("セ" . "ｾ") ("ゼ" . "ｾﾞ") ("ソ" . "ｿ") ("ゾ" . "ｿﾞ") ("タ" . "ﾀ") ("ダ" . "ﾀﾞ") ("チ" . "ﾁ") ("ヂ" . "ﾁﾞ") ("ッ" . "ｯ") ("ツ" . "ﾂ") ("ヅ" . "ﾂﾞ") ("テ" . "ﾃ") ("デ" . "ﾃﾞ") ("ト" . "ﾄ") ("ド" . "ﾄﾞ") ("ナ" . "ﾅ") ("ニ" . "ﾆ") ("ヌ" . "ﾇ") ("ネ" . "ﾈ") ("ノ" . "ﾉ") ("ハ" . "ﾊ") ("バ" . "ﾊﾞ") ("パ" . "ﾊﾟ") ("ヒ" . "ﾋ") ("ビ" . "ﾋﾞ") ("ピ" . "ﾋﾟ") ("フ" . "ﾌ") ("ブ" . "ﾌﾞ") ("プ" . "ﾌﾟ") ("ヘ" . "ﾍ") ("ベ" . "ﾍﾞ") ("ペ" . "ﾍﾟ") ("ホ" . "ﾎ") ("ボ" . "ﾎﾞ") ("ポ" . "ﾎﾟ") ("マ" . "ﾏ") ("ミ" . "ﾐ") ("ム" . "ﾑ") ("メ" . "ﾒ") ("モ" . "ﾓ") ("ャ" . "ｬ") ("ヤ" . "ﾔ") ("ュ" . "ｭ") ("ユ" . "ﾕ") ("ョ" . "ｮ") ("ヨ" . "ﾖ") ("ラ" . "ﾗ") ("リ" . "ﾘ") ("ル" . "ﾙ") ("レ" . "ﾚ") ("ロ" . "ﾛ") ("ワ" . "ﾜ") ("ヲ" . "ｦ") ("ン" . "ﾝ") ("ヴ" . "ｳﾞ") ("ヷ" . "ﾜﾞ") ("ヺ" . "ｦﾞ") ("・" . "･") ("ー" . "ｰ")))
+  (defun ddskk-engine--hankaku-string (text)
+    (let ((out nil))
+      (dolist (c (string-to-list text))
+        (when (and (>= c #x3041) (<= c #x3093)) (setq c (+ c 96)))
+        (let ((hit (assoc (string c) ddskk-engine--hankaku-table)))
+          (push (if hit (cdr hit) (string c)) out)))
+      (apply #'concat (nreverse out))))
+  (defun ddskk-engine--zenkaku-string (text)
+    (let ((out nil) (i 0) (n (length text)))
+      (while (< i n)
+        (let ((hit nil))
+          (when (< (1+ i) n)
+            (let ((two (substring text i (+ i 2))))
+              (dolist (e ddskk-engine--hankaku-table)
+                (when (and (not hit) (equal (cdr e) two)) (setq hit e)))
+              (when hit (push (car hit) out) (setq i (+ i 2)))))
+          (unless hit
+            (let ((one (substring text i (1+ i))))
+              (dolist (e ddskk-engine--hankaku-table)
+                (when (and (not hit) (equal (cdr e) one)) (setq hit e)))
+              (push (if hit (car hit) one) out)
+              (setq i (1+ i))))))
+      (apply #'concat (nreverse out))))
+  (defun ddskk-engine--convert-region (start end fn)
+    (let ((text (buffer-substring-no-properties start end)))
+      (goto-char start)
+      (delete-region start end)
+      (insert (funcall fn text))))
+  (defun japanese-hankaku-region (start end &optional _ascii-only)
+    (ddskk-engine--convert-region start end #'ddskk-engine--hankaku-string))
+  (defun japanese-zenkaku-region (start end &optional _katakana-only)
+    (ddskk-engine--convert-region start end #'ddskk-engine--zenkaku-string)))
+(provide 'japan-util)
+(unless (featurep 'skk-jisx0201)
+  (condition-case nil (load "vendor/ddskk/skk-jisx0201.el") (error nil)))
+(setq skk-use-jisx0201-input-method (featurep 'skk-jisx0201))
+
+;; DDSKK backslash code input.  Stock `skk-kcode' supplies the code parser;
+;; the client-local code UI replaces the actual command bound to the bare
+;; backslash rule leaf (`skk-input-by-code-or-menu', KEY 92).  This runs
+;; before the init file so a user definition still takes precedence.
+(unless (featurep 'skk-kcode)
+  ;; Mandatory packaged provider: a load failure must propagate.
+  (load "vendor/ddskk/skk-kcode.el"))
+(unless (featurep 'skk-kcode)
+  (error "ddskk-engine: skk-kcode provider did not load"))
+(load "engine/skk-code-input.el")
+(load "engine/skk-code-ui.el")
+(fset 'skk-input-by-code-or-menu (symbol-function 'ddskk-code-ui-begin))
+
+(ddskk-engine--load-init-file)
+
+;; Keys stock DDSKK binds in `skk-setup-j-mode-map-options', which this
+;; engine's rule-driven keymap never runs: TAB completes in the ▽ state
+;; (`skk-insert' dispatches it to `skk-comp'), C-q toggles JIS X0201.
+(define-key skk-j-mode-map "\t" #'skk-insert)
+(when skk-use-jisx0201-input-method
+  (define-key skk-j-mode-map "\C-q" #'skk-toggle-katakana))
+
+;; X (`skk-purge-from-jisyo') in the ▼ state: stock deletes the current
+;; candidate from the PERSONAL jisyo only (`skk-update-jisyo' with PURGE,
+;; here `ddskk-user-jisyo--update'), erases the ▼ text and ends henkan.  It
+;; first asks `yes-or-no-p'; an engine has no minibuffer, so the question is
+;; answered yes (the user pressed X deliberately).  System dictionaries are
+;; untouched, as in stock.
+(unless (fboundp 'ddskk-engine--vendor-purge-from-jisyo)
+  (defalias 'ddskk-engine--vendor-purge-from-jisyo (symbol-function 'skk-purge-from-jisyo)))
+(defun skk-purge-from-jisyo (&optional arg)
+  (let ((old-yes (symbol-function 'yes-or-no-p))
+        (old-y (symbol-function 'y-or-n-p)))
+    (fset 'yes-or-no-p (lambda (&rest _) t))
+    (fset 'y-or-n-p (lambda (&rest _) t))
+    (unwind-protect (ddskk-engine--vendor-purge-from-jisyo arg)
+      (fset 'yes-or-no-p old-yes)
+      (fset 'y-or-n-p old-y))))
 
 ;; Learning: DDSKK's own file-backed jisyo machinery is disabled (`skk-jisyo'
 ;; is nil -- see the comment above `skk-ime-session--initialize-native-

@@ -187,6 +187,21 @@ responsible for the point-min/point-max accessibility check."
           (aref before (1- pos))
         (aref (nelisp-buffer-after-gap b) (- pos lb 1)))))
 
+  (defconst skk-nelisp--char-type-regexp
+    (string ?\[ #x3000 ?- #x3007 #x2015 ?- #xFF5A ?\])
+    "DDSKK's `skk-what-char-type' bare class \"[　-〇―-ｚ]\".")
+
+  (defun skk-nelisp--fold-free-p (regexp tail)
+    "Non-nil if matching REGEXP at the start of TAIL needs no case folding.
+True only for the exact `skk-nelisp--char-type-regexp' class when the
+current character (first of TAIL) is JIS X 0201 half-width kana or
+punctuation, U+FF61..U+FF9F.  Those 63 chars have no case, so folding
+cannot change the result (verified against GNU Emacs); skipping it avoids
+a ~10s NeLisp reject.  Nothing else is affected."
+    (and (> (length tail) 0)
+         (<= #xFF61 (aref tail 0) #xFF9F)
+         (equal regexp skk-nelisp--char-type-regexp)))
+
   (defun looking-at (regexp)
     "Return non-nil when text at point matches REGEXP.
 Anchors REGEXP at point by matching against the buffer text from point
@@ -219,7 +234,14 @@ engine/ddskk-engine.el) no copy at all.  When the buffer IS narrowed
            (visible (- (nelisp-point-max b) (nelisp-point b)))
            (tail (if (= visible (length after))
                      after
-                   (substring after 0 visible))))
+                   (substring after 0 visible)))
+           ;; NeLisp's case-folded matcher takes ~10s to REJECT a char
+           ;; against DDSKK's \"[　-〇―-ｚ]\" (`skk-what-char-type'),
+           ;; stalling `skk-kakutei' on half-width kana.  Drop folding for
+           ;; that exact regexp + that uncased finite char domain only;
+           ;; every other call keeps the caller's `case-fold-search'.
+           (case-fold-search (and case-fold-search
+                                  (not (skk-nelisp--fold-free-p regexp tail)))))
       (eq 0 (string-match regexp tail))))
 
   (defun looking-back (regexp &optional limit _greedy)

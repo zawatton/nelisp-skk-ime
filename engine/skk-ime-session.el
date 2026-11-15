@@ -184,6 +184,8 @@ be semantically wrong rather than merely an arity mismatch:
   an unprefixed key press must pass nil so it keeps auto-detecting
   first-vs-continue from `last-command' (repeated presses cycle
   candidates instead of restarting the search every time).
+- `skk-toggle-katakana' takes a JIS X 0201 selector, not a count; an
+  unprefixed key press must pass the raw prefix nil, not 1.
 
 `skk-toggle-characters' has a mandatory but unused ARG parameter, so it is
 deliberately left out of this `cond': the default branch below already
@@ -193,6 +195,12 @@ calls it with 1, which is both arity-correct and semantically harmless."
    ((eq command 'skk-backward-and-set-henkan-point)
     (skk-backward-and-set-henkan-point nil))
    ((eq command 'skk-try-completion) (skk-try-completion nil))
+   ;; `skk-toggle-katakana' (Ctrl+Q in this engine's keymap) takes an
+   ;; optional ARG that is a JIS X 0201 selector, not a repeat count: a
+   ;; non-nil ARG reaches `skk-jisx0201-region' with the wrong arity.  Pass
+   ;; the raw interactive prefix of an unprefixed key press, i.e. nil (not
+   ;; an optional repeat argument).
+   ((eq command 'skk-toggle-katakana) (skk-toggle-katakana nil))
    (t
     ;; Most DDSKK insert commands take a numeric prefix argument; a few take
     ;; none.  Try the prefix form first and fall back on an arity error.
@@ -213,6 +221,39 @@ instead of kana."
   (skk-ime-session--with-buffer session
     (skk-ime-session--feed-key-in-buffer session key preserve-point)
     (unless omit-snapshot (skk-ime-session-snapshot session))))
+
+;; Rule-bound commands that only report something (the code of the char at
+;; point) and insert nothing, so Shift+4 must still insert "$" literally.
+(defconst skk-ime-session--literal-rule-commands
+  '(skk-display-code-for-char-at-point))
+
+(defun skk-ime-session--rule-command-p (key)
+  "Return non-nil when KEY is bound by a DDSKK kana rule to a real command.
+For example \"@\" runs `skk-today'.  Such a key must go through DDSKK
+instead of being inserted literally."
+  (let ((tree (and (fboundp 'ddskk-engine--rule-tree) (ddskk-engine--rule-tree)))
+        (node nil))
+    (dolist (child (and tree (skk-get-branch-list tree)))
+      (when (eq (car child) key) (setq node child)))
+    (let ((out (and node (skk-get-kana node))))
+      (and out (symbolp out) (fboundp out)
+           (not (memq out skk-ime-session--literal-rule-commands))))))
+
+(defun skk-ime-session--delete-previous-candidate-p ()
+  "Return non-nil when Backspace in the active (▼) state shows the previous candidate.
+Mirrors the first arm of stock `skk-delete-backward-char': with
+`skk-delete-implies-kakutei' nil, point at the end of the candidate
+text selects the previous candidate instead of deleting a character."
+  (and (eq skk-henkan-mode 'active)
+       (not skk-delete-implies-kakutei)
+       (integerp (if (markerp skk-henkan-end-point)
+                     (marker-position skk-henkan-end-point)
+                   skk-henkan-end-point))
+       (= (+ (if (markerp skk-henkan-end-point)
+                 (marker-position skk-henkan-end-point)
+               skk-henkan-end-point)
+             (length skk-henkan-okurigana))
+          (point))))
 
 (defun skk-ime-session--feed-key-in-buffer (session key preserve-point)
   "Dispatch KEY with SESSION's buffer already selected by the caller."
@@ -237,17 +278,23 @@ instead of kana."
        ;; The native okuri shadow retains Backspace in its replay history.
        ;; Replay the same control semantics, rather than inserting DEL.
        ((= key 127)
-        (if (not (equal skk-prefix ""))
-            (setq skk-prefix "" skk-current-rule-tree nil)
-          (when (> (point) (point-min))
-            (delete-region (1- (point)) (point)))))
+        (cond
+         ((not (equal skk-prefix ""))
+          (setq skk-prefix "" skk-current-rule-tree nil))
+         ((skk-ime-session--delete-previous-candidate-p)
+          (skk-previous-candidate))
+         ((> (point) (point-min))
+          (delete-region (1- (point)) (point)))))
        ((and (equal skk-prefix "")
                (not (and (fboundp 'skk-input-rules-prefix-p)
                          (skk-input-rules-prefix-p key)))
                (or (and (>= key ?0) (<= key ?9))
               ;; Symbols produced by Shift+digits on Japanese and US
-              ;; layouts. Treat them as literal text, not DDSKK commands.
-              (memq key '(33 34 35 36 37 38 39 40 41 42 64 94))))
+              ;; layouts, plus + _ | ~ which DDSKK's kana keymap also consumes
+              ;; without inserting anything. Treat them as literal text, not
+              ;; DDSKK commands.
+              (and (memq key '(33 34 35 36 37 38 39 40 41 42 43 64 94 95 124 126))
+                   (not (skk-ime-session--rule-command-p key)))))
           (progn
             ;; DDSKK's kana keymap consumes ASCII digits/Shift+digit symbols
             ;; without inserting them.  Finish a pending syllable/candidate,
@@ -259,6 +306,17 @@ instead of kana."
                   last-command-event key
                   this-command 'self-insert-command)
             (insert (string key))))
+       ;; x (skk-previous-candidate-keys) in the active (▼) state.  Stock
+       ;; DDSKK binds it in the active state via `skk-setup-j-mode-map-options', which this
+       ;; engine's rule-driven keymap never reaches; "x" would otherwise go
+       ;; to `skk-insert' and start a romaji prefix.
+       ((and (eq skk-henkan-mode 'active)
+             (equal skk-prefix "")
+             (member (string key) skk-previous-candidate-keys))
+        (setq last-command previous
+              last-command-event key
+              this-command 'skk-previous-candidate)
+        (skk-previous-candidate))
        (t (let* ((map (skk-ime-session--active-keymap))
                (command (and map (lookup-key map (string key)))))
           (unless (or (and (symbolp command) (fboundp command))
@@ -327,6 +385,8 @@ itself leaves it while that one request is still being processed."
        (cond
         ((not (equal skk-prefix ""))
          (setq skk-prefix "" skk-current-rule-tree nil))
+        ((skk-ime-session--delete-previous-candidate-p)
+         (skk-previous-candidate))
         ;; Mirror `skk-delete-backward-char': an empty reading in the
         ;; marker (▽) state ends henkan mode instead of deleting the marker
         ;; character alone, which would leave `skk-henkan-mode' on.
