@@ -1,0 +1,52 @@
+#+TITLE: Finish DDSKK repository and deployment follow-up
+
+* S1 Completion record and preservation
+
+** S1.1 The original 20-criterion completion record is committed with its live evidence intact
+cmd: test -s "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/framework-committed.txt" && git -C "$DDSKK_FOLLOWUP_ROOT/dev/nelisp-ime-backends-20261113" show "$(cat "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/framework-committed.txt"):tools/ai/ddskk-full-features-20261115-progress.org" | grep -q 's4-live-20261115.txt sha256=58012b0cdc02a10b2be6b1ad6f2da3a7ef6eb7e5e339f1d60aabb20acb0c143e'
+
+** S1.2 Existing user changes, stashes and accepted live artifacts remain unchanged
+#+NOTE: Original stash counts, protected completed feature record, original protected note, accepted live binary hashes and unchanged local main refs are checked. Local package main is 2a5a7f4; origin/main is f6c1f20, a distinct remote-tracking ref.
+cmd: grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/preservation.done"
+
+** S1.3 The committed completion record meters 100 percent against the original real evidence
+cmd: grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/completion-record-meter.done"
+
+* S2 Supported deployment and rollback
+
+** S2.1 Formal scripts pin the registered peer and retain one owned singleton across publication
+#+NOTE: Shared gate, production wrapper and private rollback CLI use one owned mutex. Actual private gate controls and restored-host CLI both passed; no production state was used.
+cmd: grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/formal-gate-controls.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/graceful-rollback-e2e.done"
+
+** S2.2 Failure and identity controls reject unsafe updates without killing external processes
+#+NOTE: The repaired permanent callback fixture passes51 checks and its stale-comparison mutation fails at9 intended assertions. Registered CTest execution also remains required; its bootstrap's null-argument regression must be green, not ignored.
+cmd: grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/deployment-fixture-controls.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/release-bundle-controls.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/registered-private-scripts.done"
+
+** S2.3 A private end-to-end deploy and rollback restores package, host, policy and application settings
+#+NOTE: Real private HKCU release creation/restoration has235 assertions; actual rollback CLI with owned fake hosts, real named pipes/mutex and restored readiness has111 assertions. The fake-host boundary tests orchestration, not the NeLisp/HP2 provider itself; its existing verification remains unchanged.
+cmd: grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/release-bundle-controls.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/graceful-rollback-e2e.done"
+
+* S3 Verification defects
+
+** S3.1 All six previously missed mutations are detected by the genuine ERT gate
+#+NOTE: Known-red checks remain failing commands until an actual successful run is recorded.
+cmd: test -f "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/mutation-six.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/mutation-six.done"
+
+** S3.2 The candidate-action and registration-navigation native tests build and pass
+cmd: test -f "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/native-units.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/native-units.done"
+
+** S3.3 The required integrated repository check completes with no failing group
+#+NOTE: tools/ai/nelisp-ai.sh check passed all 24 gates with exit 0 under the required resource wrapper.
+cmd: test -f "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/repository-check.done" && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/repository-check.done"
+
+* S4 Integration and publication
+
+** S4.1 The integrated IME branch contains both accepted feature branches and reviewed follow-up fixes
+#+NOTE: The ordinary harness passed 24 scenarios. A transient direct-activation timeout was followed by passing original-driver and merged-driver controls (24 scenarios each), plus the suffix and registration-cancel scenarios. Assertions and timeout limits were unchanged.
+cmd: git -C "$DDSKK_FOLLOWUP_ROOT/dev/nelisp-skk-ime-seam-20261113" merge-base --is-ancestor e7cb446 refs/heads/integration/ddskk-full-followup-20261115 && git -C "$DDSKK_FOLLOWUP_ROOT/dev/nelisp-skk-ime-seam-20261113" merge-base --is-ancestor ebd37a2 refs/heads/integration/ddskk-full-followup-20261115 && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/integrated-harness.done"
+
+** S4.2 The runtime branch contains the verified mutation fixes and completed feature record
+cmd: test -s "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/framework-committed.txt" && git -C "$DDSKK_FOLLOWUP_ROOT/dev/nelisp-ime-backends-20261113" merge-base --is-ancestor "$(cat "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/framework-committed.txt")" refs/heads/integration/ddskk-full-followup-20261115 && grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/repository-check.done"
+
+** S4.3 Both integrated branches are pushed and their remote revisions match the locally verified revisions
+cmd: grep -qx 'rc=0' "$DDSKK_FOLLOWUP_ROOT/target/ddskk-followup-20261115/remote-revisions.done"
