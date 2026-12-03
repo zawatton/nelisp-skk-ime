@@ -187,6 +187,11 @@ responsible for the point-min/point-max accessibility check."
           (aref before (1- pos))
         (aref (nelisp-buffer-after-gap b) (- pos lb 1)))))
 
+  (defvar skk-nelisp-compat--anchored-regexp-cache (make-hash-table :test 'equal)
+    "Map REGEXP string to its point-anchored form used by `looking-at'.
+Memoized so the identical string object is reused on every call; the
+runtime's compiled-regexp cache may be keyed by object identity.")
+
   (defun looking-at (regexp)
     "Return non-nil when text at point matches REGEXP.
 Anchors REGEXP at point by matching against the buffer text from point
@@ -213,14 +218,29 @@ compat layer's reachable callers ever produce: narrowing is only used by
 vendor/ddskk/maint and skk-tut.el, neither loaded by
 engine/ddskk-engine.el) no copy at all.  When the buffer IS narrowed
 \(`point-max' short of the unrestricted end), only the visible prefix of
-`after-gap' is sliced off, still never the whole buffer."
+`after-gap' is sliced off, still never the whole buffer.
+
+The match is anchored with a start-of-string assertion (wrapped in a shy group, so group
+numbering and match data are unchanged).  An unanchored `string-match'
+returns 0 iff a match at 0 exists (leftmost-match search), so anchoring
+does not change the result; it only removes the futile scan over the rest
+of the buffer text on a miss, which is pathological for multibyte
+character classes in the runtime's regexp engine."
     (let* ((b (nelisp-buffer--ambient nil))
            (after (nelisp-buffer-after-gap b))
            (visible (- (nelisp-point-max b) (nelisp-point b)))
            (tail (if (= visible (length after))
                      after
                    (substring after 0 visible))))
-      (eq 0 (string-match regexp tail))))
+      ;; Anchor at the start of TAIL; see the docstring for why this is
+      ;; semantically identical to the unanchored test.
+      ;; Bound the memo: callers may build REGEXP from input text.
+      (when (> (hash-table-count skk-nelisp-compat--anchored-regexp-cache) 256)
+        (clrhash skk-nelisp-compat--anchored-regexp-cache))
+      (let ((anchored (or (gethash regexp skk-nelisp-compat--anchored-regexp-cache)
+                          (puthash regexp (concat "\\`\\(?:" regexp "\\)")
+                                   skk-nelisp-compat--anchored-regexp-cache))))
+        (eq 0 (string-match anchored tail)))))
 
   (defun looking-back (regexp &optional limit _greedy)
     "Return non-nil when the text ending at point matches REGEXP.
