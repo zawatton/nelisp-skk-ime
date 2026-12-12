@@ -4011,6 +4011,17 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       scheduled = BeginProviderControl(ddskk::EngineControl::kCommit);
     else if (wparam == VK_ESCAPE && composing)
       scheduled = BeginProviderControl(ddskk::EngineControl::kCancel);
+    // Ctrl+G is DDSKK's stepwise keyboard-quit (▼ -> ▽ -> clear), the
+    // same kQuit every other path sends. Without this branch the chord
+    // fell through to event_codepoint(), which translates it to BEL
+    // (U+0007); Quail swallowed that as a no-op key, so the candidate
+    // popup never closed and Emacs never saw C-g either.
+    else if (ctrl_g && composing)
+      scheduled = BeginProviderControl(ddskk::EngineControl::kQuit);
+    // No other Ctrl chord is a Quail character: let the application
+    // (Emacs C-g, C-x, ...) receive it instead of a control codepoint.
+    else if (control_down)
+      scheduled = false;
     else if (last_engine_mode_ == L"candidate" &&
              (wparam == VK_UP || wparam == VK_LEFT))
       scheduled = BeginProviderControl(ddskk::EngineControl::kPrevious);
