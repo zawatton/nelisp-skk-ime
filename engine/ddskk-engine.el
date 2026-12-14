@@ -15,7 +15,15 @@
 ;; You should have received a copy of the GNU General Public License
 ;; along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-(load "../nelisp/src/nelisp-buffer.el")
+(defconst ddskk-engine-package-root
+  (file-name-directory (directory-file-name
+                        (file-name-directory (or load-file-name buffer-file-name)))))
+(load (let ((bundled (expand-file-name "runtime/nelisp-buffer.el" ddskk-engine-package-root))
+            (packaged (expand-file-name "../../../nelisp/src/nelisp-buffer.el" ddskk-engine-package-root)))
+        (cond ((getenv "NELISP_IME_BUFFER_SOURCE"))
+              ((file-exists-p bundled) bundled)
+              ((file-exists-p packaged) packaged)
+              (t "../nelisp/src/nelisp-buffer.el"))))
 (load "engine/skk-nelisp-compat.el")
 (provide 'skk)
 (load "vendor/ddskk/skk-vars.el")
@@ -30,7 +38,139 @@
 ;; after `skk-macs.el' has been loaded but before `skk.el' runs.
 (defun skk-char-to-unibyte-string (char) (string char))
 
+;; Defer `skk-tankan.el'.  It is 単漢字検索 -- looking a single kanji up by
+;; radical or stroke count -- and on this runtime it costs 3.5-4.0s to
+;; load, about 30% of the whole cold start, because
+;; `skk-tankan-name-radical-alist' (skk-tankan.el:1836) builds a ~640-entry
+;; alist through a multibyte `split-string' and a padded `format' per
+;; entry.  `skk.el' pulls the file in from its `eval-and-compile' require
+;; block and never touches a symbol from it; the engine host therefore paid
+;; the whole cost before it could answer its first keystroke, for a feature
+;; the first keystroke cannot reach.
+;;
+;; What makes deferring safe rather than merely faster: the one entry point
+;; that the DEFAULT `skk-search-prog-list' reaches, `skk-tankan-search', is
+;; a no-op unless the reading ends with `skk-tankan-search-key' (@) --
+;; see its own `when' at skk-tankan.el:1950.  So the stub below can decide
+;; whether the real thing is needed using only `skk-vars.el' data, which is
+;; already loaded, and an ordinary conversion never loads the file at all.
+;; The cost moves to the first ACTUAL 単漢字 lookup instead of every start.
+;;
+;; `autoload' is void on standalone NeLisp, so these are hand-written: each
+;; stub loads the file (which redefines it) and then re-dispatches.
+(defvar ddskk-engine--tankan-loaded nil)
+(defun ddskk-engine--load-tankan ()
+  (unless ddskk-engine--tankan-loaded
+    (setq ddskk-engine--tankan-loaded t)
+    (load "vendor/ddskk/skk-tankan.el")))
+(defun skk-tankan-search (func &rest args)
+  "Load `skk-tankan.el' on demand, then run the real `skk-tankan-search'.
+Answers nil without loading anything unless the reading actually asks for
+単漢字変換, which is the same condition the real function tests first."
+  (when (and (boundp 'skk-henkan-key)
+             (stringp skk-henkan-key)
+             (boundp 'skk-tankan-search-key)
+             (string-match (format "%s$"
+                                   (regexp-quote
+                                    (char-to-string skk-tankan-search-key)))
+                           skk-henkan-key))
+    (ddskk-engine--load-tankan)
+    (apply 'skk-tankan-search func args)))
+(defun skk-tankan (arg)
+  "Load `skk-tankan.el' on demand, then run the real `skk-tankan'."
+  (ddskk-engine--load-tankan)
+  (skk-tankan arg))
+(provide 'skk-tankan)
+
+;; Henkan points as plain positions, not markers.
+;;
+;; DDSKK keeps `skk-henkan-start-point' and friends in markers and then
+;; does ordinary arithmetic on them -- `skk-start-henkan' guards with
+;; `(< pos skk-henkan-start-point)'.  In GNU Emacs that is fine: `<' accepts
+;; a marker, which is what `number-or-marker-p' in its error message names.
+;; On standalone NeLisp a marker is an ordinary struct, so that comparison
+;; signalled `wrong-type-argument' and every conversion failed.
+;;
+;; The runtime now accepts markers in `1-', `max' and `min' (see
+;; `nelisp-marker-install-arithmetic', ../nelisp/src/nelisp-buffer.el), but
+;; deliberately NOT in `<': measured interleaved on this engine's own load,
+;; wrapping `<' costs 1.30-1.42x and wrapping the whole arithmetic family
+;; 2.8-3.6x, because this runtime charges a basic operation per call and
+;; those are the hottest primitives it has.
+;;
+;; So the marker is removed from the hot path instead of the check being
+;; added to it.  This runtime's markers do not adjust on insertion anyway
+;; (see the `set-marker' commentary in skk-nelisp-compat.el), so for these
+;; variables a marker carries nothing an integer does not -- and every
+;; henkan point is set through this one macro, so overriding it covers all
+;; of them at once rather than call site by call site.
+;;
+;; It must be redefined BEFORE `skk.el' is loaded: it is a macro, and
+;; `skk.el' expands it at load time.
+(defmacro skk-set-marker (marker position &optional _buffer)
+  "Set MARKER to POSITION as a plain position (NeLisp override)."
+  (list 'setq marker position))
+
+;; New runtimes load genuine bytecode for skk-macs.el.  Its prefix cleanup
+;; function has already expanded the vendor marker macro, before
+;; our numeric-position override above.  Give those functions a real marker
+;; at their boundary, then restore this engine's numeric representation.
+(defun ddskk-engine--call-with-kana-marker (function argument)
+  (when (numberp skk-kana-start-point)
+    (setq skk-kana-start-point (copy-marker skk-kana-start-point)))
+  (unwind-protect (funcall function argument)
+    (when (markerp skk-kana-start-point)
+      (setq skk-kana-start-point
+            (and (nelisp-marker-buffer skk-kana-start-point)
+                 (marker-position skk-kana-start-point))))))
+
+(unless (fboundp 'ddskk-engine--vendor-kana-cleanup)
+  (defalias 'ddskk-engine--vendor-kana-cleanup (symbol-function 'skk-kana-cleanup)))
+(defun skk-kana-cleanup (&optional force)
+  (ddskk-engine--call-with-kana-marker #'ddskk-engine--vendor-kana-cleanup force))
+
+;; This runtime's point markers do not adjust and its comparison operators
+;; reject markers. DDSKK's q command compares the saved point using >=.
+;; Use the same numeric-position policy as the henkan markers above.
+(defmacro skk-save-point (&rest body)
+  `(let ((skk-save-point (point)))
+     (unwind-protect (progn ,@body) (goto-char skk-save-point))))
+
+;; `marker-position' is then handed an integer by anything that still asks
+;; a henkan point for its position (`skk-emacs.el' does).  Answer it rather
+;; than signal: the value IS the position.
+(unless (fboundp 'nelisp-skk--native-marker-position)
+  (defalias 'nelisp-skk--native-marker-position (symbol-function 'marker-position))
+  (defun marker-position (m)
+    (if (numberp m) m (nelisp-skk--native-marker-position m))))
+
 (load "vendor/ddskk/skk.el")
+
+;; When DDSKK restores candidate zero, deleting the candidate moves its
+;; end marker to the start before the reading is inserted. Our numeric
+;; henkan positions above do not move. Emulate that one marker adjustment
+;; while running the original DDSKK command, or okuri precedes the reading
+;; ("▽くか" instead of "▽かく"). Keep stock conversion/quit logic intact.
+(defvar ddskk-engine--restoring-candidate nil)
+(unless (fboundp 'ddskk-engine--delete-region)
+  (defalias 'ddskk-engine--delete-region (symbol-function 'delete-region)))
+(defun delete-region (start end)
+  (let ((adjust (and ddskk-engine--restoring-candidate
+                     (numberp skk-henkan-end-point)
+                     (= start skk-henkan-start-point)
+                     (= end skk-henkan-end-point))))
+    (ddskk-engine--delete-region start end)
+    (when adjust (setq skk-henkan-end-point start))))
+(unless (fboundp 'ddskk-engine--previous-candidate)
+  (defalias 'ddskk-engine--previous-candidate
+    (symbol-function 'skk-previous-candidate)))
+(defun skk-previous-candidate (&optional arg)
+  (let ((ddskk-engine--restoring-candidate
+         (and (eq skk-henkan-mode 'active) (= skk-henkan-count 0))))
+    (ddskk-engine--previous-candidate arg)))
+
+(load "engine/skk-input-rules.el")
+(skk-input-rules-load)
 
 ;; `skk-okurigana-prefix' in DDSKK derives the romaji prefix of an
 ;; okurigana through Mule's JIS-octet API.  Both GNU Emacs in a UTF-8-only
@@ -127,13 +267,10 @@
 ;; simply falls through without inserting anything -- so this is a
 ;; sanctioned outcome of the existing call site, not a new branch.
 ;;
-;; `skk-exit-henkan-in-minibuff' (skk.el:1748-1751) and the nesting depth it
-;; reads at skk.el:1750 (`skk-henkan-in-minibuff-nest-level') exist only to
-;; track recursive minibuffer registration and can never matter here:
-;; `minibuffer-depth' is hard-wired to 0 in `skk-nelisp-compat.el' (this
-;; runtime never opens a minibuffer), and `add-hook' there is an
-;; unconditional no-op, so the `minibuffer-exit-hook' that would call
-;; `skk-exit-henkan-in-minibuff' (skk.el:5083-5089) is never installed.
+;; Registration inside the modal editor is resumed asynchronously. Capture
+;; its native state before DDSKK cleans up the nil result; serialization
+;; pushes that checkpoint as a new frame after the command has returned.
+;; The engine stack replaces DDSKK's recursive minibuffer depth and hooks.
 ;;
 ;; The one thing this skips that the real empty-string path performs is its
 ;; own buffer cleanup (flipping the already-inserted ▼ marker back to ▽ and
@@ -148,7 +285,13 @@
 ;; still run unconditionally and remove the marker.  This matches the
 ;; intended behaviour of treating the word as unregistered and confirming
 ;; the reading as-is.
-(defun skk-henkan-in-minibuff () nil)
+(defun skk-henkan-in-minibuff ()
+  (when (ddskk-engine--registration-active-p)
+    (setq ddskk-engine--registration-pending
+          (vector (skk-ime-session-snapshot ddskk-engine--session)
+                  (skk-ime-session-checkpoint ddskk-engine--session)
+                  skk-henkan-key)))
+  nil)
 
 (load "engine/skk-ime-session.el")
 (load "engine/skk-user-jisyo.el")
@@ -198,20 +341,53 @@
         skk-okuri-index-max -1 skk-exit-show-candidates nil
         skk-henkan-okurigana nil skk-current-search-prog-list nil)
   (unless skk-rule-tree
-    (setq skk-rule-tree
-          (skk-compile-rule-list skk-rom-kana-base-rule-list
-                                 skk-rom-kana-rule-list))))
+    (setq skk-rule-tree (ddskk-engine--rule-tree))))
+
+(defvar ddskk-engine--rule-tree-cache nil
+  "Pre-built romaji rule tree, loaded from `skk-rule-tree-cache.el'.")
+
+(defun ddskk-engine--rule-tree ()
+  "Return the compiled romaji rule tree, from the generated cache if valid.
+
+`skk-compile-rule-list' costs ~1.7-2.3s on this runtime and is the largest
+single item left on the path the TSF host's first keystroke has to walk.
+Its inputs are two constants, so `engine/gen-rule-tree.el' builds the tree
+once and writes it out as data: measured 1.738s to build against 0.008s to
+load, with the two trees `equal'.
+
+The cache carries `sxhash-equal' of both input lists and is used only when
+they still match -- `skk-rom-kana-rule-list' is a `defcustom', so the
+premise that the inputs are constant is a claim about a particular
+configuration, not about the program.  A cache whose inputs moved costs the time it was meant
+to save and nothing else; it never yields a tree that does not match the
+rules in force."
+  (or skk-input-rules--tree
+  (let ((cache-file (expand-file-name "engine/skk-rule-tree-cache.el")))
+    (when (and (null ddskk-engine--rule-tree-cache)
+               (file-exists-p cache-file))
+      (load cache-file))
+    (or (and ddskk-engine--rule-tree-cache
+             (equal (plist-get ddskk-engine--rule-tree-cache :base-hash)
+                    (sxhash-equal skk-rom-kana-base-rule-list))
+             (equal (plist-get ddskk-engine--rule-tree-cache :extra-hash)
+                    (sxhash-equal skk-rom-kana-rule-list))
+             (plist-get ddskk-engine--rule-tree-cache :tree))
+        (skk-compile-rule-list skk-rom-kana-base-rule-list
+                               skk-rom-kana-rule-list)))))
 
 (defvar ddskk-engine--session nil)
-(defvar ddskk-engine--registration-checkpoint nil)
-(defvar ddskk-engine--registration-reading "")
-(defvar ddskk-engine--registration-had-candidates nil)
-(defvar ddskk-engine--registration-editor (vector "" 0)
-  "Shared [TEXT CURSOR] state for the modal registration editor.")
+(defvar ddskk-engine--registration-stack nil
+  "Innermost-first [CHECKPOINT READING HAD-CANDIDATES EDITOR] frames.")
+(defvar ddskk-engine--registration-pending nil)
+(defvar ddskk-engine--registration-learning nil)
+(defconst ddskk-engine--registration-max-depth 8)
 (defvar ddskk-engine--sessions (make-hash-table :test 'equal)
   "Client-scoped DDSKK states used by SESSION-prefixed native requests.")
+(load "engine/session-v2.el")
+(load "engine/conversion-hot-path.el")
 (defvar ddskk-engine--active-session-id nil
   "Session whose native DDSKK globals are currently installed.")
+(defvar ddskk-engine--active-session-prefix nil)
 (defvar native-ime-engine-id "ddskk")
 
 (defvar ddskk-engine--debug-errors (getenv "DDSKK_ENGINE_DEBUG")
@@ -269,14 +445,28 @@ harness can see what actually failed.")
   (when (skk-ime-session-live-p ddskk-engine--session)
     (skk-ime-session-destroy ddskk-engine--session))
   (setq ddskk-engine--session nil
-        ddskk-engine--registration-checkpoint nil
-        ddskk-engine--registration-reading ""
-        ddskk-engine--registration-had-candidates nil))
+        ddskk-engine--registration-stack nil
+        ddskk-engine--registration-pending nil))
 
 (defconst ddskk-engine--hex-digits "0123456789abcdef"
   "Lowercase nibble table for `ddskk-engine--hex'.")
 
+(defvar ddskk-engine--hex-cache (make-hash-table :test 'equal)
+  "Bounded content cache for immutable scalar-hex wire encodings.")
+
 (defun ddskk-engine--hex (string)
+  "Encode STRING, reusing an encoding only for identical current content.
+Copy keys because callers may later edit their input strings. The cache
+contains no dictionary results and cannot hide a host dictionary update."
+  (if (= (length string) 0) "-"
+    (or (gethash string ddskk-engine--hex-cache)
+        (let ((encoded (ddskk-engine--hex-uncached string)))
+          (when (>= (hash-table-count ddskk-engine--hex-cache) 512)
+            (clrhash ddskk-engine--hex-cache))
+          (puthash (copy-sequence string) encoded ddskk-engine--hex-cache)
+          encoded))))
+
+(defun ddskk-engine--hex-uncached (string)
   "Return STRING as fixed-width 6-digit lowercase scalar hex, or \"-\".
 The wire format is unchanged; only the encoding cost is.  The previous
 implementation grew a result string with `concat' (quadratic) and called
@@ -343,7 +533,8 @@ from entering the line protocol."
 
 (defun ddskk-engine--decode-codepoints (encoded)
   "Decode comma-separated decimal Unicode scalars in ENCODED, or nil."
-  (when (and (stringp encoded) (> (length encoded) 0))
+  (when (and (stringp encoded) (> (length encoded) 0)
+             (/= (aref encoded (1- (length encoded))) ?,))
     (let ((start 0) (out "") (valid t) end)
       (while (and valid (< start (length encoded)))
         (setq end (or (string-match "," encoded start) (length encoded)))
@@ -363,7 +554,20 @@ from entering the line protocol."
         (setq start (1+ end)))
       (and valid out))))
 
-(defun ddskk-engine--raw-state-line (state)
+(defvar ddskk-engine--utf8-wire nil)
+
+(defun ddskk-engine--request-keys (line offset)
+  "Decode legacy decimal keys, or negotiated UTF-8 keys already in LINE."
+  (if (and ddskk-engine--utf8-wire
+           (equal (substring line (- offset 5) offset) "UTF8 "))
+      (substring line offset)
+    (ddskk-engine--decode-codepoints (substring line offset))))
+
+(defun ddskk-engine--utf8-field (text)
+  "Frame TEXT by Unicode scalar count without walking its characters."
+  (concat (number-to-string (length text)) ":" text))
+
+(defun ddskk-engine--raw-state-line (state &optional registration-reading)
   "Return the wire STATE line for STATE.
 
 Assembled with `concat' rather than one `format'.  Measured on this
@@ -373,13 +577,27 @@ directives costs 23.5 ms per call, while the whole `concat' below costs
 keystroke, so that difference is most of the per-key budget: the common
 short-state line went from 28.7 ms to 9.8 ms.
 
-The emitted bytes are unchanged.  Every numeric field here is an
+Legacy STATE bytes are unchanged; negotiated STATE2 fields carry raw
+UTF-8 for the host to translate back to the DLL-facing STATE format.
+Every numeric field here is an
 integer -- `skk-ime-session-snapshot' derives them from `point',
 `marker-position' and `skk-henkan-count' -- so `number-to-string' and
 %d agree; `%s' on a string and on `symbol-name' output is likewise the
 identity.  `:candidates' is read once instead of twice."
   (let ((candidates (plist-get state :candidates)))
-    (concat "STATE "
+    (if ddskk-engine--utf8-wire
+        (concat "STATE2 " (symbol-name (plist-get state :mode)) " "
+                (number-to-string (plist-get state :cursor)) " "
+                (number-to-string (or (plist-get state :composition-start) -1)) " "
+                (number-to-string (or (plist-get state :candidate-index) -1)) " "
+                (number-to-string (length candidates)) " "
+                (if registration-reading "1" "0") "\n"
+                (ddskk-engine--utf8-field (plist-get state :text))
+                (ddskk-engine--utf8-field (plist-get state :pending-romaji))
+                (mapconcat #'ddskk-engine--utf8-field candidates "")
+                (if registration-reading
+                    (ddskk-engine--utf8-field registration-reading) ""))
+      (concat "STATE "
             (symbol-name (plist-get state :mode)) " "
             (number-to-string (plist-get state :cursor)) " "
             (number-to-string (or (plist-get state :composition-start) -1)) " "
@@ -388,7 +606,9 @@ identity.  `:candidates' is read once instead of twice."
             (number-to-string (or (plist-get state :candidate-index) -1)) " "
             (if candidates
                 (mapconcat #'ddskk-engine--hex candidates ",")
-              "-"))))
+              "-")
+            (if registration-reading
+                (concat " " (ddskk-engine--hex registration-reading)) "")))))
 
 ;; CorvusSKK keeps dictionary registration inside the TIP rather than
 ;; focusing an ordinary edit control.  Mirror that architecture with a
@@ -396,10 +616,15 @@ identity.  `:candidates' is read once instead of twice."
 ;; input and nested conversion, and is restored before confirm/cancel.  This
 ;; is also compatible with NeLisp's current process-wide buffer-local table.
 (defun ddskk-engine--registration-active-p ()
-  (and ddskk-engine--registration-checkpoint t))
+  (and ddskk-engine--registration-stack t))
 
 (defun ddskk-engine--registration-state-line ()
   "Return the nine-field STATE extension used only during registration."
+  (when ddskk-engine--registration-pending
+    (let ((pending ddskk-engine--registration-pending))
+      (setq ddskk-engine--registration-pending nil)
+      (ddskk-engine--begin-registration
+       (aref pending 0) (aref pending 1) (aref pending 2))))
   (let ((state (skk-ime-session-snapshot ddskk-engine--session)))
     ;; Keep the flush on the mandatory serialization path.  NeLisp's `if'
     ;; evaluator only retains one else expression on the KEY dispatch form,
@@ -408,9 +633,9 @@ identity.  `:candidates' is read once instead of twice."
     (setq state (skk-ime-session-snapshot ddskk-engine--session))
     (let* (
          (wire-state (copy-sequence state))
-         (cursor (aref ddskk-engine--registration-editor 1))
+         (cursor (aref (aref (car ddskk-engine--registration-stack) 3) 1))
          (session-text (plist-get state :text))
-         (editor-text (aref ddskk-engine--registration-editor 0))
+         (editor-text (aref (aref (car ddskk-engine--registration-stack) 3) 0))
          (before (substring editor-text 0 cursor))
          (after (substring editor-text cursor))
          (start (plist-get state :composition-start)))
@@ -423,15 +648,15 @@ identity.  `:candidates' is read once instead of twice."
     (when start
       (setq wire-state
             (plist-put wire-state :composition-start (+ cursor start))))
-      (concat (ddskk-engine--raw-state-line wire-state) " "
-              (ddskk-engine--hex ddskk-engine--registration-reading)))))
+      (ddskk-engine--raw-state-line wire-state
+                                    (aref (car ddskk-engine--registration-stack) 1)))))
 
 (defun ddskk-engine--registration-flush (state)
   "Move finalized DDSKK text in STATE into the registration editor."
   (when (and (not (ddskk-engine--registration-composing-p state))
              (> (length (plist-get state :text)) 0))
-    (let* ((cursor (aref ddskk-engine--registration-editor 1))
-           (editor-text (aref ddskk-engine--registration-editor 0))
+    (let* ((cursor (aref (aref (car ddskk-engine--registration-stack) 3) 1))
+           (editor-text (aref (aref (car ddskk-engine--registration-stack) 3) 0))
            (text (plist-get state :text))
            (new-text
             (concat (substring editor-text 0 cursor)
@@ -448,54 +673,102 @@ identity.  `:candidates' is read once instead of twice."
               skk-henkan-start-point nil skk-henkan-end-point nil
               skk-henkan-key nil skk-henkan-list nil skk-henkan-count -1)
         (setf (skk-ime-session-last-command ddskk-engine--session) nil))
-      (aset ddskk-engine--registration-editor 0 new-text)
-      (aset ddskk-engine--registration-editor 1 new-cursor))))
+      (aset (aref (car ddskk-engine--registration-stack) 3) 0 new-text)
+      (aset (aref (car ddskk-engine--registration-stack) 3) 1 new-cursor))))
 
 (defun ddskk-engine--begin-registration (main-state &optional checkpoint reading-override)
-  (unless (ddskk-engine--registration-active-p)
-    (setq ddskk-engine--registration-checkpoint
-          (or checkpoint
-              (skk-ime-session-checkpoint ddskk-engine--session)))
-    (let* ((native-state
-            (plist-get ddskk-engine--registration-checkpoint :native-state))
-           (reading (cdr (assq 'skk-henkan-key native-state)))
-           (candidates (cdr (assq 'skk-henkan-list native-state))))
-      (setq ddskk-engine--registration-reading
-            (if (stringp reading) reading "")
-            ddskk-engine--registration-had-candidates
-            (and (listp candidates) (> (length candidates) 0))))
-    ;; A zero-result first conversion has already let DDSKK clean up its
-    ;; marker before returning. Its checkpoint therefore has no
-    ;; `skk-henkan-key'; retain the reading captured by the caller instead.
-    (when (and (stringp reading-override) (> (length reading-override) 0))
-      (setq ddskk-engine--registration-reading reading-override))
-    (aset ddskk-engine--registration-editor 0 "")
-    (aset ddskk-engine--registration-editor 1 0)
-    (skk-ime-session-reset ddskk-engine--session))
-  (ddskk-engine--registration-state-line))
+  (let* ((saved (or checkpoint
+                    (skk-ime-session-checkpoint ddskk-engine--session)))
+         (native-state (plist-get saved :native-state))
+         (reading (cdr (assq 'skk-henkan-key native-state)))
+         (candidates (cdr (assq 'skk-henkan-list native-state))))
+    (push (vector saved
+                  (if (and (stringp reading-override)
+                           (> (length reading-override) 0))
+                      reading-override (if (stringp reading) reading ""))
+                  (and (listp candidates) (> (length candidates) 0))
+                  (vector "" 0))
+          ddskk-engine--registration-stack)
+    (if (> (length ddskk-engine--registration-stack)
+           ddskk-engine--registration-max-depth)
+        (ddskk-engine--cancel-registration)
+      (progn
+        (skk-ime-session-reset ddskk-engine--session)
+        (ddskk-engine--registration-state-line)))))
 
-(defun ddskk-engine--convert-or-register ()
+(defun ddskk-engine--phase (name)
+  "Emit a phase boundary for host wall-clock timing, never runtime clocks."
+  (when (getenv "DDSKK_PHASE_TRACE")
+    (nelisp--write-stdout-bytes (concat "PHASE " name "\n"))))
+
+(defun ddskk-engine--romaji-walk (node)
+  "Flatten a compiled NODE into wire records without local functions."
+  (let* ((key (nth 1 node)) (carry (nth 2 node)) (output (nth 3 node))
+         (action (and (symbolp output) output)) records)
+    (when output
+      (when (eq output 'skk-auto-kutouten)
+        (setq last-command-event (aref key (1- (length key))))
+        (setq output (skk-auto-kutouten nil) action nil))
+      (push (mapconcat #'ddskk-engine--hex
+                       (list key (or carry "")
+                             (cond ((stringp output) output)
+                                   ((consp output) (cdr output)) (t ""))
+                             (cond ((stringp output) output)
+                                   ((consp output) (car output)) (t ""))
+                             (if action (symbol-name action) "")) ":") records))
+    (dolist (child (nth 4 node))
+      (setq records (append records (ddskk-engine--romaji-walk child))))
+    records))
+
+(defun ddskk-engine--romaji-rules ()
+  "Export the effective compiled tree, including command leaves, as RULES 1.
+Fields are scalar hex: key, carry, hiragana, katakana, command.  Command
+leaves remain engine-owned; punctuation is resolved in the current buffer."
+  (let ((last-command-event (if (boundp 'last-command-event)
+                                last-command-event nil)))
+    (skk-ime-session--with-buffer ddskk-engine--session
+      (skk-input-rules-export (ddskk-engine--rule-tree)))))
+
+(defun ddskk-engine--convert-or-register (&optional before-state prepared-checkpoint)
   "Convert once, preserving a zero-result reading for native registration."
-  (let* ((before (skk-ime-session-snapshot ddskk-engine--session))
-         (checkpoint (skk-ime-session-checkpoint ddskk-engine--session))
+  (let* ((before (or before-state
+                     (skk-ime-session-snapshot ddskk-engine--session)))
+         (checkpoint (or prepared-checkpoint (progn
+                       (ddskk-engine--phase "checkpoint-begin")
+                       (prog1 (skk-ime-session-checkpoint ddskk-engine--session)
+                         (ddskk-engine--phase "checkpoint-end")))))
          (start (plist-get before :composition-start))
          (text (plist-get before :text))
          (reading (if (and (numberp start) (>= start 0)
                            (stringp text) (<= start (length text)))
                       (substring text start)
                     ""))
-         (state (skk-ime-session-control ddskk-engine--session 'convert)))
+         (state
+          (condition-case err
+              (progn
+                (ddskk-engine--phase "convert-begin")
+                (prog1 (skk-ime-session-control ddskk-engine--session 'convert)
+                  (ddskk-engine--phase "convert-end")))
+            (error
+             ;; A drained oversized provider frame is a failed lookup,
+             ;; not candidate exhaustion or a new registration request.
+             (when (equal err '(error "DDSKK provider reply exceeds byte limit"))
+               (skk-ime-session-restore ddskk-engine--session checkpoint))
+             (signal (car err) (cdr err))))))
+    (setq ddskk-engine--prepared-state state)
     ;; Current DDSKK cleans a missing first conversion back to an empty
     ;; hiragana state after the noninteractive minibuffer stub returns nil.
     ;; Older builds left a candidate state with an empty list, which
     ;; `ddskk-engine--state-line' already detects. Cover both behaviours.
-    (if (and (eq (plist-get before :mode) 'preedit)
+    (if ddskk-engine--registration-pending
+        (ddskk-engine--registration-state-line)
+      (if (and (eq (plist-get before :mode) 'preedit)
              (> (length reading) 0)
              (eq (plist-get state :mode) 'hiragana)
              (= (length (plist-get state :text)) 0)
              (= (length (plist-get state :pending-romaji)) 0))
         (ddskk-engine--begin-registration before checkpoint reading)
-      (ddskk-engine--state-line state))))
+      (ddskk-engine--state-line state)))))
 
 (defun ddskk-engine--candidates-exhausted-p (state)
   "Return non-nil when STATE has moved beyond its final candidate.
@@ -524,49 +797,68 @@ misses exhaustion after one or more real candidates."
       (> (length (plist-get state :pending-romaji)) 0)))
 
 (defun ddskk-engine--end-registration ()
-  (setq ddskk-engine--registration-checkpoint nil
-        ddskk-engine--registration-reading "")
-  (aset ddskk-engine--registration-editor 0 "")
-  (aset ddskk-engine--registration-editor 1 0))
+  (setq ddskk-engine--registration-stack nil
+        ddskk-engine--registration-pending nil))
+
+(defun ddskk-engine--registration-return-state (state)
+  (if (ddskk-engine--registration-active-p)
+      (ddskk-engine--registration-state-line)
+    (ddskk-engine--raw-state-line state)))
 
 (defun ddskk-engine--cancel-registration ()
-  (let ((checkpoint ddskk-engine--registration-checkpoint))
-    (ddskk-engine--end-registration)
+  (let* ((frame (pop ddskk-engine--registration-stack))
+         (checkpoint (aref frame 0))
+         (had-candidates (aref frame 2)))
     (skk-ime-session-restore ddskk-engine--session checkpoint)
-    (setq ddskk-engine--registration-had-candidates nil)
-    ;; The exhausted conversion is restored as ▼READING.  Calling DDSKK's
-    ;; normal `skk-henkan-inactivate' here duplicates READING on NeLisp
-    ;; because its restored markers are static copies.  CorvusSKK restores
-    ;; the pre-registration reading, so perform the equivalent ▼ -> ▽ state
-    ;; transition directly and leave the reading editable.
-    (with-current-buffer (skk-ime-session-buffer ddskk-engine--session)
-      (let* ((marker-pos (and (markerp skk-henkan-start-point)
-                              (marker-position skk-henkan-start-point)))
-             (marker-char-pos
-              (max (point-min) (1- (or marker-pos (1+ (point-min)))))))
-        (delete-region marker-char-pos (1+ marker-char-pos))
-        (goto-char marker-char-pos)
-        (insert "▽")
-        (setq skk-henkan-mode 'on skk-henkan-count -1
-              skk-henkan-list nil skk-current-search-prog-list nil)
-        (set-marker skk-henkan-start-point (1+ marker-char-pos))
-        (goto-char (point-max))))
-    (ddskk-engine--raw-state-line
-     (skk-ime-session-snapshot ddskk-engine--session))))
+    (if had-candidates
+        ;; Stock cancellation of an exhausted prompt selects the previous
+        ;; candidate, rather than turning the candidate word into a reading.
+        (ddskk-engine--registration-return-state
+         (skk-ime-session-control ddskk-engine--session 'previous))
+      (progn
+        ;; A miss restores the reading. Keep the native marker-safe transition:
+        ;; full DDSKK inactivation duplicates text with NeLisp's static markers.
+        (with-current-buffer (skk-ime-session-buffer ddskk-engine--session)
+          (let* ((marker-pos (and (or (numberp skk-henkan-start-point)
+                                     (markerp skk-henkan-start-point))
+                                  (marker-position skk-henkan-start-point)))
+                 (marker-char-pos
+                  (max (point-min) (1- (or marker-pos (1+ (point-min)))))))
+            (delete-region marker-char-pos (1+ marker-char-pos))
+            (goto-char marker-char-pos)
+            (insert "▽")
+            (setq skk-henkan-mode 'on skk-henkan-count -1
+                  skk-henkan-list nil skk-current-search-prog-list nil)
+            (skk-set-marker skk-henkan-start-point (1+ marker-char-pos))
+            (goto-char (point-max))))
+        (ddskk-engine--registration-return-state
+         (skk-ime-session-snapshot ddskk-engine--session))))))
 
 (defun ddskk-engine--finish-registration (word)
-  (let ((checkpoint ddskk-engine--registration-checkpoint))
-    (ddskk-engine--end-registration)
-    (skk-ime-session-restore ddskk-engine--session checkpoint))
-  (setq ddskk-engine--registration-had-candidates nil)
-  (ddskk-engine--raw-state-line
-   (skk-ime-session-control ddskk-engine--session
-                            'register-and-commit word)))
+  (let* ((frame (pop ddskk-engine--registration-stack))
+         (checkpoint (aref frame 0))
+         (okuri (cdr (assq 'skk-henkan-okurigana
+                           (plist-get checkpoint :native-state)))))
+    (skk-ime-session-restore ddskk-engine--session checkpoint)
+    (let ((state (skk-ime-session-control ddskk-engine--session
+                                           'register-and-commit word)))
+      (setq ddskk-engine--registration-learning
+            (concat "REGISTRATION-LEARNED " (ddskk-engine--hex word) " "
+                    (ddskk-engine--hex (if (stringp okuri) okuri ""))
+                    " -1 - " (ddskk-engine--hex (aref frame 1))))
+      (if (ddskk-engine--registration-active-p)
+          (progn
+            (when (and (stringp okuri) (> (length okuri) 0))
+              (with-current-buffer (skk-ime-session-buffer ddskk-engine--session)
+                (goto-char (point-max))
+                (insert okuri)))
+            (ddskk-engine--registration-state-line))
+        (ddskk-engine--raw-state-line state)))))
 
 (defun ddskk-engine--registration-edit (control)
   "Edit the idle registration buffer at its own cursor."
-  (let ((cursor (aref ddskk-engine--registration-editor 1))
-        (text (aref ddskk-engine--registration-editor 0)))
+  (let ((cursor (aref (aref (car ddskk-engine--registration-stack) 3) 1))
+        (text (aref (aref (car ddskk-engine--registration-stack) 3) 0)))
     (pcase control
       ('backspace
        (when (> cursor 0)
@@ -585,14 +877,21 @@ misses exhaustion after one or more real candidates."
        (setq text (concat (substring text 0 cursor) " "
                           (substring text cursor))
              cursor (1+ cursor))))
-    (aset ddskk-engine--registration-editor 0 text)
-    (aset ddskk-engine--registration-editor 1 cursor)
+    (aset (aref (car ddskk-engine--registration-stack) 3) 0 text)
+    (aset (aref (car ddskk-engine--registration-stack) 3) 1 cursor)
     (skk-ime-session-snapshot ddskk-engine--session)))
 
 (defun ddskk-engine--registration-request-p (line)
   (or (string-match "\\`KEY " line)
       (string-match "\\`CONTROL " line)
       (string-match "\\`REGISTER " line)))
+
+(defun ddskk-engine--registration-feed-key (key)
+  (if (= key 32)
+      (ddskk-engine--dispatch-registration "CONTROL CONVERT")
+    (progn
+      (skk-ime-session-feed-key ddskk-engine--session key)
+      (ddskk-engine--registration-state-line))))
 
 (defun ddskk-engine--dispatch-registration (line)
   "Handle one protocol LINE while the registration sub-session is active."
@@ -609,38 +908,38 @@ misses exhaustion after one or more real candidates."
           (let ((codepoint (string-to-number (match-string 1 line))))
             (if (or (< codepoint 0) (> codepoint 1114111))
                 "ERR CODEPOINT"
-              (skk-ime-session-feed-key
-               ddskk-engine--session codepoint)
-              (ddskk-engine--registration-flush
-               (skk-ime-session-snapshot ddskk-engine--session))
-              (ddskk-engine--registration-state-line))))
+              (ddskk-engine--registration-feed-key codepoint))))
          ((and (> (length line) 18)
-               (equal (substring line 0 18) "CONTROL FEED-KEYS "))
-          (let ((keys (ddskk-engine--decode-codepoints (substring line 18))))
+               (or (equal (substring line 0 18) "CONTROL FEED-KEYS ")
+                   (and ddskk-engine--utf8-wire
+                        (equal (substring line 0 18) "CONTROL FEED-UTF8 "))))
+          (let ((keys (ddskk-engine--request-keys line 18)))
             (if (not keys)
                 "ERR FEED-KEYS"
-              (skk-ime-session-feed-string ddskk-engine--session keys)
-              (ddskk-engine--registration-flush
-               (skk-ime-session-snapshot ddskk-engine--session))
-              (ddskk-engine--registration-state-line))))
+              (progn
+                (dolist (key (string-to-list keys))
+                  (ddskk-engine--registration-feed-key key))
+                (ddskk-engine--registration-state-line)))))
          ((equal line "CONTROL COMMIT")
+          ;; Stock exit-minibuffer confirms the inner conversion and exits
+          ;; on the same RET (the default skk-egg-like-newline is nil).
+          (when (ddskk-engine--registration-composing-p state)
+            (skk-ime-session-control ddskk-engine--session 'commit))
+          (ddskk-engine--registration-flush
+           (skk-ime-session-snapshot ddskk-engine--session))
+          (let ((word (aref (aref (car ddskk-engine--registration-stack) 3) 0)))
+            (if (or (= (length word) 0)
+                    (string-match "\\`[ \\t\\r\\n]+\\'" word))
+                (ddskk-engine--cancel-registration)
+              (ddskk-engine--finish-registration word))))
+         ((or (equal line "CONTROL QUIT") (equal line "CONTROL CANCEL"))
+          ;; Like DDSKK's abort-recursive-edit advice: unwind the nested
+          ;; candidate/reading/prefix before leaving the registration editor.
           (if (ddskk-engine--registration-composing-p state)
               (progn
-                (skk-ime-session-control
-                  ddskk-engine--session 'commit)
-                (ddskk-engine--registration-flush
-                 (skk-ime-session-snapshot ddskk-engine--session))
+                (skk-ime-session-control ddskk-engine--session 'quit)
                 (ddskk-engine--registration-state-line))
-            (let ((word (aref ddskk-engine--registration-editor 0)))
-              (if (or (= (length word) 0)
-                      (string-match "\\`[ \\t\\r\\n]+\\'" word))
-                  (ddskk-engine--cancel-registration)
-                (ddskk-engine--finish-registration word)))))
-         ((or (equal line "CONTROL QUIT") (equal line "CONTROL CANCEL"))
-          ;; CorvusSKK treats Ctrl+G/Escape as cancellation of the whole
-          ;; registration editor.  Do not consume the first press merely to
-          ;; clear a pending romaji or nested conversion.
-          (ddskk-engine--cancel-registration))
+            (ddskk-engine--cancel-registration)))
          ((equal line "CONTROL BACKSPACE")
           (if (ddskk-engine--registration-composing-p state)
               (skk-ime-session-control
@@ -649,10 +948,10 @@ misses exhaustion after one or more real candidates."
           (ddskk-engine--registration-state-line))
          ((equal line "CONTROL CONVERT")
           (if (ddskk-engine--registration-composing-p state)
-              (skk-ime-session-control
-               ddskk-engine--session 'convert)
-            (ddskk-engine--registration-edit 'space))
-          (ddskk-engine--registration-state-line))
+              (ddskk-engine--convert-or-register state)
+            (progn
+              (ddskk-engine--registration-edit 'space)
+              (ddskk-engine--registration-state-line))))
          ((equal line "CONTROL PREVIOUS")
           (when (ddskk-engine--registration-composing-p state)
             (skk-ime-session-control
@@ -744,13 +1043,116 @@ The data carries the missing symbol name for `void-variable' /
         (ddskk-engine--sanitize-protocol-line parts))
     token))
 
+(defun ddskk-engine--select-candidate (line)
+  "Apply a bounded candidate selection through genuine DDSKK controls.
+Validate the complete request before mutation. Intermediate controls use
+the normal vendor state machine but publish only the final state. Restore
+the checkpoint if navigation fails, before any commit has been attempted."
+  (let* ((fields (split-string line " " t))
+         (token (nth 1 fields))
+         (action (nth 2 fields))
+         (target (and token (string-to-number token)))
+         (state (skk-ime-session-snapshot ddskk-engine--session))
+         (index (plist-get state :candidate-index)))
+    (if (or (/= (length fields) 3)
+            (not (member action '("SELECT" "COMMIT")))
+            (not token) (not (equal token (number-to-string target)))
+            (< target 0) (> target 255)
+            (ddskk-engine--registration-active-p)
+            (not (eq (plist-get state :mode) 'candidate))
+            (not (numberp index)) (< index 0) (> index 255)
+            (>= target (length (plist-get state :candidates))))
+        "ERR SELECT-CANDIDATE"
+      (let ((checkpoint (skk-ime-session-checkpoint ddskk-engine--session))
+            (steps 0) (committing nil))
+        (condition-case err
+            (progn
+              (while (and (/= index target) (< steps 255))
+                ;; Keep every genuine vendor transition, but do not copy the
+                ;; entire candidate list at each step of a distant selection.
+                (skk-ime-session-control ddskk-engine--session
+                                         (if (< index target) 'convert 'previous)
+                                         nil t)
+                (skk-ime-session--with-buffer ddskk-engine--session
+                  (setq index skk-henkan-count steps (1+ steps))
+                  (unless (and (eq skk-henkan-mode 'active)
+                               (numberp index) (>= index 0))
+                    (error "Candidate navigation left candidate state"))))
+              (unless (= index target) (error "Candidate navigation bound"))
+              (if (equal action "COMMIT")
+                  (setq committing t
+                        state (skk-ime-session-control ddskk-engine--session 'commit))
+                (when (> steps 0)
+                  (setq state (skk-ime-session-snapshot ddskk-engine--session))))
+              (prog1 (ddskk-engine--state-line state)
+                (ddskk-engine--maybe-truncate-session)))
+          (error
+           (unless committing
+             (skk-ime-session-restore ddskk-engine--session checkpoint))
+           (ddskk-engine--error-token "ERR SELECT-CANDIDATE" err)))))))
+
 (defun ddskk-engine--dispatch-line-1 (line)
   (ddskk-engine-start)
   (cond
    ((and (ddskk-engine--registration-active-p)
          (ddskk-engine--registration-request-p line))
     (ddskk-engine--dispatch-registration line))
+   ((and (> (length line) 21)
+         (or (equal (substring line 0 21) "CONTROL CONVERT-KEYS ")
+             (and ddskk-engine--utf8-wire
+                  (equal (substring line 0 21) "CONTROL CONVERT-UTF8 "))))
+    ;; Native real-time input keeps ordinary romaji off the NeLisp critical
+    ;; path.  At the conversion barrier replay the exact DDSKK key sequence
+    ;; into a clean session and start conversion atomically, so no other
+    ;; client can observe or interleave the intermediate states.
+    ;; Do not use `string-match' here.  The standalone NeLisp regexp shim
+    ;; does not implement Emacs' \\`/\\' anchors and silently failed to
+    ;; recognize this otherwise-valid request in the real stdio runner.
+    (let ((keys (ddskk-engine--request-keys line 21)))
+      (if (not keys) "ERR CONVERT-KEYS"
+        (condition-case err
+            (progn
+              (ddskk-engine--phase "replay-begin")
+              (skk-ime-session-reset ddskk-engine--session t)
+              (let ((state (skk-ime-session-feed-string
+                            ddskk-engine--session keys)))
+                (ddskk-engine--phase "replay-end")
+                ;; Okuri-ari conversion starts automatically when its final
+                ;; kana resolves.  A second CONVERT here advances past that
+                ;; fresh candidate (and a one-candidate entry immediately
+                ;; exhausts into registration).  Preserve the automatic
+                ;; result; only an ordinary ▽ reading needs explicit convert.
+                (if (memq (plist-get state :mode) '(candidate registration))
+                    (ddskk-engine--state-line state)
+                  (ddskk-engine--convert-or-register state))))
+          (error (ddskk-engine--error-token "ERR CONVERT-KEYS" err))))))
+   ((and (>= (length line) 17)
+         (equal (substring line 0 17) "SELECT-CANDIDATE "))
+    (ddskk-engine--select-candidate line))
     ((equal line "HELLO 1") "OK 1")
+   ((equal line "ROMAJI RULES 1") (ddskk-engine--romaji-rules))
+   ((and (> (length line) 22)
+         (or (equal (substring line 0 22) "CONTROL REGISTER-KEYS ")
+             (equal (substring line 0 22) "CONTROL REGISTER-UTF8 ")))
+    (let ((keys (ddskk-engine--request-keys line 22)))
+      (if (not keys) "ERR REGISTER-KEYS"
+        (skk-ime-session-reset ddskk-engine--session t)
+        (ddskk-engine--begin-registration
+         (skk-ime-session-feed-string ddskk-engine--session keys)))))
+   ((and (> (length line) 18)
+         (or (equal (substring line 0 18) "CONTROL SYNC-KEYS ")
+             (and ddskk-engine--utf8-wire
+                  (equal (substring line 0 18) "CONTROL SYNC-UTF8 "))))
+    (let ((keys (ddskk-engine--request-keys line 18)))
+      (if (not keys) "ERR SYNC-KEYS"
+        (condition-case err
+            (progn
+              (skk-ime-session-reset ddskk-engine--session)
+              (ddskk-engine--state-line
+               (skk-ime-session-feed-string ddskk-engine--session keys)))
+          ;; DDSKK rejects / while already in ▽. Preserve its unchanged
+          ;; reading rather than treating a normal command error as EOF.
+          (error (ddskk-engine--safe-state-line))))))
    ((equal line "ENGINE LIST") "ENGINES ddskk passthrough")
    ((equal line "ENGINE CURRENT")
     (concat "ENGINE " native-ime-engine-id))
@@ -764,7 +1166,6 @@ The data carries the missing symbol name for `void-variable' /
     (setq native-ime-engine-id "passthrough") "OK ENGINE passthrough")
    ((equal line "RESET")
     (ddskk-engine--end-registration)
-    (setq ddskk-engine--registration-had-candidates nil)
     (ddskk-engine--state-line (skk-ime-session-reset ddskk-engine--session)))
    ((equal line "CONTROL BACKSPACE")
     ;; A signal here would terminate the whole engine process and with it the
@@ -792,31 +1193,6 @@ The data carries the missing symbol name for `void-variable' /
     (condition-case err
         (ddskk-engine--convert-or-register)
       (error (ddskk-engine--error-token "ERR CONVERT" err))))
-   ((and (> (length line) 21)
-         (equal (substring line 0 21) "CONTROL CONVERT-KEYS "))
-    ;; Native real-time input keeps ordinary romaji off the NeLisp critical
-    ;; path.  At the conversion barrier replay the exact DDSKK key sequence
-    ;; into a clean session and start conversion atomically, so no other
-    ;; client can observe or interleave the intermediate states.
-    ;; Do not use `string-match' here.  The standalone NeLisp regexp shim
-    ;; does not implement Emacs' \\`/\\' anchors and silently failed to
-    ;; recognize this otherwise-valid request in the real stdio runner.
-    (let ((keys (ddskk-engine--decode-codepoints (substring line 21))))
-      (if (not keys) "ERR CONVERT-KEYS"
-        (condition-case err
-            (progn
-              (skk-ime-session-reset ddskk-engine--session)
-              (let ((state (skk-ime-session-feed-string
-                            ddskk-engine--session keys)))
-                ;; Okuri-ari conversion starts automatically when its final
-                ;; kana resolves.  A second CONVERT here advances past that
-                ;; fresh candidate (and a one-candidate entry immediately
-                ;; exhausts into registration).  Preserve the automatic
-                ;; result; only an ordinary ▽ reading needs explicit convert.
-                (if (memq (plist-get state :mode) '(candidate registration))
-                    (ddskk-engine--state-line state)
-                  (ddskk-engine--convert-or-register))))
-          (error (ddskk-engine--error-token "ERR CONVERT-KEYS" err))))))
    ((equal line "CONTROL PREVIOUS")
     ;; DDSKK's henkan guards compare a marker with `point' arithmetically.
     ;; This runtime does not coerce a marker to its position, so the guard
@@ -952,15 +1328,17 @@ The data carries the missing symbol name for `void-variable' /
 (defun ddskk-engine--session-record (session-id)
   "Return SESSION-ID's mutable state record, creating it when absent."
   (or (gethash session-id ddskk-engine--sessions)
-      (let* ((session (skk-ime-session-create))
+      (progn
+        (ddskk-engine--evict-session)
+        (let* ((session (skk-ime-session-create))
              ;; NeLisp's current buffer-local table is process-wide.  Keep a
              ;; full DDSKK checkpoint per client and restore it whenever the
              ;; active client changes; separate buffer objects alone do not
              ;; isolate the mode/prefix/marker variables in this runtime.
-             (record (vector session nil "" nil (vector "" 0)
-                             (skk-ime-session-checkpoint session))))
+             (record (vector session nil nil nil nil
+                             (skk-ime-session-checkpoint session) nil 0 nil nil nil nil)))
         (puthash session-id record ddskk-engine--sessions)
-        record)))
+        record))))
 
 (defun ddskk-engine--dispatch-session-line (session-id line)
   "Dispatch LINE with every mutable DDSKK field scoped to SESSION-ID."
@@ -985,40 +1363,101 @@ The data carries the missing symbol name for `void-variable' /
             (aset old 5 (skk-ime-session-checkpoint (aref old 0))))))
       (let ((next (ddskk-engine--session-record session-id)))
         (skk-ime-session-restore (aref next 0) (aref next 5)))
-      (setq ddskk-engine--active-session-id session-id))
+      (setq ddskk-engine--active-session-id session-id
+            ddskk-engine--active-session-prefix (concat "SESSION " session-id " ")))
     (let* ((record (ddskk-engine--session-record session-id))
            (ddskk-engine--session (aref record 0))
-           (ddskk-engine--registration-checkpoint (aref record 1))
-           (ddskk-engine--registration-reading (aref record 2))
-           (ddskk-engine--registration-had-candidates (aref record 3))
-           (ddskk-engine--registration-editor (aref record 4))
+           (ddskk-engine--registration-stack (aref record 1))
+           (ddskk-engine--registration-pending nil)
+           (ddskk-engine--registration-learning
+            (and (equal line "REGISTRATION-LEARNING") (aref record 11)))
+           (ddskk-engine--prepared-keys (aref record 6))
+           (ddskk-engine--prepared-state (aref record 10))
            response)
+      (setq ddskk-engine--session-clock (1+ ddskk-engine--session-clock))
+      (aset record 7 ddskk-engine--session-clock)
       (unwind-protect
-          (setq response (ddskk-engine--dispatch-line-1 line))
+          (setq response
+                (cond
+                 ((equal line "OPEN 2") (aset record 8 t) "OK OPEN 2")
+                 ((equal line "REGISTRATION-LEARNING")
+                  (prog1 (or ddskk-engine--registration-learning "OK NONE")
+                    (setq ddskk-engine--registration-learning nil)))
+                 ((equal line "SPACE 2")
+                  (if (ddskk-engine--registration-active-p)
+                      (ddskk-engine--registration-state-line)
+                  (if (not ddskk-engine--prepared-keys) "ERR SESSION NOT PREPARED"
+                    (let ((state (or ddskk-engine--prepared-state
+                                     (skk-ime-session-snapshot ddskk-engine--session))))
+                      (if (memq (plist-get state :mode) '(candidate registration))
+                          (ddskk-engine--state-line state)
+                        (ddskk-engine--convert-or-register state (aref record 9)))))))
+                 ((or (and (> (length line) 10)
+                           (equal (substring line 0 10) "PREPARE 2 "))
+                      (and (> (length line) 15)
+                           (equal (substring line 0 15) "CONVERT-LIVE 2 ")))
+                  (prog1 (ddskk-engine--dispatch-v2 line)
+                    ;; Preparation pays for the modal recovery checkpoint once.
+                    ;; SPACE consumes it without recapturing 50+ native globals.
+                    (aset record 9 (skk-ime-session-checkpoint ddskk-engine--session))))
+                 (t
+                  ;; Commands after preparation own the authoritative live
+                  ;; state. Do not mistake a later identical raw reading for
+                  ;; an unchanged prepared state after cancel/commit/edit.
+                  (unless (member line '("HELLO 1" "STATUS"))
+                    (setq ddskk-engine--prepared-keys nil ddskk-engine--prepared-state nil)
+                    (aset record 9 nil))
+                  (ddskk-engine--dispatch-line-1 line))))
         (aset record 0 ddskk-engine--session)
-        (aset record 1 ddskk-engine--registration-checkpoint)
-        (aset record 2 ddskk-engine--registration-reading)
-        (aset record 3 ddskk-engine--registration-had-candidates)
-        (aset record 4 ddskk-engine--registration-editor))
+        (aset record 1 ddskk-engine--registration-stack)
+        (aset record 11 ddskk-engine--registration-learning)
+        (aset record 6 ddskk-engine--prepared-keys)
+        (aset record 10 ddskk-engine--prepared-state))
       response)))
 
 (defun ddskk-engine-dispatch-line (line)
   "Dispatch legacy LINE or a client-scoped `SESSION ID LINE' request."
-  (if (equal line "DIAG SESSION-COUNT")
+  ;; Metadata must not create or activate a legacy editing session. The
+  ;; host fetches this once at startup and after replacement publication.
+  (cond
+   ((equal line "WIRE LEARNING 2")
+    (setq ddskk-engine--learning-worker t)
+    "OK WIRE LEARNING 2")
+   ((equal line "WIRE UTF8 1")
+    (setq ddskk-engine--utf8-wire t)
+    "OK WIRE UTF8 1")
+   ((equal line "ROMAJI RULES 1") (ddskk-engine--romaji-rules))
+   ((equal line "DIAG SESSION-COUNT")
       (concat "SESSIONS " (number-to-string
-                           (hash-table-count ddskk-engine--sessions)))
-    (if (and (> (length line) 8)
-           (equal (substring line 0 8) "SESSION "))
-      (let ((separator (string-match " " line 8)))
+                           (hash-table-count ddskk-engine--sessions))))
+   ((and (> (length line) 6) (equal (substring line 0 6) "LOCAL "))
+    (ddskk-local-dispatch line))
+   ((and (> (length line) 8)
+         (equal (substring line 0 8) "SESSION "))
+      (let ((separator
+             (if (and ddskk-engine--active-session-prefix
+                      (>= (length line) (length ddskk-engine--active-session-prefix))
+                      (equal ddskk-engine--active-session-prefix
+                             (substring line 0 (length ddskk-engine--active-session-prefix))))
+                 (1- (length ddskk-engine--active-session-prefix))
+               (string-match " " line 8))))
         (if (not separator)
             "ERR SESSION"
           (let ((session-id (substring line 8 separator))
                 (request (substring line (1+ separator))))
-            (if (or (not (ddskk-engine--session-id-valid-p session-id))
+            (if (or (not (or (gethash session-id ddskk-engine--sessions)
+                             (ddskk-engine--session-id-valid-p session-id)))
                     (= (length request) 0))
                 "ERR SESSION"
-              (ddskk-engine--dispatch-session-line session-id request)))))
-      (ddskk-engine--dispatch-session-line "legacy" line))))
+              (if (and (> (length request) 3)
+                       (equal (substring request 0 3) "V2 "))
+                  (if (and (gethash session-id ddskk-engine--sessions)
+                           (aref (gethash session-id ddskk-engine--sessions) 8))
+                      (ddskk-engine--dispatch-session-line
+                       session-id (substring request 3))
+                    "ERR SESSION LOST")
+                (ddskk-engine--dispatch-session-line session-id request)))))))
+   (t (ddskk-engine--dispatch-session-line "legacy" line))))
 
 (defun ddskk-engine-write-response (response)
   (nelisp--write-stdout-bytes (concat response "\n")))
@@ -1057,8 +1496,50 @@ raw keystroke into the user's document."
                 (ddskk-engine--error-token "ERR KEY" err)
               (ddskk-engine--safe-state-line))))))
 
+(defun ddskk-engine--learning-metadata (line)
+  "Serialize only the operation identity changed by this transaction."
+  (if (and (> (length line) 12) (equal (substring line 0 12) "LOCAL LEARN "))
+      (let* ((id (nth 2 (split-string line " " t)))
+             (client (car (split-string id "\\.")))
+             (watermark (gethash client ddskk-local-operations)))
+        (if watermark
+            (concat ";; local-ack " client " " (number-to-string (car watermark))
+                    " " (number-to-string (cdr watermark)) "\n")
+          ""))
+    ""))
+
 (defun ddskk-engine-dispatch-line-to-stdout (line)
-  (ddskk-engine-write-response (ddskk-engine-dispatch-line line)))
+  (let ((response (ddskk-engine-dispatch-line line)))
+    ;; Duplicate LOCAL operation ids must retry a failed native publication.
+    (when (and ddskk-engine--learning-worker
+               (or ddskk-engine--learning-dirty
+                   (and (> (length line) 12)
+                        (equal (substring line 0 12) "LOCAL LEARN ")
+                        (equal (substring response 0 (min 4 (length response))) "ACK "))))
+      (when (and (not ddskk-engine--learning-keys)
+                 (> (length line) 12) (equal (substring line 0 12) "LOCAL LEARN "))
+        (let ((key (ddskk-engine--unhex (nth 3 (split-string line " " t)))))
+          (when key (setq ddskk-engine--learning-keys (list key)))))
+      (ddskk-engine--phase "learning-checkpoint-begin")
+      (let ((content
+             (if ddskk-engine--learning-keys
+                 (let (ari nasi)
+                   (dolist (key ddskk-engine--learning-keys)
+                     (if (eq (or (gethash key ddskk-user-jisyo--sections)
+                                 (if (ddskk-user-jisyo--okuri-ari-p key) 'ari 'nasi)) 'ari)
+                         (push (cons key (gethash key ddskk-user-jisyo--table)) ari)
+                       (push (cons key (gethash key ddskk-user-jisyo--table)) nasi)))
+                   (concat ";; EG2 delta v2\n;; EG2 revision "
+                           (number-to-string ddskk-user-jisyo-local-revision) "\n"
+                           (ddskk-engine--learning-metadata line)
+                           ";; okuri-ari entries.\n" (ddskk-user-jisyo--serialize-entries ari)
+                           ";; okuri-nasi entries.\n" (ddskk-user-jisyo--serialize-entries nasi)))
+               (concat ";; EG2 checkpoint v2\n" (ddskk-user-jisyo--serialize)))))
+        (nelisp--write-stdout-bytes
+         (concat "LEARNING2 " (number-to-string (length content)) "\n" content "\n")))
+      (ddskk-engine--phase "learning-checkpoint-end")
+      (setq ddskk-engine--learning-dirty nil ddskk-engine--learning-keys nil))
+    (ddskk-engine-write-response response)))
 
 (defun ddskk-engine--server-request (midasi)
   "Ask the native host for MIDASI and return its raw reply line.
@@ -1083,7 +1564,11 @@ is read, so by the time `CONTROL CONVERT' can ever reach this code
       (setq index (1+ index)))
     (unless has-eol
       (nelisp--write-stdout-bytes (concat "SERVER " midasi "\n"))
-      (ddskk-engine-read-stdio-line))))
+      (let ((reply (ddskk-engine-read-stdio-line
+                    ddskk-engine-stdio-max-provider-line-bytes)))
+        (when (equal reply "INVALID OVERSIZE")
+          (error "DDSKK provider reply exceeds byte limit"))
+        reply))))
 
 (defun ddskk-engine--parse-server-reply (reply)
   "Split a skkserv REPLY line into a list of candidate strings.
@@ -1095,7 +1580,15 @@ string and splits it back off again at display time -- see the
 -- so keeping it here matches what the rest of DDSKK already expects to
 receive."
   (let ((count (length reply)))
-    (when (and (> count 0) (= (aref reply 0) ?1))
+    (if (and ddskk-engine--utf8-wire (> count 4)
+             (equal (substring reply 0 5) "LIST "))
+        (condition-case nil
+            (let ((candidates (read (substring reply 5))))
+              (and (listp candidates)
+                   (cl-every #'stringp candidates)
+                   (ddskk-user-jisyo--clean-candidates candidates)))
+          (error nil))
+      (when (and (> count 0) (= (aref reply 0) ?1))
       (let ((candidates nil)
             (start 1)
             (index 1))
@@ -1105,7 +1598,7 @@ receive."
               (push (substring reply start index) candidates))
             (setq start (1+ index)))
           (setq index (1+ index)))
-        (nreverse candidates)))))
+        (ddskk-user-jisyo--clean-candidates (nreverse candidates)))))))
 
 (defun ddskk-engine-server-search ()
   "Search the host-relayed dictionary for the current midasi.
@@ -1188,5 +1681,50 @@ midasi before evaluating each element of that list."
 ;; silently no-op here.
 (setq skk-update-jisyo-function #'ddskk-user-jisyo--update)
 (ddskk-user-jisyo-load)
+(load "engine/skk-local-conversion.el")
 
 (ddskk-engine-start)
+
+(defun ddskk-engine--preparation-search ()
+  "Return fixed public candidates only for disposable cold preparation."
+  (if skk-okuri-char '("消") '("仮名" "佳名")))
+
+(defun ddskk-engine-prepare-cold-conversion ()
+  "Pay bounded first-use work before publishing an engine as ready.
+Run two genuine DDSKK conversions in an owned disposable session, with a
+private in-memory search source and learning disabled. No dictionary,
+network, registration or commit operation is performed. Restore the initial
+session checkpoint even on failure. DDSKK_ENGINE_COLD_PREPARE=0 disables
+preparation for diagnosis; startup readiness includes the preparation cost."
+  (unless (or (equal (getenv "DDSKK_ENGINE_COLD_PREPARE") "0")
+              (equal (getenv "NELISP_IME_ENGINE") "passthrough")
+              ddskk-engine--active-session-id)
+    (let ((checkpoint (skk-ime-session-checkpoint ddskk-engine--session))
+          (skk-search-prog-list '((ddskk-engine--preparation-search)))
+          (skk-search-state skk-search-state)
+          (ddskk-user-jisyo-learning-disabled t)
+          (last-command (and (boundp 'last-command) last-command))
+          (this-command (and (boundp 'this-command) this-command))
+          (last-command-event (and (boundp 'last-command-event) last-command-event))
+          (current-prefix-arg current-prefix-arg)
+          ;; This runtime exposes match-data but no set-match-data; isolate
+          ;; its genuine regexp capture bindings instead of the adapter's
+          ;; compatibility save-match-data macro, which is intentionally inert.
+          (nlre--last-caps nil)
+          (nlre--last-buffer nil)
+          temporary)
+      (ddskk-engine--phase "cold-prepare-begin")
+      (unwind-protect
+          (condition-case nil
+              (save-match-data
+                (setq temporary (skk-ime-session-create))
+                (skk-ime-session-feed-string temporary "Kana")
+                (skk-ime-session-control temporary 'convert)
+                (skk-ime-session-reset temporary t)
+                ;; Okuri auto-converts on the final kana, exercising its
+                ;; separate vendor path without a second conversion command.
+                (skk-ime-session-feed-string temporary "KieRu"))
+            (error nil))
+        (when temporary (skk-ime-session-destroy temporary))
+        (skk-ime-session-restore ddskk-engine--session checkpoint)
+        (ddskk-engine--phase "cold-prepare-end")))))

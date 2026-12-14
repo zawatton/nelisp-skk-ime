@@ -1,0 +1,12 @@
+#+TITLE: Restore kana input in the Windows Settings search field
+
+* S1 Settings input compatibility
+** S1.1 Identify the failed activation or input path with live evidence
+evidence: target/settings-kana-20261029/framehost-metadata.log sha256=a87c918af5181b7e6c1a9b33f49cbcb35205293946c7724d8f15445d25810227
+evidence: target/settings-kana-20261029/token-read-52108.json sha256=e0ec2467160e252cecedd424ce83173a144a6290b21a2a13e14193fcdb32c957
+evidence: ../nelisp-skk-ime.wt-registration-navigation-20261028/target/settings-kana-20261029/lookup-trace-receipt.json sha256=e794ee4338f0ee869808036e0f785aee3051e534161a1390697c199ce3c010bd
+evidence: ../nelisp-skk-ime.wt-registration-navigation-20261028/target/settings-kana-20261029/early-overlay-receipt.json sha256=3585d41cbcf6d9a11474238a9dd6467fffe7a7c4b8b7234318ba8e548b57c241
+** S1.2 Qualify a scoped correction against the failing baseline
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/settings-kana-20261029/qualification.json').read_text(encoding='utf-8')); assert r['old_regular_activation_loaded'] and not r['old_comless_activation_loaded'] and r['comless_registered'] and r['new_comless_activation_loaded'] and r.get('protected_admin_denial_passed') and r.get('protected_machine_binding_verified') and r.get('settings_mitigation_activation_passed'), 'Protected COMLESS registration and automatic activation are not qualified'"
+** S1.3 Verify kana entry in the actual Windows Settings search field
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/settings-kana-20261029/qualification.json').read_text(encoding='utf-8')); assert r['settings_search_user_confirmed'], 'Actual Settings kana entry remains unqualified'"

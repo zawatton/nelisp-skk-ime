@@ -1,0 +1,13 @@
+#+TITLE: Restore Evil yank commands with the native IME
+#+NOTE: User observed no visible or cursor change, not a failed paste. That is expected for yG. GNU Emacs 31.1 synthetic yG passed with actual Evil and inline integration enabled and disabled; W32 calls and clipboard were isolated. No product correction is justified. Actual paste verification remains pending.
+
+* S1 Evil command delivery
+
+** S1.1 Identify and reproduce the failing yank path with synthetic text
+pending
+
+** S1.2 Validate the correction and preserve existing input behavior
+pending
+
+** S1.3 Verify yG in the user's Emacs
+pending

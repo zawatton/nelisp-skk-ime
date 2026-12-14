@@ -1,0 +1,10 @@
+#+TITLE: Investigate slow first-time conversion
+
+* S1 Conversion latency attribution
+** S1.1 Capture authenticated conversion-path timing evidence
+evidence: target/new-conversion-20261028/server-lookups.json sha256=2f35242aa4aa6c0204baa2d991231ebe65c2d99970f81742c9aca153adba945d
+** S1.2 Separate dictionary, transport, policy and display costs with controls
+#+NOTE: Dictionary/provider boundaries were measured. Actual user Space-to-visible policy/display timing is not captured; this criterion remains incomplete rather than inferring a cause from component timeouts or cold-copy startup.
+pending
+** S1.3 Deliver an actionable investigation with measured limits
+evidence: target/new-conversion-20261028/report.json sha256=0401e329881768ceb7e6e9cdee6d10b150884a07b89879dfe45f0b1480562e8f

@@ -40,6 +40,7 @@
 //   S0..S9        Shift + digit
 //   SPACE         VK_SPACE
 //   ENTER         VK_RETURN
+//   TAB           VK_TAB (application key unless the TIP claims it)
 //   BS            VK_BACK
 //   ESC           VK_ESCAPE
 //   CTRLJ         Ctrl+J (skk-kakutei-key)
@@ -49,6 +50,11 @@
 //   F6..F10       character-class conversion
 //   IMEOFF/IMEON  set TSF keyboard open/close compartment
 //   WAIT500       sleep 500 ms (no key event)
+//   SETTLE30000   pump until provider idle and document quiet for 100 ms;
+//                 fail after 30000 ms. SETTLE30000:label retains an AFTER
+//                 observation label (e.g. WAIT500) for existing log consumers.
+//   WAITACK30000:2 wait for two distinct learning ACKs (outside callbacks)
+//   KEYSTATE:SHIFT/KEYSTATE:CLEAR  seed ambient modifiers in this private thread
 //
 // After every token the program prints one UTF-8 line to stdout:
 //   AFTER <token> BUF=[<buffer>] SEL=<start>,<end> COMP=<span-or-dash>
@@ -62,6 +68,10 @@
 // CMakeLists.txt's target_compile_definitions(tsf-host ...), matching the
 // rest of this project's targets.
 #include <windows.h>
+#include <fstream>
+#include "callback_io_probe.h"
+#include "local_ack_fixture.h"
+#include <tlhelp32.h>
 
 #include <objidl.h>
 #include <olectl.h>
@@ -103,9 +113,60 @@ void PrintHrStr(const std::string& where, HRESULT hr) {
 // been deployed over that registered path, especially when the
 // registered copy is locked (in use by some other already-running
 // process) and can't simply be overwritten in place either. Returns
-// nullptr (never touching the registry or CoCreateInstance itself) if
-// the env var is unset or anything along the way fails; the caller falls
-// back to the normal CoCreateInstance() path in that case.
+// nullptr if loading fails. The harness fails closed in that case; it never
+// falls back to the installed COM service.
+// The unregistered direct TIP has no Windows foreground-sink slot. Supply
+// only that slot locally, while all document/compartment interfaces remain
+// the real isolated Windows TSF manager. Scripted keys call the real TIP.
+class DirectThreadMgr final : public ITfThreadMgr, public ITfKeystrokeMgr {
+ public:
+  explicit DirectThreadMgr(ITfThreadMgr* manager) : manager_(manager) { manager_->AddRef(); }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_ITfThreadMgr) *out = static_cast<ITfThreadMgr*>(this);
+    else if (iid == IID_ITfKeystrokeMgr) *out = static_cast<ITfKeystrokeMgr*>(this);
+    else return manager_->QueryInterface(iid, out);
+    AddRef(); return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override { const ULONG n = --refs_; if (!n) delete this; return n; }
+  HRESULT STDMETHODCALLTYPE Activate(TfClientId* id) override { return manager_->Activate(id); }
+  HRESULT STDMETHODCALLTYPE Deactivate() override { return manager_->Deactivate(); }
+  HRESULT STDMETHODCALLTYPE CreateDocumentMgr(ITfDocumentMgr** out) override { return manager_->CreateDocumentMgr(out); }
+  HRESULT STDMETHODCALLTYPE EnumDocumentMgrs(IEnumTfDocumentMgrs** out) override { return manager_->EnumDocumentMgrs(out); }
+  HRESULT STDMETHODCALLTYPE GetFocus(ITfDocumentMgr** out) override { return manager_->GetFocus(out); }
+  HRESULT STDMETHODCALLTYPE SetFocus(ITfDocumentMgr* doc) override { return manager_->SetFocus(doc); }
+  HRESULT STDMETHODCALLTYPE AssociateFocus(HWND window, ITfDocumentMgr* doc, ITfDocumentMgr** old) override { return manager_->AssociateFocus(window, doc, old); }
+  HRESULT STDMETHODCALLTYPE IsThreadFocus(BOOL* value) override { return manager_->IsThreadFocus(value); }
+  HRESULT STDMETHODCALLTYPE GetFunctionProvider(REFCLSID id, ITfFunctionProvider** out) override { return manager_->GetFunctionProvider(id, out); }
+  HRESULT STDMETHODCALLTYPE EnumFunctionProviders(IEnumTfFunctionProviders** out) override { return manager_->EnumFunctionProviders(out); }
+  HRESULT STDMETHODCALLTYPE GetGlobalCompartment(ITfCompartmentMgr** out) override { return manager_->GetGlobalCompartment(out); }
+  HRESULT STDMETHODCALLTYPE AdviseKeyEventSink(TfClientId, ITfKeyEventSink* sink, BOOL) override {
+    if (!sink || sink_) return E_INVALIDARG;
+    sink_ = sink; sink_->AddRef(); return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE UnadviseKeyEventSink(TfClientId) override {
+    if (sink_) { auto* sink = sink_; sink_ = nullptr; sink->Release(); } return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetForeground(CLSID*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE TestKeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE TestKeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE KeyDown(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE KeyUp(WPARAM, LPARAM, BOOL*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetPreservedKey(ITfContext*, const TF_PRESERVEDKEY*, GUID*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE IsPreservedKey(REFGUID, const TF_PRESERVEDKEY*, BOOL*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE PreserveKey(TfClientId, REFGUID, const TF_PRESERVEDKEY*, const WCHAR*, ULONG) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE UnpreserveKey(REFGUID, const TF_PRESERVEDKEY*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetPreservedKeyDescription(REFGUID, const WCHAR*, ULONG) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetPreservedKeyDescription(REFGUID, BSTR*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SimulatePreservedKey(ITfContext*, REFGUID, BOOL*) override { return E_NOTIMPL; }
+ private:
+  ~DirectThreadMgr() { manager_->Release(); }
+  ULONG refs_ = 1;
+  ITfThreadMgr* manager_;
+  ITfKeyEventSink* sink_ = nullptr;
+};
+
 ITfTextInputProcessor* CreateTipFromDllPath() {
   wchar_t dll_path[MAX_PATH]{};
   const DWORD size =
@@ -234,6 +295,34 @@ class DocumentStore final : public ITextStoreACP,
       *phrSession = E_UNEXPECTED;
       return E_UNEXPECTED;
     }
+    if ((refuse_next_write_ || GetTickCount64() < refuse_write_until_) &&
+        (dwLockFlags & TS_LF_READWRITE) == TS_LF_READWRITE) {
+      refuse_next_write_ = false;
+      *phrSession = TS_E_READONLY;
+      std::printf("EDIT_REFUSED flags=%lu\n", dwLockFlags);
+      return S_OK;
+    }
+    // DENYWRITE models refusal, not a request to retry asynchronously. It
+    // must reject ASYNCDONTCARE/ASYNC writes too, before the delayed-lock seam.
+    if ((deny_next_write_ || GetTickCount64() < deny_write_until_) &&
+        (dwLockFlags & TS_LF_READWRITE) == TS_LF_READWRITE) {
+      deny_next_write_ = false;
+      *phrSession = TS_E_READONLY;
+      std::printf("EDIT_DENIED sync=%d flags=%lu\n", (dwLockFlags & TS_LF_SYNC) != 0, dwLockFlags);
+      return S_OK;
+    }
+    if (async_writes_ && (dwLockFlags & TS_LF_READWRITE) == TS_LF_READWRITE) {
+      if (dwLockFlags & TS_LF_SYNC) {
+        *phrSession = TS_E_SYNCHRONOUS;
+      } else {
+        pending_lock_ = true;
+        pending_lock_flags_ = dwLockFlags;
+        *phrSession = TS_S_ASYNC;
+      }
+      std::printf("EDIT_ASYNC queued=%d flags=%lu tick=%llu\n",
+                  pending_lock_ ? 1 : 0, dwLockFlags, GetTickCount64());
+      return S_OK;
+    }
     if (locked_) {
       if (dwLockFlags & TS_LF_SYNC) {
         *phrSession = TS_E_SYNCHRONOUS;
@@ -246,6 +335,7 @@ class DocumentStore final : public ITextStoreACP,
     }
     locked_ = true;
     current_lock_flags_ = dwLockFlags;
+    ++lock_sequence_;
     *phrSession = sink_->OnLockGranted(dwLockFlags);
     locked_ = false;
     current_lock_flags_ = 0;
@@ -253,11 +343,12 @@ class DocumentStore final : public ITextStoreACP,
     // now that the outer lock has released. sink_->OnLockGranted() below
     // may itself re-enter RequestLock and queue another one, so this is a
     // loop, not a single follow-up call.
-    while (pending_lock_) {
+    while (pending_lock_ && !async_writes_) {
       pending_lock_ = false;
       const DWORD flags = pending_lock_flags_;
       locked_ = true;
       current_lock_flags_ = flags;
+      ++lock_sequence_;
       sink_->OnLockGranted(flags);
       locked_ = false;
       current_lock_flags_ = 0;
@@ -309,6 +400,10 @@ class DocumentStore final : public ITextStoreACP,
     if (!locked_ || !IsReadWriteLocked()) return TS_E_NOLOCK;
     if (ulCount == 0) return S_OK;
     if (pSelection == nullptr) return E_INVALIDARG;
+    if (GetEnvironmentVariableW(L"NATIVEIME_TEST_SELECTION_UNAVAILABLE", nullptr, 0)) {
+      std::printf("SELECTION unavailable=E_NOINTERFACE\n");
+      return E_NOINTERFACE;
+    }
     const LONG len = static_cast<LONG>(buffer_.size());
     LONG s = std::clamp(pSelection[0].acpStart, 0L, len);
     LONG e = std::clamp(pSelection[0].acpEnd, 0L, len);
@@ -360,6 +455,7 @@ class DocumentStore final : public ITextStoreACP,
                                     ULONG cch, TS_TEXTCHANGE* pChange) override {
     if (pchText == nullptr && cch > 0) return E_INVALIDARG;
     if (!locked_ || !IsReadWriteLocked()) return TS_E_NOLOCK;
+    if (fail_next_set_text_) { fail_next_set_text_ = false; return E_FAIL; }
     const LONG len = static_cast<LONG>(buffer_.size());
     LONG start = std::clamp(acpStart, 0L, len);
     LONG end = (acpEnd < 0) ? len : std::clamp(acpEnd, 0L, len);
@@ -368,6 +464,8 @@ class DocumentStore final : public ITextStoreACP,
                     static_cast<size_t>(end - start), pchText, cch);
     const LONG new_end = start + static_cast<LONG>(cch);
     sel_start_ = sel_end_ = new_end;
+    if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0))
+      std::printf("VISIBLE tick=%llu units=%zu\n", GetTickCount64(), buffer_.size());
     if (pChange != nullptr) {
       pChange->acpStart = start;
       pChange->acpOldEnd = end;
@@ -501,6 +599,7 @@ class DocumentStore final : public ITextStoreACP,
   // --- ITfContextOwnerCompositionSink ----------------------------------
   HRESULT STDMETHODCALLTYPE OnStartComposition(ITfCompositionView* pComposition,
                                                BOOL* pfOk) override {
+    ++revision_;
     if (pfOk != nullptr) *pfOk = TRUE;
     composition_active_ = true;
     UpdateCompositionSpan(pComposition);
@@ -510,6 +609,7 @@ class DocumentStore final : public ITextStoreACP,
   }
   HRESULT STDMETHODCALLTYPE OnUpdateComposition(ITfCompositionView* pComposition,
                                                 ITfRange* /*pRangeNew*/) override {
+    ++revision_;
     UpdateCompositionSpan(pComposition);
     std::printf("COMPOSITION UPDATE range=%ld,%ld\n",
                 static_cast<long>(comp_start_), static_cast<long>(comp_end_));
@@ -517,15 +617,61 @@ class DocumentStore final : public ITextStoreACP,
   }
   HRESULT STDMETHODCALLTYPE OnEndComposition(
       ITfCompositionView* pComposition) override {
+    ++revision_;
     UpdateCompositionSpan(pComposition);
     std::printf("COMPOSITION END range=%ld,%ld\n",
                 static_cast<long>(comp_start_), static_cast<long>(comp_end_));
+    // Result-only consumer: document SetText outside a composition is invisible
+    // to this model. Snapshot the ended range before another episode edits it.
+    if (comp_start_ >= 0 && comp_end_ >= comp_start_ &&
+        static_cast<size_t>(comp_end_) <= buffer_.size()) {
+      imm_last_ = buffer_.substr(comp_start_, comp_end_ - comp_start_);
+      imm_text_ += imm_last_;
+      ++imm_results_;
+      std::printf("IMMRESULT count=%zu lock=%llu range=%ld,%ld hex=%s\n", imm_results_,
+                  lock_sequence_, comp_start_, comp_end_, ResultHex(imm_last_).c_str());
+    } else std::printf("IMMRESULT invalid-range=1\n");
     composition_active_ = false;
     return S_OK;
   }
 
   // --- Test-harness accessors -------------------------------------------
   std::wstring BufferSnapshot() const { return buffer_; }
+  static std::string ResultHex(const std::wstring& text) {
+    std::string result;
+    for (const auto ch : text) { char hex[5]{}; std::snprintf(hex, sizeof(hex), "%04x", static_cast<unsigned>(ch)); result += hex; }
+    return result.empty() ? "-" : result;
+  }
+  void PrintImmSnapshot(const std::wstring& token) const {
+    std::printf("IMM AFTER %ls COUNT=%zu LAST=%s TEXT=%s\n", token.c_str(), imm_results_,
+                ResultHex(imm_last_).c_str(), ResultHex(imm_text_).c_str());
+  }
+  void DelayWrites() { async_writes_ = true; }
+  void FlushWrites() {
+    async_writes_ = false;
+    if (!pending_lock_ || !sink_) return;
+    pending_lock_ = false;
+    locked_ = true; current_lock_flags_ = pending_lock_flags_;
+    const auto started = GetTickCount64();
+    ++lock_sequence_;
+    const HRESULT result = sink_->OnLockGranted(pending_lock_flags_);
+    locked_ = false; current_lock_flags_ = 0;
+    std::printf("EDIT_ASYNC executed=1 hr=%08lx elapsed_ms=%llu tick=%llu\n",
+                result, GetTickCount64() - started, GetTickCount64());
+  }
+  void RefuseNextWrite() { refuse_next_write_ = true; }
+  void RefuseWrites(DWORD ms) { refuse_write_until_ = GetTickCount64() + ms; }
+  void DenyNextWrite() { deny_next_write_ = true; }
+  void FailNextSetText() { fail_next_set_text_ = true; }
+  void DenyWrites(DWORD ms) { deny_write_until_ = GetTickCount64() + ms; }
+  void ApplicationClear() {
+    const LONG previous = static_cast<LONG>(buffer_.size());
+    buffer_.clear();
+    imm_text_.clear(); imm_last_.clear(); imm_results_ = 0;
+    sel_start_ = sel_end_ = 0;
+    NotifyTextChange(0, previous, 0);
+    NotifySelectionChange();
+  }
   void SelectionSnapshot(LONG* start, LONG* end) const {
     *start = sel_start_;
     *end = sel_end_;
@@ -533,6 +679,7 @@ class DocumentStore final : public ITextStoreACP,
   bool CompositionActive() const { return composition_active_; }
   LONG CompositionStart() const { return comp_start_; }
   LONG CompositionEnd() const { return comp_end_; }
+  uint64_t Revision() const { return revision_; }
 
  private:
   static constexpr TsViewCookie kViewCookie = 1;
@@ -542,12 +689,14 @@ class DocumentStore final : public ITextStoreACP,
   }
 
   void NotifyTextChange(LONG start, LONG old_end, LONG new_end) {
+    ++revision_;
     if (sink_ != nullptr && (sink_mask_ & TS_AS_TEXT_CHANGE)) {
       TS_TEXTCHANGE change{start, old_end, new_end};
       sink_->OnTextChange(0, &change);
     }
   }
   void NotifySelectionChange() {
+    ++revision_;
     if (sink_ != nullptr && (sink_mask_ & TS_AS_SEL_CHANGE)) {
       sink_->OnSelectionChange();
     }
@@ -574,9 +723,18 @@ class DocumentStore final : public ITextStoreACP,
     range->Release();
   }
 
+  bool async_writes_ = false;
+  bool refuse_next_write_ = false;
+  bool fail_next_set_text_ = false;
+  ULONGLONG refuse_write_until_ = 0;
+  bool deny_next_write_ = false;
+  ULONGLONG deny_write_until_ = 0;
   LONG ref_count_ = 1;
   HWND hwnd_ = nullptr;
   std::wstring buffer_;
+  std::wstring imm_text_, imm_last_;
+  size_t imm_results_ = 0;
+  unsigned long long lock_sequence_ = 0;
   LONG sel_start_ = 0;
   LONG sel_end_ = 0;
 
@@ -591,6 +749,7 @@ class DocumentStore final : public ITextStoreACP,
   bool composition_active_ = false;
   LONG comp_start_ = 0;
   LONG comp_end_ = 0;
+  uint64_t revision_ = 0;
 };
 
 // ---------------------------------------------------------------------
@@ -672,11 +831,40 @@ struct KeyEvent {
   UINT vk;
   bool shift;
   bool ctrl;
+  bool alt = false;
+  UINT win = 0;
 };
 
 bool TokenToKey(const std::wstring& token, KeyEvent* out) {
+  // OEM names identify virtual keys; the active keyboard layout determines
+  // their characters. Prefix S for the shifted variant (for example SPERIOD).
+  const struct { const wchar_t* name; UINT vk; } punctuation[] = {
+      {L"PERIOD", VK_OEM_PERIOD}, {L"COMMA", VK_OEM_COMMA},
+      {L"SLASH", VK_OEM_2}, {L"SEMICOLON", VK_OEM_1},
+      {L"QUOTE", VK_OEM_7}, {L"BACKQUOTE", VK_OEM_3},
+      {L"BACKSLASH", VK_OEM_5}, {L"LBRACKET", VK_OEM_4},
+      {L"RBRACKET", VK_OEM_6}, {L"MINUS", VK_OEM_MINUS},
+      {L"EQUALS", VK_OEM_PLUS}, {L"OEM102", VK_OEM_102}};
+  for (const auto& item : punctuation) {
+    if (token == item.name || token == std::wstring(L"S") + item.name) {
+      *out = KeyEvent{item.vk, token != item.name, false}; return true;
+    }
+  }
+  if (token == L"." || token == L",") {
+    *out = KeyEvent{static_cast<UINT>(token == L"." ? VK_OEM_PERIOD : VK_OEM_COMMA), false, false}; return true;
+  }
+  if (token == L"BRACKET") { *out = KeyEvent{VK_OEM_4, false, false}; return true; }
+  if (token == L"SSPACE") { *out = KeyEvent{VK_SPACE, true, false}; return true; }
+  if (token == L"PGUP") { *out = KeyEvent{VK_PRIOR, false, false}; return true; }
+  if (token == L"PGDN") { *out = KeyEvent{VK_NEXT, false, false}; return true; }
   if (token == L"SPACE") { *out = KeyEvent{VK_SPACE, false, false}; return true; }
   if (token == L"ENTER") { *out = KeyEvent{VK_RETURN, false, false}; return true; }
+  if (token == L"TAB") { *out = KeyEvent{VK_TAB, false, false}; return true; }
+  if (token == L"STAB") { *out = KeyEvent{VK_TAB, true, false}; return true; }
+  if (token == L"CTRLTAB") { *out = KeyEvent{VK_TAB, false, true}; return true; }
+  if (token == L"ALTTAB") { *out = KeyEvent{VK_TAB, false, false, true}; return true; }
+  if (token == L"WINTAB") { *out = KeyEvent{VK_TAB, false, false, false, VK_LWIN}; return true; }
+  if (token == L"RWINTAB") { *out = KeyEvent{VK_TAB, false, false, false, VK_RWIN}; return true; }
   if (token == L"BS") { *out = KeyEvent{VK_BACK, false, false}; return true; }
   if (token == L"ESC") { *out = KeyEvent{VK_ESCAPE, false, false}; return true; }
   if (token == L"CTRLJ") {
@@ -712,6 +900,10 @@ bool TokenToKey(const std::wstring& token, KeyEvent* out) {
   }
   if (token.size() == 1) {
     const wchar_t ch = token[0];
+    if (ch == L'-') {
+      *out = KeyEvent{VK_OEM_MINUS, false, false};
+      return true;
+    }
     if (ch >= L'a' && ch <= L'z') {
       *out = KeyEvent{static_cast<UINT>(towupper(ch)), false, false};
       return true;
@@ -762,7 +954,9 @@ bool CompactHarnessMode() {
   return compact;
 }
 
+DWORD scripted_key_gap = MAXDWORD;
 DWORD PerKeyPumpMs() {
+  if (scripted_key_gap != MAXDWORD) return scripted_key_gap;
   // The normal harness leaves enough time to observe asynchronous UI work.
   // Compact mode is used by long throughput/ordering soaks, where a 15 ms
   // delay after both key-down and key-up would dominate the run entirely.
@@ -805,16 +999,64 @@ void PumpMessages(DWORD duration_ms) {
 // exact same entry point ITfKeystrokeMgr would call, with the same
 // context, so everything under test (claim logic, engine I/O, edit
 // sessions, compositions) still runs unmodified.
+unsigned long long EpochMicroseconds() {
+  FILETIME time{}; GetSystemTimePreciseAsFileTime(&time);
+  ULARGE_INTEGER value{}; value.LowPart = time.dwLowDateTime; value.HighPart = time.dwHighDateTime;
+  return (value.QuadPart - 116444736000000000ULL) / 10;
+}
 void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
                      ITfContext* context, const KeyEvent& key,
                      const std::wstring& token) {
+  callback_io_probe::Record io_record;
+  // SetKeyboardState below isolates thread state, but the real TIP also
+  // consults GetAsyncKeyState for hosts that dispatch before thread state
+  // updates. A physical modifier would turn this scripted event into a
+  // different chord. Wait before starting callback measurements; never
+  // synthesize a release into the user's desktop or change TIP key claiming.
+  const auto physical_modifiers = [] {
+    unsigned mask = 0;
+    for (const auto vk : {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN})
+      if (GetAsyncKeyState(vk) & 0x8000) mask |= 1u << (vk == VK_SHIFT ? 0 :
+          vk == VK_CONTROL ? 1 : vk == VK_MENU ? 2 : vk == VK_LWIN ? 3 : 4);
+    return mask;
+  };
+  if (const unsigned mask = physical_modifiers()) {
+    std::printf("SCRIPTKEY physical-modifiers token=%s mask=%u waiting=1\n",
+                Utf8FromWide(token).c_str(), mask);
+    const auto deadline = GetTickCount64() + 10000;
+    while (physical_modifiers() && GetTickCount64() < deadline) PumpMessages(5);
+    if (physical_modifiers()) {
+      std::printf("SCRIPTKEY FAIL physical modifier still held token=%s\n",
+                  Utf8FromWide(token).c_str());
+      std::fflush(stdout); std::exit(1);
+    }
+  }
   BYTE state_before[256]{};
   GetKeyboardState(state_before);
-  BYTE state[256];
-  memcpy(state, state_before, sizeof(state));
-  if (key.shift) state[VK_SHIFT] |= 0x80;
-  if (key.ctrl) state[VK_CONTROL] |= 0x80;
-  SetKeyboardState(state);
+  // Script tokens describe the complete key event. Inheriting a physical
+  // Shift/Ctrl/Caps Lock from the harness thread changes lowercase readings
+  // into okuri or shortcuts. Restore that state only after dispatch finishes.
+  BYTE state[256]{};
+  if (key.shift) state[VK_SHIFT] = state[VK_LSHIFT] = 0x80;
+  if (key.ctrl) state[VK_CONTROL] = state[VK_LCONTROL] = 0x80;
+  if (key.alt) state[VK_MENU] = state[VK_LMENU] = 0x80;
+  if (key.win) state[key.win] = 0x80;
+  const auto install_script_state = [&] {
+    BYTE observed[256]{};
+    if (!SetKeyboardState(state) || !GetKeyboardState(observed) ||
+        ((observed[VK_SHIFT] & 0x80) != 0) != key.shift ||
+        ((observed[VK_CONTROL] & 0x80) != 0) != key.ctrl) {
+      std::printf("SCRIPTKEY FAIL modifier delivery token=%s\n", Utf8FromWide(token).c_str());
+      std::fflush(stdout); std::exit(1);
+    }
+  };
+  if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0)) {
+    std::printf("SCRIPTKEY token=%s inherited_shift=%d shift=%d control=%d tick=%llu utc_us=%llu async_shift=%d async_control=%d\n",
+                Utf8FromWide(token).c_str(), (state_before[VK_SHIFT] & 0x80) != 0,
+                key.shift, key.ctrl, GetTickCount64(), EpochMicroseconds(),
+                (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0,
+                (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+  }
 
   const UINT scan = MapVirtualKeyW(key.vk, MAPVK_VK_TO_VSC);
   const LPARAM lparam_down = (static_cast<LPARAM>(scan) << 16) | 1;
@@ -823,11 +1065,17 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
   // needs no TSF-side routing); fall back to ITfKeystrokeMgr when TSF's
   // own instance already owns the key sink registration.
   const auto test_down = [&](BOOL* e) {
+    // Inject at the dispatch boundary, after diagnostic/system calls, with
+    // generic and side-specific modifier bits consistent. Never repair state
+    // between TestKeyDown and KeyDown: the production event cache owns that.
+    install_script_state();
+    callback_io_probe::Scope scope;
     return key_sink != nullptr
         ? key_sink->OnTestKeyDown(context, key.vk, lparam_down, e)
         : keystroke_mgr->TestKeyDown(key.vk, lparam_down, e);
   };
   const auto down = [&](BOOL* e) {
+    callback_io_probe::Scope scope;
     return key_sink != nullptr
         ? key_sink->OnKeyDown(context, key.vk, lparam_down, e)
         : keystroke_mgr->KeyDown(key.vk, lparam_down, e);
@@ -837,6 +1085,7 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
     // Ill-behaved-app repro: call KeyDown directly, never consulting
     // TestKeyDown at all, for every token -- see DirectKeyDownMode().
     BOOL eaten = FALSE;
+    install_script_state();
     const auto started = std::chrono::steady_clock::now();
     HRESULT hr = down(&eaten);
     const auto completed = std::chrono::steady_clock::now();
@@ -856,9 +1105,12 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
     const LPARAM lparam_up = lparam_down | (static_cast<LPARAM>(1) << 30) |
                              (static_cast<LPARAM>(1) << 31);
     BOOL eaten_up = FALSE;
-    hr = key_sink != nullptr
-        ? key_sink->OnKeyUp(context, key.vk, lparam_up, &eaten_up)
-        : keystroke_mgr->KeyUp(key.vk, lparam_up, &eaten_up);
+    {
+      callback_io_probe::Scope scope;
+      hr = key_sink != nullptr
+          ? key_sink->OnKeyUp(context, key.vk, lparam_up, &eaten_up)
+          : keystroke_mgr->KeyUp(key.vk, lparam_up, &eaten_up);
+    }
     if (FAILED(hr)) PrintHr("KeyUp", hr);
     PumpMessages(PerKeyPumpMs());
     SetKeyboardState(state_before);
@@ -866,21 +1118,50 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
   }
 
   BOOL eaten = FALSE;
+  const bool key_state_diagnostics = GetEnvironmentVariableW(
+      L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0) != 0;
+  install_script_state();
+  const bool control_before_test = key_state_diagnostics && (GetKeyState(VK_CONTROL) & 0x8000) != 0;
   const auto started = std::chrono::steady_clock::now();
   HRESULT hr = test_down(&eaten);
   const auto tested = std::chrono::steady_clock::now();
+  const bool control_after_test = key_state_diagnostics && (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+  bool control_before_down = control_after_test, control_after_down = control_after_test;
+  bool injected_modifier_change = false;
   auto completed = tested;
   const bool claimed = SUCCEEDED(hr) && eaten;
   if (FAILED(hr)) {
     PrintHr("TestKeyDown", hr);
   } else if (eaten) {
+    // Private regression model: the host updates modifier state after
+    // TestKeyDown. The core must consume the original tested key event.
+    wchar_t modifier_race[2]{};
+    if (GetEnvironmentVariableW(L"NATIVEIME_TEST_KEYSTATE_AFTER_TEST", modifier_race, 2) &&
+        modifier_race[0] == L'1') {
+      BYTE changed[256]{};
+      SetKeyboardState(changed);
+      injected_modifier_change = true;
+      std::printf("KEYSTATE_AFTER_TEST injected=1 token=%s\n", Utf8FromWide(token).c_str());
+    }
     eaten = FALSE;
+    control_before_down = key_state_diagnostics && (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     hr = down(&eaten);
     completed = std::chrono::steady_clock::now();
+    control_after_down = key_state_diagnostics && (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    SetKeyboardState(state);
     if (FAILED(hr)) PrintHr("KeyDown", hr);
     std::printf("KEYDOWN vk=%02X eaten=%d\n", key.vk, eaten);
   } else {
     std::printf("TESTKEYDOWN vk=%02X eaten=0 (key not claimed)\n", key.vk);
+  }
+  if (key_state_diagnostics) {
+    // Sample without repairing state, pumping messages or synthesizing input.
+    // Print after callbacks; preserve the callback's observed state.
+    std::printf("KEYSTATE token=%s scripted_ctrl=%d before_test_ctrl=%d "
+                "after_test_ctrl=%d before_down_ctrl=%d after_down_ctrl=%d injected=%d\n",
+                Utf8FromWide(token).c_str(), key.ctrl, control_before_test,
+                control_after_test, control_before_down, control_after_down,
+                injected_modifier_change);
   }
   const auto test_us = std::chrono::duration_cast<std::chrono::microseconds>(
       tested - started).count();
@@ -907,9 +1188,12 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
     PrintHr("TestKeyUp", hr);
   } else if (eaten_up) {
     eaten_up = FALSE;
-    hr = key_sink != nullptr
-        ? key_sink->OnKeyUp(context, key.vk, lparam_up, &eaten_up)
-        : keystroke_mgr->KeyUp(key.vk, lparam_up, &eaten_up);
+    {
+      callback_io_probe::Scope scope;
+      hr = key_sink != nullptr
+          ? key_sink->OnKeyUp(context, key.vk, lparam_up, &eaten_up)
+          : keystroke_mgr->KeyUp(key.vk, lparam_up, &eaten_up);
+    }
     if (FAILED(hr)) PrintHr("KeyUp", hr);
   }
   PumpMessages(PerKeyPumpMs());
@@ -917,6 +1201,133 @@ void SendScriptedKey(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
   SetKeyboardState(state_before);
 }
 
+// Observe the existing KEYBRANCH diagnostic in this private host's own log.
+// F24 is unclaimed in every input mode, including registration; call only the
+// TIP callback, never forward a key to the application or the engine. An open
+// frontend preedit/candidate is allowed: idle means no outstanding request,
+// not absence of a composition. This also works with pre-core-split DLLs.
+void Settle(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
+            ITfContext* context, DocumentStore* store, DWORD max_ms,
+            const std::wstring& token) {
+  wchar_t path[32768]{};
+  GetEnvironmentVariableW(L"NATIVEIME_HARNESS_TSF_OUTPUT", path, _countof(path));
+  HANDLE log = CreateFileW(path, GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (log == INVALID_HANDLE_VALUE) {
+    std::printf("SETTLE FAIL token=%s cannot observe private TSF log error=%lu\n",
+                Utf8FromWide(token).c_str(), GetLastError());
+    std::fflush(stdout); std::exit(1);
+  }
+  wchar_t diagnostics[32768]{};
+  const DWORD saved = GetEnvironmentVariableW(
+      L"DDSKK_HARNESS_DIAGNOSTICS", diagnostics, _countof(diagnostics));
+  SetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", L"1");
+  const ULONGLONG started = GetTickCount64();
+  ULONGLONG quiet_since = started;
+  uint64_t revision = store->Revision();
+  bool idle = false, observed = false, success = false;
+  HRESULT probe_hr = S_OK;
+  for (;;) {
+    PumpMessages(0);
+    std::fflush(stdout);
+    LARGE_INTEGER offset{};
+    const bool positioned = GetFileSizeEx(log, &offset) &&
+        SetFilePointerEx(log, offset, nullptr, FILE_BEGIN);
+    BOOL eaten = FALSE;
+    probe_hr = key_sink
+        ? key_sink->OnKeyDown(context, VK_F24, 0, &eaten)
+        : keystroke_mgr->KeyDown(VK_F24, 0, &eaten);
+    std::fflush(stdout);
+    char bytes[16384]{};
+    DWORD count = 0;
+    const bool read = ReadFile(log, bytes, sizeof(bytes) - 1, &count, nullptr);
+    const std::string trace(bytes, count);
+    const size_t marker = trace.rfind("KEYBRANCH vk=87 branch=passthrough ");
+    const size_t end = trace.find('\n', marker);
+    const std::string branch = marker == std::string::npos ? ""
+        : trace.substr(marker, end - marker);
+    observed = positioned && read && SUCCEEDED(probe_hr) && !eaten &&
+        branch.find("provider_pending=") != std::string::npos;
+    idle = observed && branch.find("provider_pending=0 ") != std::string::npos;
+    const ULONGLONG now = GetTickCount64();
+    if (!idle || revision != store->Revision()) quiet_since = now;
+    revision = store->Revision();
+    if (now - started >= max_ms) break;
+    if (idle && now - quiet_since >= 100) { success = true; break; }
+    PumpMessages(10);
+  }
+  CloseHandle(log);
+  SetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS",
+                           saved ? diagnostics : nullptr);
+  std::printf("SETTLE %s token=%s elapsed_ms=%llu max_ms=%lu quiet_ms=100 "
+              "observed=%d provider_idle=%d probe_hr=%08lX revision=%llu\n",
+      success ? "OK" : "TIMEOUT", Utf8FromWide(token).c_str(),
+      GetTickCount64() - started, max_ms, observed, idle,
+      static_cast<unsigned long>(probe_hr),
+      static_cast<unsigned long long>(revision));
+  std::fflush(stdout);
+  if (!success) std::exit(1);
+}
+
+// SETTLE observes document/provider idle, not the independent learning worker.
+void WaitLocalAcks(DWORD max_ms, size_t required) {
+  wchar_t path[32768]{};
+  GetEnvironmentVariableW(L"NATIVEIME_HARNESS_TSF_OUTPUT", path, _countof(path));
+  HANDLE log = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+      FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const auto started = GetTickCount64();
+  size_t count = 0;
+  bool success = false;
+  while (log != INVALID_HANDLE_VALUE) {
+    std::fflush(stdout);
+    SetFilePointer(log, 0, nullptr, FILE_BEGIN);
+    std::string text;
+    char bytes[16384]; DWORD read = 0;
+    while (ReadFile(log, bytes, sizeof(bytes), &read, nullptr) && read)
+      text.append(bytes, read);
+    count = CountLocalAcks(text);
+    if (count >= required) { success = true; break; }
+    if (GetTickCount64() - started >= max_ms) break;
+    PumpMessages(10);
+  }
+  if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+  std::printf("LOCAL_ACK_WAIT %s required=%zu observed=%zu elapsed_ms=%llu max_ms=%lu\n",
+      success ? "OK" : "TIMEOUT", required, count, GetTickCount64() - started, max_ms);
+  std::fflush(stdout);
+  if (!success) std::exit(1);
+}
+
+void WaitForRemap(DWORD max_ms) {
+  wchar_t path[32768]{};
+  GetEnvironmentVariableW(L"NATIVEIME_HARNESS_TSF_OUTPUT", path, _countof(path));
+  HANDLE log = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
+      FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const auto started = GetTickCount64();
+  bool observed = false;
+  while (log != INVALID_HANDLE_VALUE && GetTickCount64() - started < max_ms) {
+    std::fflush(stdout);
+    SetFilePointer(log, 0, nullptr, FILE_BEGIN);
+    char bytes[131072]{}; DWORD count = 0;
+    if (ReadFile(log, bytes, sizeof(bytes) - 1, &count, nullptr)) {
+      const std::string text(bytes, count);
+      auto offset = text.find("LOCAL_MAPPING delay_ms=");
+      while (offset != std::string::npos) {
+        const auto end = text.find('\n', offset);
+        if (text.substr(offset, end - offset).find("retained=1") != std::string::npos) {
+          observed = true; break;
+        }
+        offset = text.find("LOCAL_MAPPING delay_ms=", offset + 1);
+      }
+    }
+    if (observed) break;
+    PumpMessages(5);
+  }
+  if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+  std::printf("REMAP %s elapsed_ms=%llu\n", observed ? "OK" : "TIMEOUT", GetTickCount64() - started);
+  std::fflush(stdout);
+  if (!observed) std::exit(1);
+}
 void PrintAfterLine(const std::wstring& token, const DocumentStore* store) {
   const std::wstring buf = store->BufferSnapshot();
   const bool compact = CompactHarnessMode();
@@ -937,6 +1348,7 @@ void PrintAfterLine(const std::wstring& token, const DocumentStore* store) {
             std::to_wstring(sel_start) + L"," +
             std::to_wstring(sel_end) + L" COMP=" + comp;
   std::printf("%s\n", Utf8FromWide(line).c_str());
+  store->PrintImmSnapshot(token);
   std::fflush(stdout);
 }
 
@@ -983,16 +1395,374 @@ HRESULT SetKeyboardOpen(ITfThreadMgr* thread_mgr, TfClientId client_id,
   return result;
 }
 
+#include "inline_context_alias.h"
+#include "../src/state_mirror.h"
+
+std::string MethodTestRequest(const char* request) {
+  wchar_t name[512]{};
+  GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", name, _countof(name));
+  if (!name[0] || std::wstring(name) == L"\\\\.\\pipe\\ddskk-ime-v1") std::exit(1);
+  HANDLE pipe = INVALID_HANDLE_VALUE;
+  const ULONGLONG deadline = GetTickCount64() + 10000;
+  while (pipe == INVALID_HANDLE_VALUE && GetTickCount64() < deadline) {
+    pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) PumpMessages(20);
+  }
+  if (pipe == INVALID_HANDLE_VALUE) std::exit(1);
+  DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT, written = 0, count = 0;
+  if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) std::exit(1);
+  const std::string line = std::string(request) + "\n";
+  if (!WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &written, nullptr)) std::exit(1);
+  char buffer[8192]{};
+  while (GetTickCount64() < deadline) {
+    if (ReadFile(pipe, buffer, sizeof(buffer)-1, &count, nullptr) && count) break;
+    if (GetLastError() != ERROR_NO_DATA) std::exit(1);
+    PumpMessages(20);
+  }
+  CloseHandle(pipe);
+  std::string reply(buffer, count);
+  while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r')) reply.pop_back();
+  return reply;
+}
+
+void SwitchTestMethod(const std::wstring& token) {
+  wchar_t path[1024]{};
+  GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", path, _countof(path));
+  if (!std::wstring(path).starts_with(L"Software\\NativeIME-test-")) std::exit(1);
+  const std::string old = MethodTestRequest("DIAG CHILD-PID");
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) std::exit(1);
+  auto write = [](HKEY target, const wchar_t* name, const std::wstring& value) {
+    if (RegSetValueExW(target, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                      static_cast<DWORD>((value.size()+1)*sizeof(wchar_t))) != ERROR_SUCCESS) std::exit(1);
+  };
+  std::wstring method;
+  if (token == L"METHODSTAGE") {
+    wchar_t stage[32768]{}, selected[256]{};
+    GetEnvironmentVariableW(L"NATIVEIME_TEST_METHOD_STAGE", stage, _countof(stage));
+    DWORD bytes = sizeof(selected);
+    if (!stage[0] || RegQueryValueExW(key, L"InputMethod", nullptr, nullptr,
+        reinterpret_cast<BYTE*>(selected), &bytes) != ERROR_SUCCESS) std::exit(1);
+    method = selected;
+    HKEY scoped = nullptr;
+    const std::wstring subkey = std::wstring(path) + L"\\Engines\\quail";
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_SET_VALUE,
+                       nullptr, &scoped, nullptr) != ERROR_SUCCESS) std::exit(1);
+    write(scoped, L"Repository", stage);
+    write(scoped, L"EngineExecutable", std::wstring(stage) + L"\\runtime\\nelisp.exe");
+    RegCloseKey(scoped);
+  } else { method = token.substr(7); write(key, L"InputMethod", method); }
+  static unsigned generation = 0;
+  write(key, L"InputMethodGeneration", std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(++generation));
+  RegCloseKey(key);
+  const std::string expected = "METHOD " + std::string(method.begin(), method.end());
+  const ULONGLONG deadline = GetTickCount64() + 60000;
+  while (GetTickCount64() < deadline) {
+    if (MethodTestRequest("METHOD CURRENT") == expected && MethodTestRequest("DIAG CHILD-PID") != old) {
+      std::printf("METHOD_PUBLISHED %s\n", expected.c_str());
+      return;
+    }
+    PumpMessages(100);
+  }
+  std::fprintf(stderr, "Input method publication timed out\n"); std::exit(1);
+}
+
 void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
                ITfThreadMgr* thread_mgr, TfClientId client_id,
                ITfContext* const contexts[2], DocumentStore* const stores[2],
                ITfDocumentMgr* const documents[2],
                const std::wstring& script) {
+  struct HeldMirror {
+    HANDLE map = nullptr, writer = nullptr; NativeStateMirror* view = nullptr; LONG sequence = 0;
+    void Clear() {
+      if (view) { ReleaseStateMirror(view, sequence, writer); UnmapViewOfFile(view); view = nullptr; }
+      if (map) { CloseHandle(map); map = nullptr; }
+      if (writer) { CloseHandle(writer); writer = nullptr; }
+    }
+    ~HeldMirror() { Clear(); }
+  } held;
   std::wstringstream stream(script);
   std::wstring token;
   size_t active = 0;
+  bool alias_next = false;
   while (stream >> token) {
-    if (token == L"CTX1" || token == L"CTX2") {
+    if (token == L"SKKSERV0" || token == L"SKKSERV1") {
+      wchar_t key_name[256]{}; GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", key_name, 256);
+      HKEY key = nullptr; LONG status = ERROR_ACCESS_DENIED;
+      if (std::wstring(key_name).starts_with(L"Software\\NativeIME-test-") &&
+          RegOpenKeyExW(HKEY_CURRENT_USER, key_name, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        DWORD enabled = token == L"SKKSERV1" ? 1 : 0;
+        status = RegSetValueExW(key, L"SkkServEnable", 0, REG_DWORD, reinterpret_cast<BYTE*>(&enabled), sizeof(enabled));
+        RegCloseKey(key);
+      }
+      std::printf("SKKSERV toggle status=%ld\n", status); continue;
+    }
+    if (token == L"MIRRORUNLOCK") { held.Clear(); std::printf("MIRROR unlocked=1\n"); continue; }
+    if (token == L"MIRRORLOCK") {
+      wchar_t pipe[256]{}; const DWORD n = GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", pipe, 256);
+      if (!n || n >= 256 || held.view) { std::printf("MIRROR lock_failed=1\n"); continue; }
+      held.map = OpenFileMappingW(FILE_MAP_WRITE, FALSE, NativeStateMirrorName(pipe).c_str());
+      auto* view = held.map ? static_cast<NativeStateMirror*>(MapViewOfFile(held.map, FILE_MAP_WRITE, 0, 0, sizeof(NativeStateMirror))) : nullptr;
+      held.writer = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, (NativeStateMirrorName(pipe) + L"-writer").c_str());
+      if (!view || !TryOwnStateMirror(view, &held.sequence, held.writer)) {
+        if (view) UnmapViewOfFile(view); held.Clear(); std::printf("MIRROR lock_failed=1\n"); continue;
+      }
+      held.view = view; std::printf("MIRROR locked=1\n"); continue;
+    }
+    if (token == L"MIRROR") {
+      wchar_t pipe[256]{};
+      const DWORD n = GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", pipe, 256);
+      if (!n || n >= 256) { std::printf("MIRROR unavailable=pipe\n"); continue; } // Private test only.
+      std::wstring suffix(pipe);
+      for (auto& c : suffix) if (c == L'\\' || c == L'/') c = L'_';
+      const auto name = L"Local\\ddskk-ime-state-v1-" + suffix;
+      HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
+      struct Mirror { volatile LONG sequence; char line[8192]; };
+      const auto* view = map ? static_cast<const Mirror*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(Mirror))) : nullptr;
+      if (!view) { if (map) CloseHandle(map); std::printf("MIRROR unavailable=mapping\n"); continue; }
+      const LONG before = view->sequence;
+      char line[8192]{}; memcpy(line, view->line, sizeof(line)-1); MemoryBarrier();
+      const LONG after = view->sequence;
+      std::printf("MIRROR stable=%d line=%s\n", before == after && !(after & 1), line);
+      UnmapViewOfFile(view); CloseHandle(map);
+      continue;
+    }
+    if (token.starts_with(L"BUNDLE:")) {
+      wchar_t root[1024]{}, directory[32768]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", root, _countof(root));
+      GetEnvironmentVariableW(L"NATIVEIME_TEST_BUNDLE_DIRECTORY", directory, _countof(directory));
+      const auto action = token.substr(7);
+      if (!std::wstring(root).starts_with(L"Software\\NativeIME-test-") || !directory[0] ||
+          (action != L"NEW" && action != L"OLD" && action != L"DEFER" && action != L"RESTART")) std::exit(1);
+      const std::wstring request = std::wstring(directory) + L"\\bundle.request";
+      const std::wstring done = std::wstring(directory) + L"\\bundle.done";
+      DeleteFileW(done.c_str());
+      { std::ofstream output(request); output << Utf8FromWide(action); }
+      const auto started = GetTickCount64();
+      const auto deadline = started + 180000;
+      while (GetFileAttributesW(done.c_str()) == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline)
+        PumpMessages(10);
+      std::ifstream result(done); std::string response; std::getline(result, response);
+      std::printf("BUNDLE_RESULT action=%s result=%s pid=%lu wait_ms=%llu timeout=%d\n",
+          Utf8FromWide(action).c_str(), response.c_str(), GetCurrentProcessId(),
+          GetTickCount64() - started, GetTickCount64() >= deadline && response != "OK");
+      std::fflush(stdout);
+      if (response != "OK") std::exit(1);
+      PumpMessages(700);
+      PrintAfterLine(token, stores[active]);
+      continue;
+    } else if (token == L"KEYSTATE:SHIFT" || token == L"KEYSTATE:CLEAR") {
+      BYTE ambient[256]{};
+      ambient[VK_SHIFT] = token == L"KEYSTATE:SHIFT" ? 0x80 : 0;
+      SetKeyboardState(ambient);
+      std::printf("INHERITED_MODIFIERS shift=%d\n", ambient[VK_SHIFT] != 0);
+    } else if (token == L"CONTEXTALIAS") {
+      alias_next = true;
+    } else if (token == L"SETTINGS") {
+      // Exercise the real toolbar item and its core callback, without
+      // posting clicks to any live taskbar or launching an engine.
+      ITfLangBarItemMgr* manager = nullptr;
+      ITfLangBarItem* item = nullptr;
+      ITfLangBarItemButton* button = nullptr;
+      HRESULT hr = thread_mgr->QueryInterface(IID_ITfLangBarItemMgr,
+          reinterpret_cast<void**>(&manager));
+      if (SUCCEEDED(hr)) hr = manager->GetItem(GUID_DdskkSettingsButton, &item);
+      if (SUCCEEDED(hr)) hr = item->QueryInterface(IID_ITfLangBarItemButton,
+          reinterpret_cast<void**>(&button));
+      if (SUCCEEDED(hr)) hr = button->OnMenuSelect(3);
+      PrintHr("ToolbarSettings", hr);
+      if (button) button->Release();
+      if (item) item->Release();
+      if (manager) manager->Release();
+    } else if (token == L"EXITNOW") {
+      wchar_t root[1024]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", root, _countof(root));
+      if (!std::wstring(root).starts_with(L"Software\\NativeIME-test-")) std::exit(1);
+      std::printf("CLIENT_ABRUPT_EXIT pid=%lu\n", GetCurrentProcessId());
+      std::fflush(stdout);
+      ExitProcess(0); // Deliberately skips COM/TIP teardown for dead-PID cleanup.
+    } else if (token.starts_with(L"CORE:")) {
+      wchar_t root[1024]{}, directory[32768]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", root, _countof(root));
+      GetEnvironmentVariableW(L"NATIVEIME_TEST_CORE_DIRECTORY", directory, _countof(directory));
+      if (!std::wstring(root).starts_with(L"Software\\NativeIME-test-") || !directory[0]) std::exit(1);
+      const std::wstring variant = token.substr(5);
+      if (variant == L"DEPLOY" || variant == L"ROLLBACK") {
+        wchar_t action_script[32768]{};
+        GetEnvironmentVariableW(L"NATIVEIME_TEST_CORE_ACTION_SCRIPT", action_script, _countof(action_script));
+        if (!action_script[0]) std::exit(1);
+        const std::wstring action = variant == L"DEPLOY" ? L"deploy" : L"rollback";
+        std::wstring command = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" +
+            std::wstring(action_script) + L"\" -Action " + action + L" -CoreSource \"" +
+            directory + L"\\ddskk-ime-core-B.dll\"";
+        STARTUPINFOW startup{}; startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) std::exit(1);
+        const DWORD wait = WaitForSingleObject(process.hProcess, 15000);
+        DWORD exit_code = 1;
+        if (wait != WAIT_OBJECT_0) { TerminateProcess(process.hProcess, 1); WaitForSingleObject(process.hProcess, 5000); }
+        else GetExitCodeProcess(process.hProcess, &exit_code);
+        std::printf("CORE_ACTION action=%s helper_pid=%lu exit=%lu pid=%lu\n",
+            Utf8FromWide(action).c_str(), process.dwProcessId, exit_code, GetCurrentProcessId());
+        CloseHandle(process.hThread); CloseHandle(process.hProcess); std::fflush(stdout);
+        if (exit_code != 0) std::exit(1);
+        PumpMessages(700);
+        PrintAfterLine(token, stores[active]);
+        continue;
+      }
+      if (variant != L"production" && variant != L"B" && variant != L"bad-abi" &&
+          variant != L"bad-init" && variant != L"missing") std::exit(1);
+      const std::wstring file = std::wstring(directory) + L"\\ddskk-ime-core" +
+          (variant == L"production" ? L"" : L"-" + variant) + L".dll";
+      HKEY key = nullptr;
+      LONG status = RegOpenKeyExW(HKEY_CURRENT_USER, root, 0, KEY_SET_VALUE, &key);
+      if (status == ERROR_SUCCESS) {
+        status = RegSetValueExW(key, L"CoreDll", 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(file.c_str()), static_cast<DWORD>((file.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+      }
+      std::printf("CORE_REQUEST version=%s status=%ld pid=%lu\n",
+          Utf8FromWide(variant).c_str(), status, GetCurrentProcessId()); std::fflush(stdout);
+      if (status != ERROR_SUCCESS) std::exit(1);
+    } else if (token == L"CLIENT") {
+      PumpMessages(30);
+      wchar_t root[1024]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", root, _countof(root));
+      if (!std::wstring(root).starts_with(L"Software\\NativeIME-test-")) std::exit(1);
+      const std::wstring path = std::wstring(root) + L"\\Clients\\" +
+          std::to_wstring(GetCurrentProcessId());
+      HKEY key = nullptr;
+      if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        std::printf("CLIENT missing=1\n");
+      } else {
+        wchar_t mode[64]{};
+        DWORD bytes = sizeof(mode), open = 0, composing = 0, sequence = 0;
+        RegQueryValueExW(key, L"mode", nullptr, nullptr, reinterpret_cast<BYTE*>(mode), &bytes);
+        auto read = [key](const wchar_t* name, DWORD* value) {
+          DWORD size = sizeof(*value);
+          RegQueryValueExW(key, name, nullptr, nullptr, reinterpret_cast<BYTE*>(value), &size);
+        };
+        read(L"open", &open); read(L"composing", &composing); read(L"sequence", &sequence);
+        RegCloseKey(key);
+        std::printf("CLIENT mode=%s open=%lu composing=%lu sequence=%lu\n",
+                    Utf8FromWide(mode).c_str(), open, composing, sequence);
+      }
+    } else if (token == L"PROVIDERREFRESH") {
+      // A value change in the endpoint configuration, on a private key only.
+      wchar_t path[1024]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", path, _countof(path));
+      if (!std::wstring(path).starts_with(L"Software\\NativeIME-test-")) std::exit(1);
+      HKEY key = nullptr;
+      if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ | KEY_SET_VALUE, &key) != ERROR_SUCCESS) std::exit(1);
+      wchar_t value[32768]{}; DWORD bytes = sizeof(value);
+      if (RegQueryValueExW(key, L"Repository", nullptr, nullptr,
+                          reinterpret_cast<BYTE*>(value), &bytes) != ERROR_SUCCESS) std::exit(1);
+      const std::wstring repository = std::wstring(value) + L"\\.";
+      const LSTATUS written = RegSetValueExW(key, L"Repository", 0, REG_SZ,
+          reinterpret_cast<const BYTE*>(repository.c_str()),
+          static_cast<DWORD>((repository.size() + 1) * sizeof(wchar_t)));
+      RegCloseKey(key);
+      if (written != ERROR_SUCCESS) std::exit(1);
+      std::printf("PROVIDER_REFRESH repository_changed=1\n");
+    } else if (token == L"SETTINGSREFRESH" || token == L"DEBUGREFRESH") {
+      // Change a real native setting after a private host replacement. The
+      // next key must consume the watcher notification without reconnecting.
+      wchar_t path[1024]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", path, _countof(path));
+      if (!std::wstring(path).starts_with(L"Software\\NativeIME-test-")) std::exit(1);
+      HKEY key = nullptr;
+      if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) std::exit(1);
+      const bool debug = token == L"DEBUGREFRESH";
+      const DWORD scale = debug ? 1 : 90;
+      const LSTATUS written = RegSetValueExW(key, debug ? L"DllDebug" : L"ModeIndicatorScale", 0, REG_DWORD,
+          reinterpret_cast<const BYTE*>(&scale), sizeof(scale));
+      RegCloseKey(key);
+      if (written != ERROR_SUCCESS) std::exit(1);
+      std::printf(debug ? "SETTINGS_REFRESH debug=1\n" : "SETTINGS_REFRESH scale=90\n");
+    } else if (token.starts_with(L"METHOD:") || token == L"METHODSTAGE") {
+      SwitchTestMethod(token);
+    } else if (token.starts_with(L"ENGINE:")) {
+      wchar_t path[1024]{};
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", path, _countof(path));
+      if (std::wstring(path).starts_with(L"Software\\NativeIME-test-")) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+          const std::wstring id = token.substr(7);
+          RegSetValueExW(key, L"Engine", 0, REG_SZ,
+              reinterpret_cast<const BYTE*>(id.c_str()), static_cast<DWORD>((id.size()+1)*sizeof(wchar_t)));
+          RegCloseKey(key);
+        }
+      }
+    } else if (token == L"KILLHOST" || token == L"KILLCHILD") {
+      wchar_t value[32]{};
+      GetEnvironmentVariableW(L"NATIVEIME_TEST_HOST_PID", value, _countof(value));
+      DWORD pid = wcstoul(value, nullptr, 10);
+      const DWORD parent_pid = pid;
+      if (token == L"KILLCHILD") {
+        wchar_t engine_name[MAX_PATH]{};
+        GetEnvironmentVariableW(L"NATIVEIME_TEST_ENGINE_NAME", engine_name, _countof(engine_name));
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
+        DWORD child = 0;
+        if (Process32FirstW(snapshot, &entry)) do {
+          if (entry.th32ParentProcessID == pid && engine_name[0] &&
+              _wcsicmp(entry.szExeFile, engine_name) == 0) {
+            child = entry.th32ProcessID; break;
+          }
+        } while (Process32NextW(snapshot, &entry));
+        CloseHandle(snapshot); pid = child;
+      }
+      if (pid != 0) {
+        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        const BOOL killed = process && TerminateProcess(process, 1);
+        std::printf("TEST_KILL token=%s parent=%lu target=%lu success=%d error=%lu\n",
+            Utf8FromWide(token).c_str(), parent_pid, pid, killed, killed ? 0 : GetLastError());
+        // A replacement must not overlap the process just terminated by this
+        // owned test token. This wait is outside every TSF callback scope.
+        const bool exited = killed && WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
+        if (process) CloseHandle(process);
+        if (!killed) std::exit(1);
+        if (!exited) std::exit(1);
+      } else {
+        std::printf("TEST_KILL token=%s parent=%lu target=0 success=0\n", Utf8FromWide(token).c_str(), parent_pid);
+        std::exit(1);
+      }
+    } else if (token == L"REFUSEWRITE") {
+      stores[active]->RefuseNextWrite();
+    } else if (token.starts_with(L"REFUSEWRITES")) {
+      stores[active]->RefuseWrites(std::min<DWORD>(10000, wcstoul(token.c_str() + 12, nullptr, 10)));
+    } else if (token.starts_with(L"DENYWRITES") && token.size() > 10) {
+      const auto ms = wcstoul(token.c_str() + 10, nullptr, 10);
+      if (ms && ms <= 10000) stores[active]->DenyWrites(ms);
+    } else if (token.starts_with(L"WAITREMAP")) {
+      WaitForRemap(std::min<DWORD>(10000, wcstoul(token.c_str() + 9, nullptr, 10)));
+    } else if (token.starts_with(L"KEYGAP")) {
+      scripted_key_gap = std::min<DWORD>(20, wcstoul(token.c_str() + 6, nullptr, 10));
+    } else if (token == L"ASYNCWRITE") {
+      stores[active]->DelayWrites();
+    } else if (token == L"ASYNCFLUSH") {
+      stores[active]->FlushWrites();
+      // Confirmation deliberately schedules fresh keys after unlock. Drain
+      // those queued continuations before observing the completed flush;
+      // never execute them from within the text-store write lock.
+      PumpMessages(0);
+    } else if (token == L"DENYWRITE") {
+      stores[active]->DenyNextWrite();
+    } else if (token == L"APPCLEAR") {
+      stores[active]->ApplicationClear();
+    } else if (token == L"APPENDCOMPOSITION") {
+      ITfContextOwnerCompositionServices* services = nullptr;
+      HRESULT hr = contexts[active]->QueryInterface(
+          IID_ITfContextOwnerCompositionServices,
+          reinterpret_cast<void**>(&services));
+      if (SUCCEEDED(hr)) {
+        hr = services->TerminateComposition(nullptr);
+        services->Release();
+      }
+      PrintHr("ApplicationEndComposition", hr);
+    } else if (token == L"CTX1" || token == L"CTX2") {
       active = token == L"CTX1" ? 0 : 1;
       const HRESULT hr = thread_mgr->SetFocus(documents[active]);
       PrintHrStr(Utf8FromWide(token), hr);
@@ -1000,6 +1770,31 @@ void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
       const size_t observed = token == L"CHECK1" ? 0 : 1;
       PrintAfterLine(token, stores[observed]);
       continue;
+    } else if (token.starts_with(L"SETTLE")) {
+      wchar_t* end = nullptr;
+      const unsigned long milliseconds = wcstoul(token.c_str() + 6, &end, 10);
+      if (end == token.c_str() + 6 || milliseconds == 0 || milliseconds > 60000 ||
+          (*end != L'\0' && (*end != L':' || end[1] == L'\0'))) {
+        PrintHrStr("InvalidSettle:" + Utf8FromWide(token), E_INVALIDARG);
+        std::exit(1);
+      }
+      Settle(key_sink, keystroke_mgr, contexts[active], stores[active],
+             static_cast<DWORD>(milliseconds), token);
+      if (*end == L':') {
+        PrintAfterLine(end + 1, stores[active]);
+        continue;
+      }
+    } else if (token.starts_with(L"WAITACK")) {
+      wchar_t* end = nullptr;
+      const auto milliseconds = wcstoul(token.c_str() + 7, &end, 10);
+      wchar_t* count_end = nullptr;
+      const auto count = *end == L':' ? wcstoul(end + 1, &count_end, 10) : 0;
+      if (milliseconds == 0 || milliseconds > 30000 || count == 0 || count > 100 ||
+          !count_end || *count_end != L'\0') {
+        PrintHrStr("InvalidWaitAck:" + Utf8FromWide(token), E_INVALIDARG);
+        std::exit(1);
+      }
+      WaitLocalAcks(static_cast<DWORD>(milliseconds), count);
     } else if (token.size() > 4 && token.starts_with(L"WAIT")) {
       // Provider conversion completes through the TSF thread's message
       // queue. Sleeping here starves that queue and cannot test async IME
@@ -1017,7 +1812,22 @@ void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
     } else {
       KeyEvent key{};
       if (TokenToKey(token, &key)) {
-        SendScriptedKey(key_sink, keystroke_mgr, contexts[active], key, token);
+        if (alias_next) {
+          auto* alias = new InlineContextAlias(contexts[active]);
+          IUnknown* base_identity = nullptr;
+          IUnknown* alias_identity = nullptr;
+          contexts[active]->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&base_identity));
+          alias->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&alias_identity));
+          std::printf("CONTEXT_ALIAS distinct=%d same_identity=%d\n",
+                      alias != contexts[active], base_identity == alias_identity);
+          if (base_identity) base_identity->Release();
+          if (alias_identity) alias_identity->Release();
+          SendScriptedKey(key_sink, keystroke_mgr, alias, key, token);
+          alias->Release();
+          alias_next = false;
+        } else {
+          SendScriptedKey(key_sink, keystroke_mgr, contexts[active], key, token);
+        }
       } else {
         PrintHrStr("UnknownToken:" + Utf8FromWide(token), E_INVALIDARG);
       }
@@ -1029,7 +1839,34 @@ void RunScript(ITfKeyEventSink* key_sink, ITfKeystrokeMgr* keystroke_mgr,
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  // /MD targets share stdout. Buffer callback diagnostics until the existing
+  // feed boundary flush, after timing. This does not change measured budgets.
+  static char diagnostic_buffer[1024 * 1024];
+  if (std::setvbuf(stdout, diagnostic_buffer, _IOFBF, sizeof(diagnostic_buffer))) return 2;
+  wchar_t private_key[1024]{}, private_pipe[256]{}, private_dll[32768]{};
+  GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", private_key, _countof(private_key));
+  GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", private_pipe, _countof(private_pipe));
+  GetEnvironmentVariableW(L"DDSKK_HARNESS_DLL_PATH", private_dll, _countof(private_dll));
+  if (!std::wstring(private_key).starts_with(L"Software\\NativeIME-test-") ||
+      (!std::wstring(private_pipe).starts_with(L"\\\\.\\pipe\\ddskk-test-") &&
+       !std::wstring(private_pipe).starts_with(L"\\\\.\\pipe\\EH5-")) || !private_dll[0]) {
+    std::fprintf(stderr, "tsf-host requires private registry/pipe and an explicit DLL; use run-harness.ps1\n");
+    return 2;
+  }
   SetConsoleOutputCP(CP_UTF8);
+  wchar_t metadata_test[16]{};
+  GetEnvironmentVariableW(L"NATIVEIME_TEST_METADATA_TRACE", metadata_test, _countof(metadata_test));
+  const auto arm_metadata_trace = [&]() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, private_key, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+      const DWORD pid = GetCurrentProcessId();
+      const ULONGLONG until = GetTickCount64() + 30000;
+      RegSetValueExW(key, L"MetadataTracePid", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&pid), sizeof(pid));
+      RegSetValueExW(key, L"MetadataTraceUntil", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&until), sizeof(until));
+      RegCloseKey(key);
+    }
+  };
+  if (wcscmp(metadata_test, L"1") == 0) arm_metadata_trace();
   // Join every argument: callers (notably PowerShell's Start-Process) may
   // deliver the space-separated script as one argv entry per token.
   std::wstring script;
@@ -1076,7 +1913,13 @@ int wmain(int argc, wchar_t** argv) {
       break;
     }
 
-    hr = thread_mgr->Activate(&client_id);
+    ITfThreadMgrEx* isolated_manager = nullptr;
+    hr = thread_mgr->QueryInterface(IID_ITfThreadMgrEx,
+        reinterpret_cast<void**>(&isolated_manager));
+    if (SUCCEEDED(hr)) {
+      hr = isolated_manager->ActivateEx(&client_id, TF_TMAE_NOACTIVATETIP);
+      isolated_manager->Release();
+    }
     if (FAILED(hr)) {
       PrintHr("ThreadMgr::Activate", hr);
       break;
@@ -1202,48 +2045,28 @@ int wmain(int argc, wchar_t** argv) {
     // back to routing keys through ITfKeystrokeMgr, which reaches TSF's
     // instance instead.
     tip = CreateTipFromDllPath();
-    hr = tip != nullptr
-        ? S_OK
-        : CoCreateInstance(CLSID_DdskkTextService, nullptr,
-                          CLSCTX_INPROC_SERVER, IID_ITfTextInputProcessor,
-                          reinterpret_cast<void**>(&tip));
+    hr = tip != nullptr ? S_OK : E_FAIL;
     std::printf("TIP_DIRECT create hr=%08lx\n", static_cast<unsigned long>(hr));
     if (SUCCEEDED(hr)) {
-      // TSF may have auto-activated its own instance of this TIP at
-      // thread-manager activation (the profile stays session-active once
-      // force-activated in an earlier run), and that instance holds the
-      // key-event-sink slot for its client id. Register the direct
-      // instance under a separate client id so both can coexist.
-      // {D3B26A70-5C11-4B41-9ED4-6E0371C9E1B3} -- harness-local, random.
-      static const GUID kHarnessClientGuid = {
-          0xd3b26a70, 0x5c11, 0x4b41,
-          {0x9e, 0xd4, 0x6e, 0x03, 0x71, 0xc9, 0xe1, 0xb3}};
+      // ActivateEx disabled automatic TIP activation. Use the manager's
+      // activated client id; a GetClientId-only id is not an active client.
       TfClientId direct_client_id = client_id;
-      ITfClientId* client_id_source = nullptr;
-      if (SUCCEEDED(thread_mgr->QueryInterface(
-              IID_ITfClientId, reinterpret_cast<void**>(&client_id_source)))) {
-        TfClientId fresh = TF_CLIENTID_NULL;
-        if (SUCCEEDED(client_id_source->GetClientId(kHarnessClientGuid,
-                                                    &fresh)) &&
-            fresh != TF_CLIENTID_NULL) {
-          direct_client_id = fresh;
-        }
-        client_id_source->Release();
-      }
       std::printf("TIP_DIRECT client_id=%u (host=%u)\n",
                   static_cast<unsigned>(direct_client_id),
                   static_cast<unsigned>(client_id));
-      hr = tip->Activate(thread_mgr, direct_client_id);
+      auto* direct_manager = new DirectThreadMgr(thread_mgr);
+      hr = tip->Activate(direct_manager, direct_client_id);
+      direct_manager->Release();
       std::printf("TIP_DIRECT activate hr=%08lx\n",
                   static_cast<unsigned long>(hr));
-      // Activate() builds all the state the key path needs (thread
-      // manager, client id, settings, engine connection) BEFORE its
-      // AdviseKeyEventSink call, and only that advise can fail here (TSF
-      // rejects a second foreground key sink on the thread when its own
-      // auto-activated instance holds one). Sink registration is
-      // irrelevant to direct driving -- we call OnTestKeyDown/OnKeyDown
-      // ourselves -- so proceed with the sink either way.
       tip_activated = true;
+      if (FAILED(hr)) break;
+      // Full TIP/langbar activation can reset this minimal host's initially
+      // open compartment. Establish the same open starting condition again
+      // after activation, through Windows' real compartment and event sink.
+      hr = SetKeyboardOpen(thread_mgr, client_id, true);
+      PrintHr("TIP_DIRECT post-activate open", hr);
+      if (FAILED(hr)) break;
       if (FAILED(tip->QueryInterface(IID_ITfKeyEventSink,
                                      reinterpret_cast<void**>(&key_sink)))) {
         key_sink = nullptr;
@@ -1258,8 +2081,19 @@ int wmain(int argc, wchar_t** argv) {
     } else {
       std::printf("KEY_ROUTE direct=key_sink\n");
     }
+    if (wcscmp(metadata_test, L"after") == 0) {
+      // Exercise real watcher/message dispatch after the dormant service is active.
+      PumpMessages(500);
+      arm_metadata_trace();
+      PumpMessages(1500);
+      std::printf("METADATA_AFTER_ACTIVATE armed=1 pumped_ms=2000\n");
+    }
     std::fflush(stdout);
     if (!script.empty()) {
+      // Drain deferred TSF focus/activation notifications before accepting
+      // input. A notification left from SetFocus can otherwise terminate
+      // the composition created by the first scripted character.
+      PumpMessages(500);
       ITfContext* contexts[2] = {context, context2};
       DocumentStore* stores[2] = {store, store2};
       ITfDocumentMgr* documents[2] = {doc_mgr, doc_mgr2};

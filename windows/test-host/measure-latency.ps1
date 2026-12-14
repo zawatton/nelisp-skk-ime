@@ -17,7 +17,14 @@ param(
   [double]$MaxLimitMs = 25.0,
   [switch]$Enforce,
   [string]$DllPath = "",
-  [int]$ColdLoadSleepSec = 12
+  [int]$ColdLoadSleepSec = 12,
+  [string]$EngineExecutablePath = "",
+  [string]$EngineHostPath = "",
+  [string]$RepositoryPath = "",
+  [string]$TsfHostExe = "",
+  [string]$CoreDllPath = "",
+  [string]$CoreTestDirectory = "",
+  [string]$ArtifactDirectory = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +34,9 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $OutputEncoding = $utf8
 if ($KeyCount -lt 2 -or ($KeyCount % 2) -ne 0) {
   throw 'KeyCount must be an even number of at least 2.'
+}
+if ([string]::IsNullOrWhiteSpace($EngineExecutablePath)) {
+  throw 'Explicit EngineExecutablePath is required; no installed runtime default.'
 }
 
 $scriptRoot = $PSScriptRoot
@@ -50,12 +60,23 @@ $previousCompact = $env:NELISP_IME_HARNESS_COMPACT
 $env:DDSKK_HARNESS_DLL_PATH = $DllPath
 $env:NELISP_IME_HARNESS_COMPACT = '1'
 try {
-  $repository = [IO.Path]::GetFullPath((Join-Path $scriptRoot '..\..'))
-  $engineHost = Join-Path $repository 'windows\build\Release\ddskk-engine-host.exe'
-  $output = & powershell -ExecutionPolicy Bypass -File $runHarness `
-    -Script $keyScript -ColdLoadSleepSec $ColdLoadSleepSec `
-    -EngineHostPath $engineHost -RepositoryPath $repository `
-    -TsfHostTimeoutSec 300 2>&1
+  $repository = if ([string]::IsNullOrWhiteSpace($RepositoryPath)) {
+    [IO.Path]::GetFullPath((Join-Path $scriptRoot '..\..'))
+  } else { [IO.Path]::GetFullPath($RepositoryPath) }
+  $engineHost = if ([string]::IsNullOrWhiteSpace($EngineHostPath)) {
+    Join-Path $repository 'windows\build\Release\ddskk-engine-host.exe'
+  } else { [IO.Path]::GetFullPath($EngineHostPath) }
+  $harnessArguments = @('-ExecutionPolicy','Bypass','-File',$runHarness,
+    '-Script',$keyScript,'-ColdLoadSleepSec',"$ColdLoadSleepSec",
+    '-EngineHostPath',$engineHost,'-EngineExecutablePath',[IO.Path]::GetFullPath($EngineExecutablePath),
+    '-RepositoryPath',$repository,'-TsfHostTimeoutSec','300')
+  foreach ($parameter in @('TsfHostExe','CoreDllPath','CoreTestDirectory','ArtifactDirectory')) {
+    $value = Get-Variable -Name $parameter -ValueOnly
+    if (-not [string]::IsNullOrWhiteSpace($value)) {
+      $harnessArguments += @("-$parameter", [IO.Path]::GetFullPath($value))
+    }
+  }
+  $output = & powershell @harnessArguments 2>&1
   if ($LASTEXITCODE -ne 0) {
     $output | ForEach-Object { Write-Host $_ }
     throw "run-harness failed with exit code $LASTEXITCODE"

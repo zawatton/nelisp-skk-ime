@@ -1,0 +1,13 @@
+#+TITLE: Prevent registered-word redelivery during copy and paste
+
+* S1 Registration delivery
+
+** S1.1 Reproduce stale registered-word insertion with synthetic input
+pending
+
+** S1.2 Correct the responsible delivery path and pass focused regressions
+pending
+
+** S1.3 Deploy and verify actual application copy and paste
+pending
+#+NOTE: Actual application is Windows Terminal. After the user's IME profile switch, current core 493965ea was verified in loaded modules and the CORE active log. Current-code synthetic witnesses are negative and do not establish the user's cause. Actual registration and paste verification remains pending.

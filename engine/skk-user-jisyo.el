@@ -85,14 +85,10 @@
 ;;     ;; okuri-nasi entries.
 ;;     かんじ /漢字/幹事/感じ/
 ;;
-;; v1 LIMITATION (deliberate): the `[okurigana/candidates.../]' ranking
-;; blocks inside an okuri-ari entry are read (so they don't corrupt
-;; parsing) and then DISCARDED -- only the plain candidate list ahead
-;; of the first `[' is kept.  This engine never reproduces those bracket
-;; blocks when writing either; every entry this module writes is a
-;; flat plain-candidate list, which remains valid SKK-JISYO (any SKK
-;; tool that doesn't understand the bracket refinement already falls
-;; back to exactly this plain list).
+;; Okuri ranking blocks are preserved independently of the plain search
+;; frontier, and updated by the same engine-only learning writer.
+;; Local conversion certifies the ordinary okuri options; other options
+;; remain engine-owned.
 ;;
 ;; Runtime facts this file was written against (probed empirically on
 ;; the actual `nelisp.exe' / `nelisp-markerfix2.exe' standalone build
@@ -221,6 +217,37 @@
   "MIDASI (string) -> ordered list of candidate strings.
 The first element is the most recently confirmed candidate for that
 midasi; the list never contains a duplicate (per `equal').")
+
+(defvar ddskk-user-jisyo--okuri-blocks (make-hash-table :test 'equal)
+  "MIDASI -> ordered (OKURI . CANDIDATES) blocks in DDSKK file order.")
+(defvar ddskk-user-jisyo--sections (make-hash-table :test 'equal)
+  "MIDASI -> ari/nasi context retained while loading ordinary source files.
+The existing bare-key table still cannot represent both contexts at once.")
+
+(defun ddskk-user-jisyo--blocks (fields)
+  "Extract the non-nested DDSKK okuri records from FIELDS."
+  (let (blocks current words)
+    (dolist (field fields)
+      (cond
+       ((equal field "]")
+        (when current (push (cons current (nreverse words)) blocks))
+        (setq current nil words nil))
+       ((and (> (length field) 0) (= (aref field 0) ?\[))
+        (setq current (substring field 1) words nil))
+       (current (push field words))))
+    (nreverse blocks)))
+
+(defun ddskk-user-jisyo--record-okuri (key word okuri)
+  "Update the matching block in place; append new okuri after old blocks."
+  (when (and (stringp okuri) (> (length okuri) 0)
+             (eq (or (gethash key ddskk-user-jisyo--sections)
+                     (if (ddskk-user-jisyo--okuri-ari-p key) 'ari 'nasi)) 'ari))
+    (let* ((blocks (gethash key ddskk-user-jisyo--okuri-blocks))
+           (found (assoc okuri blocks)))
+      (if found
+          (setcdr found (cons word (delete word (cdr found))))
+        (setq blocks (append blocks (list (cons okuri (list word))))))
+      (puthash key blocks ddskk-user-jisyo--okuri-blocks))))
 
 (defvar ddskk-user-jisyo--last-save-error nil
   "The error signalled by the most recent `ddskk-user-jisyo-save', or nil.
@@ -355,15 +382,58 @@ after repeated confirmations of the same word."
 ;; --- Okuri-ari / okuri-nasi classification -----------------------------
 
 (defun ddskk-user-jisyo--okuri-ari-p (midasi)
-  "Return non-nil when MIDASI belongs in the okuri-ari section.
-Per the task spec: a midasi is okuri-ari exactly when its last
-character is an ASCII lowercase letter (e.g. \"かk\", \"たのs\");
-everything else (including the empty string) is okuri-nasi."
-  (and (> (length midasi) 0)
+  "Infer headerless okuri keys from a non-ASCII stem and lowercase suffix.
+Explicit source section headings take precedence during parsing/saving;
+ordinary ASCII abbreviations such as skk belong in okuri-nasi."
+  (and (> (length midasi) 1)
        (let ((c (aref midasi (1- (length midasi)))))
-         (and (>= c ?a) (<= c ?z)))))
+         (and (>= c ?a) (<= c ?z)
+              (let ((index 0) (non-ascii nil))
+                (while (< index (1- (length midasi)))
+                  (when (> (aref midasi index) 127) (setq non-ascii t))
+                  (setq index (1+ index)))
+                non-ascii)))))
 
 ;; --- Parsing (SKK-JISYO -> in-memory table) ------------------------------
+
+(defvar ddskk-user-jisyo--load-dirty nil
+  "Non-nil when loading discarded corrupt candidates or CR line endings.")
+
+(defun ddskk-user-jisyo--clean-candidate (candidate)
+  "Return CANDIDATE without CR/LF, or nil if it has no visible content.
+Keep ordinary candidate text and annotations unchanged.  Control-only
+and whitespace-only fields cannot be inserted or learned as words."
+  (when (stringp candidate)
+    (let ((index 0) (count (length candidate)) (visible nil) (eol nil))
+      ;; Visibility needs only one substantive character. Do not allocate a
+      ;; character list for the overwhelmingly common unchanged candidate.
+      (while (< index count)
+        (let ((ch (aref candidate index)))
+          (when (memq ch '(10 13)) (setq eol t))
+          (unless (or visible (<= ch 32) (and (>= ch 127) (<= ch 159))
+                      (memq ch '(160 5760 8192 8193 8194 8195 8196 8197
+                                 8198 8199 8200 8201 8202 8232 8233 8239
+                                 8287 12288 65279)))
+            (setq visible t)))
+        (setq index (1+ index)))
+      (when visible
+        (if eol
+            (let ((position 0) chars)
+              (while (< position count)
+                (let ((ch (aref candidate position)))
+                  (unless (memq ch '(10 13)) (push ch chars)))
+                (setq position (1+ position)))
+              (apply #'string (nreverse chars)))
+          candidate)))))
+
+(defun ddskk-user-jisyo--clean-candidates (candidates)
+  "Filter CANDIDATES, preserving their order and substantive text."
+  (let (out)
+    (dolist (candidate candidates)
+      (let ((clean (ddskk-user-jisyo--clean-candidate candidate)))
+        (unless (equal clean candidate) (setq ddskk-user-jisyo--load-dirty t))
+        (when clean (push clean out))))
+    (nreverse out)))
 
 (defun ddskk-user-jisyo--split-fields (string)
   "Split STRING on `/' into a list of fields, dropping empty fields.
@@ -380,21 +450,21 @@ scan (mirroring `ddskk-engine--parse-server-reply's style in
     (nreverse fields)))
 
 (defun ddskk-user-jisyo--plain-candidates (fields)
-  "Return FIELDS with every `[...]' okurigana-ranking block dropped.
-Each such block starts with a field beginning with `[' and ends with
-the literal field `]'.  SKK-JISYO's okuri-ari ranking blocks are not
-nested, so one skip flag is enough.  This is the v1 simplification
-documented at the top of this file: only the plain candidate list
-ahead of the first `[' survives."
+  "Return the ordinary FIELDS prefix before the first okuri-ranking block.
+A block starts with a field beginning with `['; stock plain lookup ignores
+the remaining suffix. Ranking blocks are retained separately in
+`ddskk-user-jisyo--okuri-blocks' for serialization and learning."
   (let (out (skipping nil))
     (dolist (field fields)
       (cond
-       (skipping (when (equal field "]") (setq skipping nil)))
+       ;; Stock's ordinary list ends at the first block; even text after its
+       ;; closing bracket is not an ordinary candidate. Blocks are separate.
+       (skipping nil)
        ((and (> (length field) 0) (= (aref field 0) ?\[)) (setq skipping t))
        (t (push field out))))
-    (nreverse out)))
+    (ddskk-user-jisyo--clean-candidates (nreverse out))))
 
-(defun ddskk-user-jisyo--parse-line (line)
+(defun ddskk-user-jisyo--parse-line (line &optional section)
   "Parse one SKK-JISYO entry LINE into (MIDASI . CANDIDATES), or nil.
 Returns nil (\"skip, do not error\") for comment lines (leading `;'),
 blank lines, and any line that does not have the `MIDASI /CAND/.../'
@@ -407,21 +477,47 @@ malformed file."
         (let ((midasi (substring line 0 space))
               (rest (substring line (1+ space))))
           (when (and (> (length rest) 0) (= (aref rest 0) ?/))
-            (let ((candidates (ddskk-user-jisyo--plain-candidates
-                                (ddskk-user-jisyo--split-fields rest))))
-              (and candidates (cons midasi candidates)))))))))
+            (when (string-match "//" rest) (setq ddskk-user-jisyo--load-dirty t))
+            (let* ((fields (ddskk-user-jisyo--split-fields rest))
+                   (mode (or section (gethash midasi ddskk-user-jisyo--sections)
+                             (if (ddskk-user-jisyo--okuri-ari-p midasi) 'ari 'nasi)))
+                   (candidates (if (eq mode 'ari)
+                                   (ddskk-user-jisyo--plain-candidates fields)
+                                 (ddskk-user-jisyo--clean-candidates fields))))
+              (puthash midasi mode ddskk-user-jisyo--sections)
+              (puthash midasi (and (eq mode 'ari) (ddskk-user-jisyo--blocks fields))
+                       ddskk-user-jisyo--okuri-blocks)
+              (cons midasi candidates))))))))
 
-(defun ddskk-user-jisyo--parse-into-table (text table)
+(defun ddskk-user-jisyo--parse-into-table (text table &optional first-key-wins)
   "Parse TEXT (whole SKK-JISYO file contents) and populate TABLE.
 TABLE maps MIDASI -> CANDIDATES, in file order (so a freshly loaded
-file already reflects whatever priority order it was last saved in)."
-  (let ((len (length text)) (pos 0))
+file already reflects whatever priority order it was last saved in).
+FIRST-KEY-WINS selects stock linear lookup's first matching base entry.
+The default keeps chronological last-record semantics for journal replay."
+  (let ((len (length text)) (pos 0) (section nil)
+        (seen (and first-key-wins (make-hash-table :test 'equal))))
+    (when (string-match "\r" text) (setq ddskk-user-jisyo--load-dirty t))
     (while (< pos len)
       (let ((nl pos))
         (while (and (< nl len) (/= (aref text nl) ?\n))
           (setq nl (1+ nl)))
-        (let ((parsed (ddskk-user-jisyo--parse-line (substring text pos nl))))
-          (when parsed (puthash (car parsed) (cdr parsed) table)))
+        (let ((end nl))
+          (while (and (> end pos) (= (aref text (1- end)) ?\r))
+            (setq end (1- end)))
+          (let* ((line (substring text pos end))
+                 (_ (cond ((equal line ";; okuri-ari entries.") (setq section 'ari))
+                          ((equal line ";; okuri-nasi entries.") (setq section 'nasi))))
+                 (space (and seen (ddskk-user-jisyo--index-of line ?\s)))
+                 (key (and space (substring line 0 space)))
+                 ;; Skip before parsing: parse-line also updates okuri blocks.
+                 (parsed (unless (and key (gethash key seen))
+                           (ddskk-user-jisyo--parse-line line section))))
+            (when parsed
+              (when seen (puthash (car parsed) t seen))
+              (if (cdr parsed)
+                  (puthash (car parsed) (cdr parsed) table)
+                (remhash (car parsed) table)))))
         (setq pos (1+ nl))))))
 
 ;; --- Load / Save ------------------------------------------------------
@@ -447,6 +543,12 @@ itself, same contract as the base file."
           (ignore-errors
             (ddskk-user-jisyo--parse-into-table text ddskk-user-jisyo--table)))))))
 
+(defun ddskk-user-jisyo--journal-signature (text)
+  "Return the scalar count and exact journal identity for checkpoint v2."
+  (concat (number-to-string (length text)) " "
+          (if (= (length text) 0) "-"
+            (mapconcat (lambda (char) (format "%06x" char)) text ""))))
+
 (defun ddskk-user-jisyo-load ()
   "Populate the in-memory personal dictionary from disk.
 Called once at engine start.  A missing or unreadable file is NOT an
@@ -462,13 +564,29 @@ journal') over the base file afterwards, so any confirmation recorded
 since the last compaction is not lost across a restart -- see the
 \"v2 (current)\" architecture note at the top of this file."
   (clrhash ddskk-user-jisyo--table)
-  (let ((path (ddskk-user-jisyo-path)))
+  (clrhash ddskk-user-jisyo--okuri-blocks)
+  (clrhash ddskk-user-jisyo--sections)
+  (setq ddskk-user-jisyo--load-dirty nil)
+  (let ((path (ddskk-user-jisyo-path)) checkpoint-v2)
     (when (stringp path)
       (let ((text (ignore-errors (nelisp--syscall-read-file path))))
         (when (stringp text)
+          (dolist (line (split-string text "\n" t))
+            (when (and (> (length line) 16) (equal (substring line 0 16) ";; EG2 revision "))
+              (setq ddskk-user-jisyo-local-revision
+                    (max ddskk-user-jisyo-local-revision (string-to-number (substring line 16))))))
+          (let ((journal (ignore-errors
+                           (nelisp--syscall-read-file (concat path ".journal")))))
+            (when (stringp journal)
+              (setq checkpoint-v2
+                    (member (concat ";; EG2 journal "
+                                    (ddskk-user-jisyo--journal-signature journal))
+                            (split-string text "\n" t)))))
           (ignore-errors
-            (ddskk-user-jisyo--parse-into-table text ddskk-user-jisyo--table))))))
-  (ddskk-user-jisyo--replay-journal)
+            (ddskk-user-jisyo--parse-into-table text ddskk-user-jisyo--table t)))))
+    (unless checkpoint-v2 (ddskk-user-jisyo--replay-journal)))
+  ;; Replay first: only a verified base save may discard the journal.
+  (when ddskk-user-jisyo--load-dirty (ddskk-user-jisyo-flush))
   t)
 
 (defun ddskk-user-jisyo--serialize-entries (entries)
@@ -487,6 +605,10 @@ only, no per-item closures."
       (dolist (candidate (cdr entry))
         (push candidate chunks)
         (push "/" chunks))
+      (dolist (block (gethash (car entry) ddskk-user-jisyo--okuri-blocks))
+        (push "[" chunks) (push (car block) chunks) (push "/" chunks)
+        (dolist (word (cdr block)) (push word chunks) (push "/" chunks))
+        (push "]/" chunks))
       (push "\n" chunks))
     (apply #'concat (nreverse chunks))))
 
@@ -497,15 +619,22 @@ so the file stays parseable (by this module and by other SKK-JISYO
 tools) regardless of which kind of word was learned first."
   (let (ari nasi)
     (maphash (lambda (midasi candidates)
-               (if (ddskk-user-jisyo--okuri-ari-p midasi)
+               (if (eq (or (gethash midasi ddskk-user-jisyo--sections)
+                           (if (ddskk-user-jisyo--okuri-ari-p midasi) 'ari 'nasi)) 'ari)
                    (push (cons midasi candidates) ari)
                  (push (cons midasi candidates) nasi)))
              ddskk-user-jisyo--table)
     (concat ";;; -*- coding: utf-8 -*-\n"
+            (if (fboundp 'ddskk-local-metadata) (ddskk-local-metadata) "")
             ";; okuri-ari entries.\n"
             (ddskk-user-jisyo--serialize-entries ari)
             ";; okuri-nasi entries.\n"
             (ddskk-user-jisyo--serialize-entries nasi))))
+
+(defvar ddskk-engine--learning-worker nil
+  "Non-nil only after the native host negotiates checkpoint worker v2.")
+(defvar ddskk-engine--learning-dirty nil)
+(defvar ddskk-engine--learning-keys nil)
 
 (defun ddskk-user-jisyo-save ()
   "Write the whole in-memory personal dictionary to disk in one call.
@@ -534,6 +663,8 @@ dictionary save must not turn an otherwise-normal keystroke
 confirmation into an ERR response.  Sets
 `ddskk-user-jisyo--last-save-error' to nil on success or to the
 signalled error on failure; never signals itself."
+  (if ddskk-engine--learning-worker
+      (progn (setq ddskk-engine--learning-dirty t) t)
   (setq ddskk-user-jisyo--last-save-error nil)
   (condition-case err
       (let ((path (ddskk-user-jisyo-path))
@@ -548,13 +679,14 @@ signalled error on failure; never signals itself."
         ;; Swallow whatever `write-region' itself reports (see docstring
         ;; above for why it cannot be trusted here) and verify the real
         ;; outcome by reading the path back.
-        (condition-case nil (write-region content nil path) (error nil))
+        (let ((coding-system-for-write 'utf-8-unix))
+          (condition-case nil (write-region content nil path) (error nil)))
         (unless (equal (nelisp--syscall-read-file path) content)
           (signal 'error (list "write-region verification read-back mismatch" path)))
         t)
     (error
      (setq ddskk-user-jisyo--last-save-error err)
-     nil)))
+     nil))))
 
 (defun ddskk-user-jisyo--journal-append (midasi)
   "Append MIDASI's complete current candidate list to the journal.
@@ -573,14 +705,20 @@ must not turn an otherwise-normal keystroke confirmation into an ERR
 response -- the word is still correct in `ddskk-user-jisyo--table' and
 will be captured by the next successful append or by the next
 compaction/flush regardless."
+  (if ddskk-engine--learning-worker
+      (progn
+        (setq ddskk-engine--learning-dirty t)
+        (unless (member midasi ddskk-engine--learning-keys)
+          (push midasi ddskk-engine--learning-keys)))
   (let ((path (ddskk-user-jisyo--journal-path)))
     (when (stringp path)
-      (condition-case nil
-          (write-region
-           (ddskk-user-jisyo--serialize-entries
-            (list (cons midasi (gethash midasi ddskk-user-jisyo--table))))
-           nil path t)
-        (error nil)))))
+      (let ((coding-system-for-write 'utf-8-unix))
+        (condition-case nil
+            (write-region
+             (ddskk-user-jisyo--serialize-entries
+              (list (cons midasi (gethash midasi ddskk-user-jisyo--table))))
+             nil path t)
+          (error nil)))))))
 
 (defun ddskk-user-jisyo--truncate-journal ()
   "Empty the journal file, if one is configured.
@@ -597,9 +735,10 @@ either -- truncating through the same `write-region' path this module
 already relies on for byte-accurate writes is the more conservative
 choice.  A failure here is caught and never propagated, same as every
 other disk operation in this module."
-  (let ((path (ddskk-user-jisyo--journal-path)))
-    (when (stringp path)
-      (condition-case nil (write-region "" nil path) (error nil)))))
+  (unless ddskk-engine--learning-worker
+    (let ((path (ddskk-user-jisyo--journal-path)))
+      (when (stringp path)
+        (condition-case nil (write-region "" nil path) (error nil))))))
 
 (defun ddskk-user-jisyo-flush ()
   "Save the whole table immediately, then empty the journal.
@@ -613,7 +752,14 @@ pending') is left untouched, because it is still the only durable
 record of whatever confirmations have not made it into the base file --
 discarding it on a failed save would silently lose them.  Returns
 `ddskk-user-jisyo-save's own result."
-  (let ((ok (ddskk-user-jisyo-save)))
+  ;; Once local ACK identities exist, compaction must preserve them with
+  ;; the same flushed atomic checkpoint used by the learning transaction.
+  ;; The default path with no local learning retains its original writer.
+  (let ((ok (if (and (boundp 'ddskk-local-operations)
+                     (> (hash-table-count ddskk-local-operations) 0)
+                     (fboundp 'ddskk-local-save))
+                (ddskk-local-save)
+              (ddskk-user-jisyo-save))))
     (when ok
       (setq ddskk-user-jisyo--journal-pending 0)
       (ddskk-user-jisyo--truncate-journal))
@@ -659,19 +805,26 @@ the midasi for the duration of the search (same contract
 `ddskk-engine-server-search' already relies on)."
   (gethash skk-henkan-key ddskk-user-jisyo--table))
 
+(defvar ddskk-user-jisyo-local-revision 0
+  "Revision for host overlay publication; never an input-session epoch.")
+
 (defun ddskk-user-jisyo-record (midasi candidate)
   "Move CANDIDATE to the front of MIDASI's learned candidate list.
 Creates the list if MIDASI has never been learned before."
-  (puthash midasi
-           (ddskk-user-jisyo--move-to-front
-            candidate (gethash midasi ddskk-user-jisyo--table))
-           ddskk-user-jisyo--table))
+  (let ((clean (ddskk-user-jisyo--clean-candidate candidate)))
+    (when clean
+      (setq ddskk-user-jisyo-local-revision (1+ ddskk-user-jisyo-local-revision))
+      (puthash midasi
+               (ddskk-user-jisyo--move-to-front
+                clean (gethash midasi ddskk-user-jisyo--table))
+               ddskk-user-jisyo--table))))
 
 (defun ddskk-user-jisyo-purge (midasi candidate)
   "Remove CANDIDATE from MIDASI's learned list.
 Drops the MIDASI key entirely once its candidate list becomes empty,
 so an emptied entry does not linger as a spurious (but harmless, since
 empty-list and absent-key both `gethash' to nil) table entry."
+  (setq ddskk-user-jisyo-local-revision (1+ ddskk-user-jisyo-local-revision))
   (let ((remaining (ddskk-user-jisyo--remove-equal
                      candidate (gethash midasi ddskk-user-jisyo--table))))
     (if remaining
@@ -712,12 +865,18 @@ PURGE also routes through here) no purge either.  Lookups
 usable; this function is the sole write path into the learned
 dictionary, so gating it here is sufficient on its own."
   (unless ddskk-user-jisyo-learning-disabled
-    (when (and (boundp 'skk-henkan-key) (stringp skk-henkan-key) (stringp word))
+    (setq word (ddskk-user-jisyo--clean-candidate word))
+    (when (and (boundp 'skk-henkan-key) (stringp skk-henkan-key) word)
+      (when ddskk-engine--learning-worker
+        (unless (member skk-henkan-key ddskk-engine--learning-keys)
+          (push skk-henkan-key ddskk-engine--learning-keys)))
       (if purge
           (progn
             (ddskk-user-jisyo-purge skk-henkan-key word)
             (ddskk-user-jisyo-flush))
         (ddskk-user-jisyo-record skk-henkan-key word)
+        (when (boundp 'skk-henkan-okurigana)
+          (ddskk-user-jisyo--record-okuri skk-henkan-key word skk-henkan-okurigana))
         (ddskk-user-jisyo--journal-append skk-henkan-key)
         (setq ddskk-user-jisyo--journal-pending
               (1+ ddskk-user-jisyo--journal-pending))))))

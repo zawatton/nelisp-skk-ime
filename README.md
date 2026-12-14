@@ -8,6 +8,12 @@ while Sumi provides the indicator, candidate window, and settings UI.
 
 ## Layout
 
+This repository is also the `packages/nelisp-skk-ime` package in
+`nelisp-ime`. Its `src/nelisp-ime-ddskk.el` adapter registers `ddskk`
+with the shared engine registry, alongside `quail`. The combined native
+package and Windows engine selector are documented in
+[`nelisp-ime/platform/windows/README-engines.org`](../../platform/windows/README-engines.org).
+
 ```
 vendor/ddskk/          DDSKK itself (git submodule, unmodified upstream source)
 engine/                Elisp adapter and dispatcher loaded by the NeLisp engine process

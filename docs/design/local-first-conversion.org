@@ -1,0 +1,2447 @@
+#+TITLE: Local-first DDSKK conversion: design and LF1 measurements
+#+DATE: 2026-10-06
+
+* Decision and scope
+The TSF core should own ordinary conversion: reading construction, dictionary
+lookup, ordered candidate traversal, cancel and document commit. It reads an
+immutable shared memory-mapped dictionary generation and a small user overlay.
+No ordinary conversion or subsequent key waits for the engine. NeLisp DDSKK
+remains an asynchronous learning/registration/advanced-feature service. Emacs
+is an optional inline display consumer, never a required engine process.
+
+LF1 changes only this design, the S1 ledger and windows/proto. The prototype
+is not connected to windows/CMakeLists.txt or any DLL. It establishes lookup
+cost, not DDSKK state-machine equivalence or the S2.3 <=30 ms target.
+
+* Evidence from the current implementation
+- windows/src/realtime_frontend.{h,cpp}: native romaji, mode transitions,
+  pending prefixes, raw_keys, local q and RestorePreedit already exist.
+  preview_reading deliberately excludes pending romaji and okuri.
+- windows/src/text_service.cpp: BeginProviderConversion calls ConvertKeys
+  on a worker; provider_sequence rejects stale replies. ApplyProviderResult
+  requests a TSF edit, updates candidate UI and replays deferred provider keys.
+  Candidate control and commit still call the engine. Retry restoration uses
+  candidate identity, because late learning can reorder candidates.
+- windows/src/engine_client.cpp and windows/host/main.cpp: named-pipe requests
+  enter a serialized engine transaction. CONTROL CONVERT-KEYS restores/replays
+  the reading. Engine SERVER requests synchronously re-enter the host's
+  dictionary lookup. Dispatch emits existing opt-in wall/CPU phase traces.
+- engine/ddskk-engine.el: native DDSKK loaded through the compatibility layer,
+  checkpoint/replay, raw state serialization, registration overlay and per-client
+  sessions; search configuration at lines 1391-1455.
+- engine/skk-ime-session.el: DDSKK keymap precedence (abbrev before other modes),
+  command dispatch, checkpoint/restore and registration/control semantics.
+- engine/skk-input-rules.el and skk-rule-tree-cache.el: selected/custom input
+  rule profiles. ROMAJI RULES 1 exports engine rules to the native frontend.
+- engine/skk-user-jisyo.el: UTF-8 table plus append journal, full checkpoint
+  compaction, move-to-front learning, immediate purge flush and candidate hygiene.
+- vendor/ddskk/skk.el: skk-search, skk-henkan-1, skk-kakutei,
+  skk-compute-henkan-lists, skk-select-words-from-list,
+  skk-update-jisyo-original and skk-update-jisyo-1.
+- vendor/ddskk/skk-macs.el: skk-nunion; vendor/ddskk/skk-num.el:
+  normalized numeric keys, template expansion and #4 recursive lookup.
+
+* Search source split
+Stock skk-search-prog-list in vendor/ddskk/skk-vars.el:438 contains the
+following sources in order. The core must carry an explicit source plan,
+not assume every installation has only one large dictionary.
+
+| Stock source | Proposed ownership and requirement |
+|--------------+------------------------------------|
+| skk-search-kakutei-jisyo-file | Local indexed file; preserve its special immediate-confirm semantics, initially engine until oracle passes |
+| skk-tankan-search wrapping large jisyo | Engine: radical/stroke/special @ search |
+| skk-search-jisyo-file initial jisyo | Local optional indexed tier in configured order |
+| skk-search-jisyo-file personal jisyo | Local overlay; engine is the sole persistent writer |
+| skk-okuri-search | Engine initially; auto-okuri is more than exact key lookup |
+| skk-search-cdb-jisyo | Builder can import CDB as a typed tier; engine until importer parity exists |
+| skk-search-jisyo-file large jisyo | Local shared mmap tier |
+| skk-search-server aux large jisyo | Local imported snapshot where available; remote/network-only sources asynchronous, engine fallback when required |
+| skk-search-ja-dic-maybe | Engine until compatible adapter exists |
+| skk-search-extra-jisyo-files | Local indexed files, preserving their concatenation and filtering behavior |
+| skk-search-katakana-maybe | Local generated terminal tier after dictionaries, enabled only by matching setting |
+| skk-search-sagyo-henkaku-maybe | Engine initially; special conjugation |
+| skk-search-itaiji | Local indexed special tier after matching its single-character guard |
+
+The current engine replaces this entire default list with
+ddskk-user-jisyo-search then ddskk-engine-server-search; optionally
+skk-search-katakana-maybe is appended. The host shared tier merges configured
+DictionaryFiles in first-occurrence order, then can relay to a configured
+server. These current supported sources are the initial local scope.
+Uninstalled stock features must not be advertised as supported already.
+Alternate numbered search lists and arbitrary Lisp search/end hooks require
+the engine unless the exported configuration explicitly certifies a local
+equivalent. A finite capability digest selects the path before conversion.
+
+** Candidate order, identity and laziness
+skk-search stops at the first nonempty source and advances
+skk-current-search-prog-list. skk-henkan-1 asks further sources only when
+necessary, unioning results with skk-nunion. Therefore a flattened eager
+union can be cached internally, but the visible frontier and source exhaustion
+must remain DDSKK-equivalent, including when the candidate menu opens.
+Space/next/previous/page/select and Enter operate entirely on the pinned
+local candidate state. Exhaustion starts registration only after all enabled
+sources are actually exhausted; an unavailable source is not a miss.
+
+Store raw candidate identity, displayed word and annotation separately.
+DDSKK union uses equal on the full values; the current host shared merge
+deduplicates the word before ';' while preserving the first annotation.
+These are different policies at different boundaries. Preserve them explicitly
+in the current-engine compatibility plan; use stock DDSKK as the final oracle,
+and document any deliberately corrected current-engine difference.
+Do not insert ';annotation' into the document. Lisp-expression candidates,
+ignored-word expressions and hooks are engine features; never evaluate them
+as native code or display their source as an ordinary word.
+
+* Okuri, modes and input behavior
+** Okuri-nasi and okuri-ari
+An okuri-nasi key is the completed reading. An okuri-ari key combines the
+hiragana stem and roman okuri discriminator, e.g. KaKu -> かk with resolved
+okuri く. The uppercase boundary and rule tree, not a guessed last byte,
+determine that key; ASCII abbrev readings must carry a separate mode flag.
+Do not normalize kana, punctuation or Unicode beyond DDSKK's actual rules.
+Retain stem, okuri letter, resolved okuri, pending prefix, raw input and
+editing/cancel policy independently. Complete okuri can trigger conversion
+without Space; another Space advances candidates rather than reconverting.
+
+SKK entries retain plain fields and each [okuri/candidates/] block.
+Stock skk-select-words-from-list returns only matching-block candidates
+when skk-henkan-okuri-strictly is true; with strict-okuri-precedence it unions
+matching candidates before plain ones; otherwise it returns plain candidates.
+Missing blocks, cancellation retaining/deleting okuri, Backspace inside an
+unresolved okuri prefix and automatic conversion must all follow the oracle.
+Current host MergeBuiltinCandidates and user --plain-candidates discard
+blocks. Consequently today's strict toggle cannot reproduce stock block
+ranking. The future index preserves blocks; LF1 raw views already preserve
+them, but its PlainCandidates intentionally does not implement ranking.
+This discrepancy must be fixed in coordinated engine learning/export too,
+otherwise later compaction would erase locally preserved ranking.
+
+** Numeric conversion
+Stock skk-num-compute-henkan-key normalizes fullwidth digits, strips grouping
+commas and replaces numeric runs (optionally decimal runs) with '#', keeping
+the original numeric list. skk-search can union exact and numeric searches
+for numeric-enabled programs. Candidate templates support #0 unchanged,
+#1 fullwidth, #2 digitwise kanji, #3 positional kanji, #4 dictionary relookup,
+#5 financial kanji, #8 grouping and #9 shogi. Template/raw identity is distinct
+from displayed expansion. Numeric learning can use the normalized template
+key; #4 also has numeric-key update semantics (skk-num-update-jisyo).
+Implement pure expansions locally only after stock-oracle coverage, retaining
+leading zeros, multiple runs, decimals, large numbers and annotation behavior.
+Initially route numeric features, recursive #4 and expression candidates to
+the engine. An exact mmap lookup is not numeric conversion support.
+
+** Abbrev, katakana and rules
+Abbrev starts with '/' and uses the abbrev keymap; lookup must retain the
+literal ASCII key and mode (case, digits and punctuation included). It must
+not accidentally romaji-convert or classify Latin keys as okuri stems.
+Ordinary katakana mode and q toggles stay in RealtimeFrontend. Katakana
+candidate generation is a distinct last search source, gated by the setting;
+it must not preempt an existing dictionary candidate.
+Use the engine-exported rule tree/profile and settings digest. Preserve n,
+nn, n', carry/remainder, doubled consonants, punctuation, z sequences and
+custom rules. Persist a last-known verified export so ordinary typing and
+conversion work without a running engine. Unknown rule/profile digests route
+unsupported commands explicitly; do not silently substitute default romaji.
+
+** Registration
+Empty confirmed search or candidate exhaustion opens the engine registration
+editor. Send one explicit handover containing session/context epoch, reading,
+mode, okuri, raw input, candidate frontier and selected identity. The future
+protocol needs state import; today's ConvertKeys replay is a compatibility
+fallback, not an asynchronous learning operation. Registration remains modal
+and can nest; cancellation restores the pre-registration reading/candidate
+checkpoint. Registration commit returns a validated candidate plus a learning
+delta, updates the local overlay and commits once. New local conversions need
+not await unrelated registration or learning in another application.
+
+* Shared index and publication
+** Proposed production format (not yet implemented)
+Use fixed-width little-endian offsets, never process pointers, with magic,
+schema, file length, generation, source/config/rule digests, source content
+hashes, checksum and build completion marker. Sorted UTF-8 key table points
+to source-specific candidate vectors and a string pool. Candidate records
+retain raw word/template, annotation, source rank, flags and typed okuri-block
+vectors. Keep user ranking as its own generation/overlay; do not bake its
+priority into an unchangeable shared list. Reject unknown versions, overflow,
+out-of-bounds/overlapping sections, malformed UTF-8 and incomplete publication.
+Builder parses source files off the keystroke thread. Record bad-line counts;
+never silently treat a missing dictionary as an empty successful generation.
+
+Build a new uniquely named file, flush, validate, then atomically publish a
+small manifest. Readers open read-only with delete sharing, pin the mapping
+for a composition, and map the next generation only at a safe boundary.
+Old mappings remain valid until their final reader releases them. No in-place
+editing under readers; cap generation retention and validate file access
+permissions. Mapped pages are shared through the OS cache across app processes.
+Measure private bytes separately from mapped bytes and working set.
+
+** LF1 experimental format
+windows/proto/mmap_index.h defines a 32-byte header (magic/version/count/size),
+48-byte sorted record (offset/length pairs for key/user/shared) and UTF-8 raw
+payload. Read-only CreateFileMappingW/MapViewOfFile, binary search, zero-copy
+Hit views; caller must retain Index lifetime. Open validates header, bounds
+and strict key order. Build preserves raw annotations/blocks and duplicate
+key last-wins behavior. PlainCandidates drops block fields and exact-unions
+user before shared. It handles one shared source only; no checksum, content
+digest, UTF-8 validator, durability/manifest publisher or ranking protocol.
+It is not a distributable dictionary or production-safe index format.
+
+* Learning and cross-process consistency
+Stock skk-update-jisyo-original moves the confirmed word to the front, updates
+matching okuri ranking blocks and history, handles numeric template keys,
+and records shared-personal updates. Purging a shared word can install an
+ignored-word expression; merely deleting the local word does not suppress
+the shared result. Current ddskk-user-jisyo--update is narrower: cleans the
+full candidate, exact-equal move-to-front by skk-henkan-key, append of the
+whole changed entry to .journal; purge removes it and immediately flushes;
+compaction writes the base before truncating the journal. It drops okuri
+blocks on load. Existing journal behavior is useful, but not a stock-parity
+specification. The design must migrate storage/export with explicit schema
+and stock-oracle tests for okuri, purge tombstones and numeric learning.
+
+Document commit is immediate in the core. Add a pending in-memory learning
+delta so a second conversion in that same client sees its just-confirmed
+word first. Enqueue LEARN(session, epoch, unique operation id, generation,
+key, okuri, raw candidate/template, display word, action). The engine is the
+single writer and orders operations globally, journals them durably, then
+ACKs with an authoritative sequence and changed-entry delta. At-least-once
+delivery must be idempotent; the acknowledged operation-id watermark must
+survive restart. Never infer confirmation by candidate index alone.
+
+Publish the new overlay to all clients; fold pending deltas over the confirmed
+generation until their ids are acknowledged. Concurrent same-key learning
+uses engine sequence order. Purges and registration are explicit operations.
+A composition pins its candidate list even when another app learns a word;
+apply new ranks on the next conversion. Late ACKs cannot rewrite committed
+text, move a selection or revive an expired context. Engine failure leaves
+ordinary input usable; bounded queued learning and an explicit unsaved status
+avoid claiming durability that did not occur. A protected local spool is
+needed for crash-safe pending learning; implement it off the TSF thread.
+
+The engine must not maintain a shadow local-key stream and later replay it
+one key at a time. Supported local conversions own their complete state.
+Engine calls for unsupported commands use an explicit epoch-tagged handover
+barrier. A late fallback response applies only to that barrier's live context.
+Engine responses/learning ACKs carry no authority over a newer local session.
+
+* Document and inline channels
+Produce one core state snapshot for candidate UI and document edits. Obtain
+the TSF edit session to replace the reading/okuri range and commit synchronously
+when permitted; preserve existing edit-session failure handling and caret
+identity. New keys update local state directly, without provider waiting and
+per-key replay. Closing/switching context invalidates UI epochs and callbacks.
+InlinePreedit already publishes snapshots on its own socket worker with epochs.
+Use the same local state there; inline socket/listener delay cannot block input.
+Candidate caret placement and Emacs rendering are presentation consumers.
+Missing/wrong/disconnected listeners retain existing TSF fallback behavior.
+
+* Failure policy and rollout
+- Missing/corrupt index: keep last verified generation; otherwise explicitly
+  choose the existing private-engine path before displaying a candidate.
+- Not-yet-built/user-overlay-not-ready: do not claim a dictionary miss or
+  open registration; keep the reading and offer fallback/unavailable status.
+- Engine down: local ordinary conversion and commits work; learning is
+  pending, registration/unsupported commands report unavailable.
+- Unknown hooks, numeric/expressions/advanced sources: select engine ownership
+  before conversion; timeout/cancel leaves editable reading, never duplicates
+  a document commit. Remote-source replies cannot reorder visible candidates.
+- Resource limits: no file build, full mapping validation, network access,
+  unbounded candidate expansion or journal compaction in a key callback.
+- Rollout: S1 prototype -> private ordinary-conversion oracle -> okuri/modes
+  -> asynchronous learning/registration -> private TSF and real Emacs inline
+  latency/typing-ahead gates -> opt-in production setting -> user-approved live
+  deployment. LF1 does not create settings, deploy or register anything.
+
+* Parity and performance acceptance
+Future tests below are named specifications, not tests added or run by LF1:
+| Proposed test | Oracle/coverage |
+|---------------+-----------------|
+| local-first-stock-candidate-order | Stock Emacs DDSKK, same source plan, keys, annotations, duplicates, menus and lazy source frontier |
+| local-first-stock-okuri | Matching/missing blocks, strict/precedence combinations, KaKu/YoMu/KieRu, pending prefix, automatic conversion and cancel policy |
+| local-first-stock-numeric | Exact plus normalized keys; #0/1/2/3/4/5/8/9, floats, zeros, multiple runs, learning raw template |
+| local-first-stock-abbrev-katakana-rules | Abbrev ASCII, q modes, optional final katakana source, custom rule profiles, n/doubled consonants/z punctuation |
+| local-first-stock-learning-registration | Move-to-front, okuri rank, annotation identity, ignored shared words, restart/journal/compaction, nested registration and cancel |
+| local-first-generation-concurrency | Pinned views, replacement, truncation/corrupt checksum, duplicate ACK, concurrent client commits/purges, offline/restart |
+| local-first-tsf-typing-ahead | Space next previous commit then immediate next reading; no per-key provider replay, context loss and failed edit session |
+| local-first-inline-latency | Private real Emacs plus other app; same committed text/candidate state, listener failure, caret, end-to-end timing |
+
+Stock oracle compares full candidate order, selected identity, display word,
+annotation, okuri, mode, cursor/ranges and post-commit user dictionary, not
+only the first visible kanji. Keep a current-engine compatibility oracle too
+so intentional stock corrections are distinguishable from regressions.
+Fixed corpus starts at conversion-corpus.json: Kana/Kanji/Nihon/Ka/KaKu/YoMu;
+extend with the above boundary cases and SKK-JISYO fixtures.
+
+Existing regression gates to reuse (not all run in LF1):
+engine/test-replay-equivalence.el, test-okuri-input.el, test-okuri-reload.el,
+test-q-reading.el, test-input-rules.el, test-ddskk-registration.el,
+test-candidate-hygiene.el; windows/test-host/test-okuri-handoff.ps1,
+test-ddskk-behavior.ps1, test-q-katakana.ps1, test-candidate-hygiene.ps1,
+test-harness-settle.ps1, test-context-switch.ps1, test-inline-preedit.py
+(emacs, emacs-accept-queue and disconnect cases). Retain negative controls.
+Run stateline/conformance and lattice ERT even though this change is DDSKK-only.
+
+* S1.1 measurements: unchanged path
+Measured once on this Windows x64 machine, CPU identifier Intel64 Family 6
+Model 186 Stepping 2. All hosts use private registry keys/pipes and private
+jisyos; no network dictionary server. Runtime is passed as a parameter.
+Runtime SHA256: 3FB43697A8BF01E10BC993C468365489EF98A30D5ACBE05206F9E9FAEFDDE3DB.
+Full dictionary readable at Notes-root assets/ddskk/SKK-JISYO.L.utf8:
+6,156,364 bytes, SHA256 2119AA28A6EBA24AD3BB2F11CE9DE2AD7907636F7FBD1A9E3B68F359BD68B206.
+See windows/proto/README.org for commands and exact gate tails.
+
+** Reproduce before edits
+bench-conversion-tsf.ps1, 20 measured Kana conversions, 45 s cold sleep and
+private warm-up; existing DDSKK_PHASE_TRACE/HOST_DEBUG/HARNESS_DIAGNOSTICS.
+The script's quiet check retried twice then passed; post-run quiet check passed.
+Space-to-candidate n=20 p50=125 ms, p90=141 ms, max=360 ms. Exit 1:
+FAIL S3.1: p50 >100 ms or p90 >150 ms. Thresholds unchanged.
+
+TSF trace is build/w/tsf-conversion-8ee01609ee31477283e96fa7ee8e957a/tsf.log.
+Pair its 20 post-warm-up Kana request-done lines with SPACE-CANDIDATE in order:
+| Phase (ms) | n | p50 | p90 | max | aggregate |
+|------------+---+-----+-----+-----+-----------|
+| host request, including engine transaction | 20 | 110 | 125 | 344 | 2502 |
+| replay-begin -> replay-end | 20 | 46 | 47 | 47 | 811 |
+| checkpoint-begin -> checkpoint-end | 20 | 0 | 16 | 16 | 142 |
+| convert-begin -> convert-end | 20 | 47 | 63 | 266 | 1218 |
+| remaining host request interval | 20 | 16 | 16 | 32 | 331 |
+| Space-to-candidate minus host total | 20 | 15 | 16 | 16 | not a separate clock trace |
+The last row includes worker scheduling, pipe/client overhead and application
+of the response; current traces cannot split those subphases. It is not a
+measurement of TSF edit time alone. Host GetTickCount64 quantizes intervals
+around 16 ms; zero is below trace resolution, not zero cost. Phase percentiles
+are not additive. Cold private warm-up Ka was 687 ms host total, including
+422 ms conversion; excluded from the measured Kana series.
+
+** Six-reading detailed profile
+bench-conversion.ps1 -Profile -Iterations 3 -ColdLoadSleepSec 45:
+fresh hosts per kind, first conversion separately marked cold, no learning.
+This script measures the pipe CONVERT-KEYS barrier; it is not TSF presentation
+latency. It does not enforce quiet load here, and instrumentation adds overhead.
+All 20 responses were candidate states (18 warm plus two cold).
+| Reading | warm n | wall median ms | minimum | maximum |
+|---------+--------+----------------+---------+---------|
+| Kana | 3 | 121.944 | 121.373 | 125.309 |
+| Kanji | 3 | 138.424 | 137.772 | 155.471 |
+| Nihon | 3 | 123.931 | 123.591 | 293.189 |
+| Ka | 3 | 203.902 | 201.188 | 218.931 |
+| KaKu | 3 | 157.832 | 154.466 | 172.120 |
+| YoMu | 3 | 141.153 | 124.673 | 155.569 |
+Plain combined n=12 wall p50=137.772/p90=218.931/max=293.189 ms;
+engine CPU p50=125/p90=187.5/max=281.25 ms.
+Okuri combined n=6 wall p50=154.467/p90=172.120/max=172.120 ms;
+CPU p50=125/p90=156.25/max=156.25 ms.
+Cold plain 368.4812 ms wall/343.75 CPU; cold okuri 404.4598/375.
+
+Existing summarize-conversion-profile.ps1 reports adjacent boundary intervals,
+inclusive nested totals and self totals. Aggregates include cold samples:
+| Function | plain calls/self/inclusive ms | okuri calls/self/inclusive ms |
+|----------+-------------------------------+-------------------------------|
+| skk-ime-session-feed-string | 13 / 436 / 687 | 7 / 125 / 1140 |
+| skk-henkan | 13 / 358 / 1078 | 7 / 298 / 672 |
+| skk-henkan-1 | 13 / 188 / 720 | 7 / 172 / 374 |
+| skk-search | 13 / 62 / 532 | 7 / 31 / 202 |
+| ddskk-user-jisyo-search | 13 / 0 / 0 | 7 / 0 / 0 |
+| ddskk-engine--server-request | 13 / 172 / 172 | 7 / 110 / 110 |
+| ddskk-engine--parse-server-reply | 13 / 282 / 282 | 7 / 61 / 61 |
+| skk-ime-session-checkpoint | 14 / 31 / 94 | 1 / 0 / 0 |
+| skk-ime-session-snapshot | 27 / 47 / 47 | 8 / 16 / 16 |
+| ddskk-engine--raw-state-line | 13 / 46 / 46 | 7 / 15 / 15 |
+No separate real Emacs inline rendering timing was collected in LF1. The
+private TSF document path was measured; inline consumer timing remains a
+specific S2.3 gate and must not be inferred from lookup time.
+Raw profile directory is recorded in build/w/phases.json.traceDir; summaries
+are build/w/plain-profile-summary.log and okuri-profile-summary.log.
+
+* S1.2 prototype results and limits
+Full dictionary plus a copied synthetic four-entry user jisyo
+(windows/proto/user-copy.jisyo; avoids reading any live user dictionary).
+User-copy SHA256: E3735871D2133B8FB6DB298F18D927264351832F6C11252CEA50EA991E26DE89.
+Build includes parsing, sorting, payload creation and file write/close; no
+FlushFileBuffers or cold disk guarantee. Separate benchmark process reopens
+the index; validation scans every record before lookup. Warm-cache one-pass
+warm-up, seeded shuffled queries, steady_clock per operation. Timer overhead
+included; nearest-rank percentiles. checksum prevents result elimination.
+
+| Metric | Result |
+|--------+--------|
+| entries | 175774 |
+| mapped file bytes | 14239252 (13.58 MiB) |
+| build wall time | 133.454 ms |
+| build peak working set | 54763520 bytes (52.23 MiB) |
+| post-build private bytes / working set | 3018752 / 5369856 |
+| reopen full validation | 6.1065 ms fixed corpus; 6.3359 ms broad corpus |
+| fixed 10-key lookup views, n=100000 | p50 0.1 us; p99 0.2 us; max 135.6 us |
+| fixed 10-key lookup + plain candidates | p50 0.7 us; p99 14.5 us; max 98.1 us |
+| all 175774 readings, 100000 random lookups | p50 0.5 us; p99 1.3 us; max 64.4 us |
+| all readings, lookup + plain candidates | p50 0.8 us; p99 2.3 us; max 63.7 us |
+| fixed-corpus lookup working set / private | 20402176 / 2347008 bytes |
+| broad-corpus lookup working set / private | 29536256 / 12705792 bytes |
+The broad process includes 175774 std::string corpus entries, order and timing
+vectors; its private bytes are benchmark overhead as well as the library.
+Immediately after broad open: WS 18735104, private 745472 bytes. Mapped bytes
+are address-space size, not per-client private memory; OS residency not measured.
+The fixed corpus includes plain, okuri and numeric-template keys plus misses;
+70112/100000 hits. Broad corpus 100000/100000 hits. No fixture fallback for L.
+Compare broad lookup+plain p99 0.0023 ms with measured Space-to-candidate
+p50 125 ms on the same machine, but do not divide these to claim an end-to-end
+speedup: lookup excludes frontend, okuri/numeric expansion, candidate UI and
+document/inline edits. Cold page faults, multi-process sharing, publication,
+learning and stock-oracle parity still need measurement/implementation.
+
+* Verification and cleanup
+Unchanged production CTest 9/9; stateline/conformance ERT 31/31; lattice ERT
+14/14. Prototype CTest 1/1, with six positive checks and three corrupt-index
+negative controls (truncation, payload bounds, unsupported schema).
+No production code changes, live setting changes, registration or deployment.
+Private TSF host 30256, engine host 45884 and runtime 16744 exited. Profile
+runtimes 42936 and 57960 also verified absent after their hosts shut down.
+All engine processes were owned by the invoked harness/private host job.
+No process started by LF1 remains running. Nothing committed or staged.
+
+* LF2 ordinary production slice (2026-10-06)
+This implements the ordinary portion of S2.1 and starts S2.3. Okuri-ari,
+numeric/expressions, additional search sources/hooks and registration stay
+with the provider. No shim or exported core ABI changes; no live deployment.
+LocalConversion DWORD defaults to 0. Apps/<executable>/LocalConversion may
+override it with 0/1. The engine host starts publication when any application
+opts in. Its source plan matches the provider's active DictionaryFiles;
+source configuration changes require the normal host reload.
+
+The production schema is separate from LF1's experimental format: 144-byte
+header, 48-byte sorted records, SHA256 configuration/content digest and whole
+generation checksum, bounded UTF-8 sections and a validated rule export.
+The LF2 host parsed sources plus an engine overlay snapshot into each full
+generation. LF5 replaces that publication format with the split below.
+Protected user/SYSTEM ACLs and owner checks apply.
+The core worker validates new mappings; key callbacks never build or fully
+validate a generation. A composition pins its candidate list and rules.
+
+Supported ownership is selected before SPACE conversion: completed hiragana,
+plain candidates, certified personal-then-built-in source plan, external
+server disabled. User candidates retain their lazy source frontier. Shared
+file merging retains first word/annotation priority; personal/shared union
+uses stock DDSKK's directional annotation equality. Missing generations,
+uncertified plans, misses and oversized entries use the provider. The core
+handles SPACE/x, cancel, explicit and implicit commit synchronously, including
+inline rendering; subsequent typing stays in the same native key callback.
+Candidate exhaustion crosses one explicit registration barrier.
+
+Learning uses a separate engine client and bounded 256-operation queue. A
+full queue chooses provider ownership before the next conversion rather than
+discarding a confirmation. Pending deltas affect the next conversion
+immediately. The worker flushes an atomic per-client spool and reclaims only
+unowned/crashed-client spools. Client operation watermarks share a verified
+checkpoint with candidate order. The engine writes a temporary checkpoint;
+the host flushes it and atomically replaces the configured personal jisyo
+before ACK. Later compaction preserves the same atomic checkpoint. Global
+ACK sequence versus overlay sequence retires deltas even if publication
+preceded ACK receipt. Learning failure stays pending; diagnostics expose
+queued/pending/ACK/unsaved counts. Persistent user-facing unsaved indication
+and broader storage/recovery stress coverage remain follow-up work.
+
+** LF2 commands and evidence
+All engine commands receive $Runtime externally; $Dictionary is an external
+full SKK-JISYO.L.utf8. $root is this worktree and $release=build/w/Release.
+Emacs commands were prefixed with
+$env:HOME=[Environment]::GetFolderPath('UserProfile'). Harnesses use private
+registry keys/pipes and private LOCALAPPDATA below build directories.
+
+Unchanged-tree reproduction, before source edits:
+#+begin_example
+cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64
+cmake --build build/w --config Release
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/bench-conversion-tsf.ps1 -Runtime $Runtime -Dictionary $Dictionary -BuildDir build/w -Iterations 20 -ColdLoadSleepSec 45
+TSF n=20 p50=109 p90=125 max=125
+FAIL S3.1: p50 >100 ms or p90 >150 ms
+#+end_example
+Build and configured engine CTest:
+#+begin_example
+cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64 -DNELISP_EXECUTABLE=$Runtime
+cmake --build build/w --config Release
+ctest --test-dir build/w -C Release
+100% tests passed, 0 tests failed out of 11
+Total Test time (real) = 22.96 sec
+#+end_example
+These tails are in build/w/lf2-ctest-atomic.log; final rebuild and focused
+post-review verification are recorded below when complete.
+
+Stock DDSKK oracle and learning:
+#+begin_example
+$env:LOCAL_ORACLE_DIR=Join-Path $root 'build/w/stock-oracle'
+emacs -Q --batch -L vendor/ddskk -l windows/test-host/local-stock-oracle.el
+PASS stock DDSKK oracle: 8 rows, 4 readings before/after learning
+build/w/Release/nativeime-local-conversion-test.exe build/w/local-final build/w/stock-oracle/stock.oracle
+Stock DDSKK oracle 8 readings/order/commits PASS
+PASS local conversion 60 checks (4 corrupt/source negative controls)
+$env:LOCAL_LEARNING_TEST_DIR=Join-Path $root 'build/w/learning-ert'
+emacs -Q --batch -L engine -l engine/test-local-conversion.el -f ert-run-tests-batch-and-exit
+Ran 7 tests, 7 results as expected, 0 unexpected (2026-10-06 01:57:36+0900, 0.041921 sec)
+#+end_example
+The stock oracle independently searches and learns with stock DDSKK. It
+compares full order across both source frontiers and annotation-free commits.
+It does not claim parity for okuri/numeric/advanced DDSKK storage semantics.
+
+TSF failure/ownership/typing-ahead suite:
+#+begin_example
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-local-conversion.ps1 -Runtime $Runtime -BuildDir build/w -ColdLoadSleepSec 45
+PASS local TSF cases=9 checks=31
+#+end_example
+build/w/local-tsf-suite-atomic.log retains the verbatim artifact path and nine
+case results. Cases: ordinary SPACE/x/Ctrl+G/ENTER/implicit commit, offline
+engine with pending learning, missing/corrupt generation, default disabled,
+per-app disabled/enabled, unsupported katakana source and okuri provider.
+
+Existing gates with LocalConversion=0:
+#+begin_example
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-ddskk-behavior.ps1 -DllPath $release/ddskk-ime.dll -TsfHostExe $release/tsf-host.exe -EngineHostPath $release/ddskk-engine-host.exe -EngineExecutablePath $Runtime -ColdLoadSleepSec 45
+Result CtrlGMaxMs Assertions
+------ ---------- ----------
+PASS         1.05         45
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-hot-swap.ps1 -EngineHostPath $release/ddskk-engine-host.exe -EngineExecutablePath $Runtime -BuildDirectory $release -RepositoryPath $root -StressKeys
+SWITCH current=passthrough requests=154 max_ms=1.428
+PASS hot-swap, reload, death recovery, registry notification, shutdown
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-core-hot-swap.ps1 -BuildDirectory $release -EngineExecutablePath $Runtime -RepositoryPath $root -ArtifactDirectory build/w/core-hot-swap -ColdLoadSleepSec 45
+PASS core hot swap assertions=19 processes=1 ordinary_max_us=2582
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-emacs-integration.ps1 -DllPath $release/ddskk-ime.dll -TsfHostExe $release/tsf-host.exe -EngineHostPath $release/ddskk-engine-host.exe -EngineExecutablePath $Runtime -RepositoryPath $root -ColdLoadSleepSec 45
+DEADPID PASS assertions=1
+PASS emacs integration assertions=33 cases=5
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-okuri-handoff.ps1 -BuildDirectory $release -EngineExecutablePath $Runtime -RepositoryPath $root -ArtifactDirectory build/w/okuri-handoff -ColdLoadSleepSec 45
+LATENCY late max_us=2816
+PASS okuri handoff assertions=19 cases=3 delay_ms=5500
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-input-rules.ps1 -BuildDirectory $release -RulesBuildDirectory build/input-rules/Release -KeymapExe build/keymap/Release/nelisp-ime-keymap.exe -EngineExecutablePath $Runtime -ColdLoadSleepSec 45
+INPUT_PARITY checks=525 symbols=7 failures=0
+INPUT_PARITY checks=525 symbols=7 failures=0
+PASS input rules assertions=17 widths=2 hooks=0 SendInput=0
+#+end_example
+Corresponding logs: ddskk-suite.log, hot-swap.log, core-hot-swap.log,
+emacs-integration.log, okuri-handoff.log and input-rules-suite.log in build/w.
+
+#+begin_example
+emacs -Q --batch -L framework/src -L engines/lattice/src -l framework/test/nelisp-ime-stateline-test.el -l framework/test/nelisp-ime-stateline-conformance-test.el -f ert-run-tests-batch-and-exit
+Ran 31 tests, 31 results as expected, 0 unexpected (2026-10-06 01:37:45+0900, 0.046488 sec)
+emacs -Q --batch -L framework/src -L engines/lattice/src -l engines/lattice/test/nelisp-ime-lattice-test.el -f ert-run-tests-batch-and-exit
+Ran 14 tests, 14 results as expected, 0 unexpected (2026-10-06 01:37:45+0900, 0.043063 sec)
+emacs -Q --batch -L engine -L vendor/ddskk -l engine/test-input-rules.el -f ert-run-tests-batch-and-exit
+Ran 13 tests, 13 results as expected, 0 unexpected (2026-10-06 01:37:46+0900, 0.878041 sec)
+#+end_example
+
+** LF2 final review verification and paired latency
+#+begin_example
+cmake --build build/w --config Release
+build/w/Release/nativeime-local-conversion-test.exe build/w/local-reviewed build/w/stock-oracle/stock.oracle
+Stock DDSKK oracle 8 readings/order/commits PASS
+PASS local conversion 61 checks (4 corrupt/source negative controls)
+ctest --test-dir build/w -C Release
+11/11 Test #11: ddskk-engine-e2e-test ..............   Passed   21.76 sec
+100% tests passed, 0 tests failed out of 11
+Total Test time (real) = 24.68 sec
+emacs -Q --batch -L engine -L vendor/ddskk -l engine/test-input-rules.el -f ert-run-tests-batch-and-exit
+Ran 13 tests, 13 results as expected, 0 unexpected (2026-10-06 02:04:17+0900, 0.482281 sec)
+#+end_example
+Logs: lf2-build-reviewed.log, lf2-ctest-reviewed.log and
+input-rules-ert-reviewed.log in build/w. The added 61st assertion verifies
+that an oversized candidate selects the provider before conversion.
+
+Each of the nine default-off cases used this command with $case set to
+inline, missing, wrong, drop, emacs, pair, pair-legacy, pair-down, emacs-pair:
+#+begin_example
+python windows/test-host/test-inline-preedit.py --runtime $Runtime --dll build/w/Release/ddskk-ime.dll --core build/w/Release/ddskk-ime-core.dll --tsf-host build/w/Release/tsf-host.exe --engine-host build/w/Release/ddskk-engine-host.exe --artifacts build/w/inline-final-$case --case $case --cold-load 45
+PASS inline-preedit case=inline channel_lines=35 ordinary_max_us=2947 final_units=10
+PASS inline-preedit case=missing channel_lines=0 ordinary_max_us=3604 final_units=10
+PASS inline-preedit case=wrong channel_lines=29 ordinary_max_us=4860 final_units=10
+PASS inline-preedit case=drop channel_lines=2 ordinary_max_us=3214 final_units=10
+PASS inline-preedit case=emacs channel_lines=0 ordinary_max_us=4253 final_units=10
+PASS inline-preedit case=pair pair_lines=1 opener_only=True cleanup=confirmed
+PASS inline-preedit case=pair-legacy pair_lines=0 opener_only=True cleanup=confirmed
+PASS inline-preedit case=pair-down pair_lines=0 opener_only=False cleanup=confirmed
+PASS inline-preedit case=emacs-pair pair_lines=1 opener_only=True cleanup=confirmed
+#+end_example
+Each verbatim final PASS line is retained in build/w/inline-final-$case.log.
+The first pair run failed with UnknownToken:APPCLEAR and UnknownToken:BRACKET;
+the existing helper omitted tokens required by its existing pair tests.
+Added application clear and OEM bracket input to tsf_host.cpp, then reran
+all nine cases. No emacs/** changes were needed.
+
+Local real-Emacs main and typing-ahead cases used the same Python command,
+with --local-conversion and cases emacs / emacs-accept-queue, respectively.
+Main case log build/w/inline-local-emacs.log:
+#+begin_example
+PASS candidate windows observations=6 visible=1 core_extra=0 x=321 y=483
+PASS inline-preedit case=emacs channel_lines=0 ordinary_max_us=1865 final_units=10
+#+end_example
+The typing-ahead case asserts final text あい蚊ぬ, local candidate ownership
+and absence of accept-and-queue provider replay. It passed both before and
+after final review; logs inline-local-ahead.log / inline-reviewed-ahead.log.
+The latter command used --artifacts build/w/inline-reviewed-ahead --case
+emacs-accept-queue --cold-load 45 --local-conversion.
+
+Paired fresh-host runs, same machine, full dictionary, identical scripts,
+warm conversion excluded, n=20 each; logs build/w/paired-0.log / paired-1.log:
+#+begin_example
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/bench-conversion-tsf.ps1 -Runtime $Runtime -Dictionary $Dictionary -BuildDir build/w -Iterations 20 -ColdLoadSleepSec 45 -LocalConversion 0
+FAIL S3.1: p50 >100 ms or p90 >150 ms
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/bench-conversion-tsf.ps1 -Runtime $Runtime -Dictionary $Dictionary -BuildDir build/w -Iterations 20 -ColdLoadSleepSec 45 -LocalConversion 1
+PASS S3.1
+#+end_example
+| Path | n | Space-to-candidate p50 ms | p90 ms | max ms | Exit |
+|------+---+--------------------------+--------+--------+------|
+| Engine | 20 | 109 | 110 | 265 | 1: existing p50 gate |
+| Local | 20 | 0 | 0 | 0 | 0: <=30 ms local gate |
+GetTickCount64 is coarse (roughly one 15.6 ms timer bucket); local zero means
+completion within a bucket, not zero work. High-resolution harness KEYLAT
+for those same twenty local SPACE callbacks, including TestKeyDown and
+OnKeyDown: p50=693 us, p90=1039 us, max=1774 us. This bounds local callback
+completion, rather than measuring an asynchronous engine response. The
+local quiet-machine check retried once; both accepted runs retained CPU
+load evidence. Thresholds were not relaxed. Production full-dictionary
+generation: schema 2, 175774 entries, 14252556 bytes, zero malformed lines.
+No production build-time or memory benchmark is claimed for this slice.
+
+Post-review ordinary/offline rerun:
+#+begin_example
+& windows/test-host/test-local-conversion.ps1 -Runtime $Runtime -BuildDir build/w -ColdLoadSleepSec 45 -Cases @('ordinary','offline')
+PASS local TSF cases=2 checks=11
+#+end_example
+The initial -File invocation supplied ordinary,offline as one string and
+failed with Unknown case ordinary,offline before starting any host. The
+correct array invocation above passed; log build/w/local-tsf-reviewed.log.
+
+** LF2 changed-file locations and cleanup
+- windows/src/local_index.h:14 and local_index.cpp:28,232,272,295,367:
+  production schema, ACL checks, validated mapping, bounded lookup,
+  configured-source/overlay publication and immutable manifest.
+- windows/src/local_conversion.h:17 and local_conversion.cpp:13,40,54,70,76:
+  native candidate controller, bounded asynchronous learning, spool ownership,
+  changed-manifest validation and global ACK/overlay retirement.
+- windows/src/text_service.h:195,205 and text_service.cpp:352,365,1098,
+  1713,1735,1844,1851,1898,2112,2144,2504,2866,2897,2961,3150,3177,3185,3195:
+  local opt-in/override, offline rules, local conversion/selection/commit,
+  registration barrier and context cleanup. ShowSettings was untouched.
+- windows/src/engine_client.h:73 and engine_client.cpp:302,311:
+  separate learning and explicit registration metadata transactions.
+- windows/host/main.cpp:28,1257,1348,1923,1949,2350,2401:
+  registration UTF-8 wire, flushed checkpoint replacement, opt-in builder
+  and joined publication worker. No shim or exported ABI changes.
+- engine/ddskk-engine.el:1014,1274,1466 and skk-user-jisyo.el:548,662,715,
+  723,734; engine/skk-local-conversion.el:9,25,34,44,63,100:
+  session-independent protocol, certified capability, overlay revision,
+  watermark checkpoint, atomic learning and subsequent compaction.
+- windows/CMakeLists.txt:4,14,27,32,47,171,178: production index library,
+  core/host linkage and focused tests.
+- windows/test/local_conversion_test.cpp:1; engine/test-local-conversion.el:1;
+  windows/test-host/local-stock-oracle.el:1 and test-local-conversion.ps1:1:
+  corruption/source controls, independent DDSKK oracle, learning persistence,
+  TSF ownership/candidate/typing-ahead/failure matrix.
+- windows/test-host/run-harness.ps1:84,256,328; bench-conversion-tsf.ps1:5,49,
+  54,67; test-inline-preedit.py:28,158,233,238; tsf_host.cpp:592,752,1273:
+  private opt-in/failure/offline harness, paired local latency, real Emacs
+  typing-ahead assertions and the omitted application-clear/bracket helpers.
+- docs/design/local-first-conversion.org:403 and
+  tools/ai/local-first-conversion-progress.org:34: notes only.
+
+git diff --check passed; staged set is empty. Changes stay within LF2 scope.
+No sumi-ui/**, emacs/**, shim_service.*, exported core ABI or live settings
+changes. All 160 distinct HOST/CHILD/TSF PIDs recorded by the private harness
+logs were queried after completion: alive=0. A broader Win32_Process CIM
+inventory was denied by the sandbox, so no result is claimed from that query.
+Emacs and runtime probes returned; host/core hot-swap and E2E gates completed
+their own owned-child/job cleanup. No leftover process was found among the
+recorded test PIDs. Nothing committed or staged.
+An additional PID-file/host-hot-swap audit queried 23 distinct inline helper,
+Emacs and hot-swap host/runtime PIDs: alive=0. Other Emacs/NeLisp processes
+on the machine were left alone. No process started by LF2 remains running.
+
+* LF3 implementation note (2026-10-06)
+The certified standard-options slice now includes native complete-kana okuri,
+with asynchronous learning that records okuri strings and preserves ranking
+blocks. Denied TSF edits roll back native ownership; pending fallback has a
+watchdog; immutable mapping/overlay publication precedes learning ACKs.
+Open conversion generations and rule/capability snapshots remain pinned.
+Synthetic unsorted personal + L tests exercise duplicate keys, cross-file
+identity/annotation merge, ていこうち (chi/ti), おーむ and あたい.
+No live dictionary/settings, shim or exported ABI change. Criteria remain
+pending; see tools/ai/local-first-conversion-notes.org for exact scope,
+red/green evidence, callback audit, commands, tails, limits and cleanup.
+
+* LF4 implementation note (2026-10-06)
+Local candidate navigation follows the stock first-four then seven-per-page
+menu, including previous-page and return-to-reading behavior. First local
+edits denied by TSF retain the pinned generation and retry with a 50-ms timer,
+clearing within five seconds on expiry. Local candidates publish through the
+existing Sumi v1 observer mapping; ownership metadata is separate and mapping
+resources are opened off the callback. Zero-time writer acquisition and
+abandoned-writer recovery protect key/edit progress. A first observer claim
+survives late mapping publication and is cancelled by ownership handoff.
+Updated core and engine
+host are required together; no Sumi or exported core ABI change. LF4 red/green
+evidence, first-time-reading stress, commands and limitations are recorded in
+ tools/ai/local-first-conversion-notes.org. Rollout criteria remain pending.
+* LFD1: plain lookup certification on Debian (2026-10-06)
+** Reading certification is separate from source-plan capability
+The L-only entries =おーむ /Ω/王蟲/= and
+=いどう /移動/異動;†「人事-」/異同;†difference.「諸写本の-」/医道/=
+already pass the LF3 candidate parser and kana/long-vowel reading gate.
+Their reported live delay is not proof of an entry-specific rejection.
+The personal dictionary was not opened in this investigation.
+
+The complete local path requires all of these checks:
+- Engine =ddskk-local-capability= accepts the exact ordinary search plan,
+  the engine learning writer, enabled learning and no custom search,
+  candidate insertion/appearance, commit or learning-exclusion functions,
+  and no combined-word learning side effects. The literal-annotation
+  profile must also pass stock's reader and current function-binding check.
+  LF4's menu restrictions remain: first four candidates, then seven per
+  page with the stock selection keys. The session transport's 1000000
+  menu threshold is accepted; other custom menu plans use the provider.
+  =ddskk-local-capability-reason= identifies a rejected plan. The existing
+  =LOCAL STATUS= protocol still exposes bits 1 (ordinary) and 2 (okuri).
+- Okuri also requires the advanced early/automatic/strict/preference/cancel
+  options to be off. An external server enabled in the host forces the
+  published capabilities to zero, even if engine plan checks pass.
+- A validated generation must be available. On SPACE, TSF additionally
+  requires local conversion enabled, a native preedit with no active
+  provider composition, an available pending-learning queue, and equal
+  current/pinned rule bytes. =Conversion::Begin= must find a certified
+  entry and a nonempty candidate frontier.
+- Index lookup rejects numeric readings, unsupported okuri shape/options,
+  expressions and invalid/oversized payloads. A miss goes to registration
+  through the provider. Capacity and wire limits remain enforced.
+
+The header configuration digest records capabilities, rules, configured
+paths and source-content hashes. It is not a comparison against live
+settings on every lookup. Reader checksum validation establishes generation
+integrity. The host's publication identity includes status, rules, paths
+and server-enabled state, but excludes changing source contents; an edit
+without a changed identity or host restart can leave a stale generation.
+Those publication and TSF conditions must be inspected on Windows before
+attributing a live delay to dictionary certification.
+
+** Stock lookup and merge contract
+Portable production helpers in =windows/src/local_index.h= implement the
+parser, reading checks, per-file key selection and directional union.
+The semantic schema changes to 3 while retaining the record layout. Old
+schema-2 generations have already removed candidates and must be rebuilt;
+they cannot establish stock parity under the new reader. Rebuild the host
+and core together and verify a fresh publication on Windows.
+Configured dictionaries use first matching key, as stock DDSKK linear
+lookup with limit 0 does for an unsorted file. Overlay snapshots retain
+last-record semantics required by engine journal replay. Engine base loading
+also selects the first duplicate (before updating okuri blocks), while its
+journal retains chronological last-record semantics. Explicit sections
+control literal bracket parsing and snapshot serialization; ordinary ari
+candidates end at the first block. Headerless ASCII abbreviations infer nasi.
+Section-tagged
+keys retain distinct okuri-ari/nasi records. Headerless rows are assigned
+their effective section before duplicate selection and source merge.
+Legacy engine snapshots put ASCII lowercase abbreviations in ari;
+=ParseOverlay= normalizes those block-free rows back into nasi.
+
+The first nonempty source contributes its entire candidate list, including
+duplicates. Each later source uses stock =skk-nunion=: exact copies are
+suppressed; a prior annotated candidate suppresses any later candidate
+with the same text before =;=; a prior unannotated candidate allows a later
+annotated copy. Annotations remain verbatim in the candidate vector.
+Displayed/committed text ends at the first =;=, with completed okuri appended.
+Ordinary parentheses, literal hashes, long vowels and nonnumeric dictionary
+keys, including slash keys and ASCII abbreviations, do not by themselves
+require the provider. This does not implement TSF abbrev-mode routing.
+Numeric transformations, Lisp forms and special search plans continue to
+require it. Each source is parsed independently; unsupported status is
+sticky across later sources, even if a merge would hide an expression or
+repair a malformed block.
+
+Some public-L annotations look like Lisp but stock DDSKK leaves them
+literal, for example =(most)= and =([中国史])=. A bounded, versioned
+21-component profile permits these exact annotations only. The engine
+checks =skk-lisp-prog-p=, =read-from-string= and =functionp= without eval;
+an unexpected reader error or a callable formerly inert head disables
+ordinary capability. A successful =LOCAL SNAPSHOT= appends the exact
+=local-literal-profile= marker transiently, never to the personal jisyo.
+The publisher derives internal header bit 4 from this overlay marker and
+ordinary capability; configured-source markers have no effect. The
+profile's ordered UTF-8 vocabulary hash is
+=879b04a00ff3ffa629025a330ece9b65488fc9494e9b883d4dda104f0751edc8=.
+Markerless/older engines remain conservative. Candidate-word expressions,
+unknown annotation expressions, nested lambdas and executable =concat=
+annotations remain on the provider, including notes beginning with =*=.
+
+There is a deliberate remaining provider difference: the Windows host
+merges configured files by symmetric text-before-annotation deduplication
+and selects the last duplicate key. Its files are outside this lane's scope.
+Local lookup now follows the requested stock dictionary contract. Provider
+fallback can therefore return a different frontier for those specific
+overlaps. Exhaustion already hands off explicit registration rather than
+replaying a candidate index. Windows must verify that handoff, annotation
+display and asynchronous learning with the corrected local source order.
+The existing engine overlay table is keyed by the bare reading: it cannot
+independently learn both ari and nasi occurrences of the same key.
+Configured-file section separation does not establish stock parity for
+that pre-existing dual-context learning case.
+
+Linux gate commands, whole-L reason counts, baseline controls and the
+remaining Windows checks are recorded in
+=tools/ai/local-first-conversion-notes.org=, LFD1 section. No Windows or live
+latency result is claimed by this Debian lane.
+With the ordinary/okuri plan and guarded profile, the public L generation
+certifies 175019 of 175774 entries; 746 numeric keys and 9 executable Lisp
+entries remain on the provider. Both reported readings pass before and
+after this change. These counts do not inspect the personal source or
+establish which path the live TSF session selected.
+
+* LF5 split publication (2026-10-07)
+Schema 4 retains the 144-byte header and 48-byte record layout. A
+=generation-*.index= contains configured source tiers, rules and capability
+certification, with overlay sequence zero. An =overlay-*.index= contains
+only the engine's user snapshot: learned rankings, registrations and okuri
+blocks, together with its durable ACK sequence. Its metadata names the base
+file and its header repeats the base configuration digest and capabilities.
+=current= atomically selects the overlay, so readers cannot combine an
+overlay with an unrelated base. Nested base references are rejected.
+
+The host caches source metadata and a verified base. Source metadata changes
+trigger content hashing; unchanged content reuses the base. Rules or
+capability changes rebuild it. Host restart verifies current and reuses its
+base when the content digest agrees. Overlay publication parses, hashes,
+flushes and validates only the overlay against that pinned base. Directory
+collection runs separately, once per second. Each client reuses its existing
+base mapping while replacing the overlay. Composition ownership still pins
+its candidate list and rules; rule ownership follows the base generation.
+Lookup composes the same certified user/shared tiers as the baked format,
+including annotations, source order and unsupported-entry sentinels.
+
+Learning ACKs retain their checkpoint-before-ACK behavior. ACK activity
+wakes the publisher; a window anchored at the first dirty ACK collects
+changes for 200 ms. Idle status discovery remains once per second. Initial
+publication and source/rule/capability changes bypass the window. Pending
+client deltas continue to affect lookup until a verified overlay covers
+their ACK sequence, including an ACK received after that overlay was mapped.
+
+Readers retain file handles without delete sharing. Collection attempts to
+remove every superseded generation, overlay and incomplete manifest; files
+still pinned by a client survive until a later sweep. Startup repeats this
+collection. If collection races a client opening a selected filename, the
+client keeps its previous verified mapping and retries once per second,
+even when current's timestamp is unchanged. The host exclusively claims
+exited-process spool leases and
+replays their records through durable idempotent learning before deleting
+queues and locks. Unreplayable records are retained. Live processes are not
+reclaimed by the host. Core workers may transfer released same-process
+leases during hot swap. Empty retired queues are removed on worker exit;
+nonempty queues retain their per-client identity and recovery semantics.
+
+LF5 evidence and remaining gates are recorded in the LF5 section of
+=tools/ai/local-first-conversion-notes.org=. The byte measurement counts
+index publication, including the initial overlay; it does not measure the
+personal checkpoint or spool writes. No live settings or personal dictionary
+were used or changed by this worker.
+
+* TL1: edit-session visibility and explicit Emacs SKK mode
+Local SPACE uses an ASYNCDONTCARE write session. An accepted TF_S_ASYNC
+session owns its captured state; its execution updates composition, range,
+caret and candidate UI together. There is no additional provider timer tick.
+Actual write refusal retains bounded recovery. Delayed sessions check context
+identity and lifecycle generation before applying. Candidate geometry reuses
+an existing reading caret when possible. DebugLog=1 (DllDebug remains an alias)
+records PID, key sequence and QPC microseconds for lookup, request flags/HRESULT,
+execution, ranges, caret and UI. Lines are buffered and flushed every 100 ms.
+
+Rule exports pin the immutable base through an episode. If mapping arrives
+while a reading is underway, replay with its rules must produce the identical
+reading, pending syllable and mode before the core may adopt and certify it.
+Overlay remapping retains the last verified map. LOCAL_PRECONDITION reports
+which local guard rejected SPACE; the supplied live trace predates this field
+and alone cannot distinguish a missing map from missing rules or an uncertified
+entry. A matching provider-restored preedit may return ownership to native
+input; unmatched provider state remains authoritative.
+
+Emacs uses the authenticated inline channel to send MODE latin or MODE kana.
+MODE-APPLIED acknowledges application, without advancing preedit sequence.
+The request waits for an idle composition boundary and stays in the same client
+epoch. Latin keeps the IME open, gives the SKK indicator, and C-j selects kana.
+Ordinary typing does not reassert a requested mode. Context changes and explicit
+openings invoke nelisp-ime-emacs-open-mode-function. Both TCP endpoints disable
+Nagle for small preedit/mode messages.
+
+For Org, replace a src-block hook that closes the IME with an open mode function:
+#+begin_src emacs-lisp
+(setq nelisp-ime-emacs-inline-preedit t
+      nelisp-ime-emacs-open-mode-function
+      (lambda ()
+        (if (or (bound-and-true-p org-src-mode)
+                (and (derived-mode-p 'org-mode) (org-in-src-block-p)))
+            'latin
+          'kana)))
+#+end_src
+The existing before-open hook must allow opening in src blocks. No init file
+or live registry was edited. Verification and limits are recorded in the TL1
+section of tools/ai/local-first-conversion-notes.org.
+
+DENYWRITE and DENYWRITES in the private TSF host refuse both synchronous and
+async-capable writes with TS_E_READONLY, before the delayed-session seam.
+The state stress counts every injected refusal. A focused key-refusal fixture
+distinguishes a refused okuri completion retried once from two genuinely
+accepted keys, while adopting rules mid-reading and holding async sessions.
+The reported 164/157 stress mismatch was caused by the former synchronous-only
+seam accepting both explicitly scripted keys; the seven extra characters match
+those inputs. The resumed sandbox blocks private registry creation, so the
+new refusal fixtures still require execution in the coordinator environment.
+
+* SK1: asynchronous external skkserv sources
+
+File and user candidates retain the local input path. Enabling SkkServ no
+longer removes the certified local capability. SPACE (or completed okuri)
+queues an immutable reading+okuri request in the core Store. A separate
+core worker polls a host-only LOCAL SERVER message; no engine session,
+shim ABI, socket operation, file scan or provider transaction is involved
+in the input callback.
+
+The host ServerCache owns external sockets on one joined worker. It holds
+at most 256 entries and queued requests, with replies capped at 64 KiB.
+The key includes reading and okuri. Host, port, enable, dictionary source
+paths and start command form a configuration generation; config changes
+clear queued/cache entries and reject old in-flight results. Hits expire
+in 60 seconds, misses in 2 seconds. Connect is nonblocking with a 150 ms
+bound per resolved address; send+receive share a 150 ms deadline. DNS
+resolution stays on this worker (OS resolver latency is not bounded by
+the socket deadline).
+
+The core polls every 50 ms with overlapped pipe transfers bounded to
+100 ms per transfer. It merges certified literal server replies after
+all user/pending/file candidates, using existing stock union semantics.
+The open candidate list updates without changing the selected word.
+Disabling the server removes its appended tier and clamps a removed
+selection to a remaining file candidate. Pending traversal retains the
+last file candidate for at most 250 ms; the UI timer advances with the
+original next/menu operation or invokes the existing provider registration
+barrier. Any intervening input cancels pending advancement.
+
+A reading without local candidates uses the existing asynchronous provider
+conversion. Its relay enqueues the external lookup and waits at most 200 ms
+before returning a miss for stock registration. Provider lookup now unions
+files and external candidates instead of short-circuiting on file hits.
+Provider merging retains opaque expressions, annotations, okuri blocks
+and long lists; local certification limits do not truncate provider data.
+Unsafe local replies transfer to the provider at the source frontier.
+Server selections use the unchanged local learning queue/ACK/overlay path,
+so a learned server word moves to the user tier on the next conversion.
+
+** SK1 validation status
+
+Production relay reproduction before edits: fixture on 127.0.0.1:31101,
+file hit plus extra server candidate failed; server-only reading passed.
+The native regression emitted: FAIL fixture file plus server;
+host UTF8 protocol: 47 checks, 1 failures.
+
+The real stock DDSKK network fixture on 31102 produced:
+- before learning: かな = user, 仮名, 哉, serverExtra; なぞ = serverOnly.
+- after learning: かな = serverExtra, user, 仮名, 哉; なぞ = serverOnly.
+The native local oracle matches all four source/order/learning rows. The
+file-empty row checks the provider barrier, not a measured TSF conversion.
+A full NeLisp/TSF engine result and ~1 ms SPACE timing are NOT established
+in this sandbox: private registry creation is denied. Ctest, local TSF,
+navigation, DDSKK behavior, Emacs inline and new SK1 TSF checks require
+coordinator rerun. See the SK1 section in tools/ai/local-first-conversion-notes.org
+for commands, verbatim tails and counts. No live source or Google was used.
+
+** SK1 regression follow-up (2026-10-07)
+
+The disabled provider relay retains the existing file merge, including its
+okuri-block filtering. New native checks exercise disabled misses, okuri
+keys, no external requests while disabled, and unreachable async queries.
+The connect worker observes Winsock's exception fd set as well as its write
+fd set; refused connections may be reported through the former.
+
+The SK1 TSF latency assertion now uses steady-clock microseconds, keeping
+the original 5000 us bound. A coordinator log recorded a 4894 us callback
+as 15 ms with GetTickCount64's coarse tick; that was a false failure.
+
+Scripted TSF events isolate thread keyboard state, but production also
+consults asynchronous physical modifier state. The harness now waits at
+most ten seconds for physical modifiers to be released before dispatch,
+and records async Shift/Ctrl. The wait precedes callback measurement and
+does not synthesize desktop input or alter production shortcuts.
+
+test-sk1-provider-relay.ps1 uses a nonexistent private registry branch,
+private data/pipe, and explicit runtime parameter without registry writes.
+With actual SKK-JISYO.L, disabled and unreachable configurations passed
+20 provider checks: warm-up/reset, okuri marker/vowel/commit, file ordering,
+and absent-reading registration/reset. Its hosts and runtimes exited.
+With -Tsf, both configurations also pass the real TSF kaku sequence
+(28 total checks): u is claimed, 書く appears, SPACE selects 掛く, and ENTER
+commits it. This uses default kana/provider settings and does not validate
+registry-driven local opt-in, core swapping, or inline rendering.
+
+Coordinator logs also show keys rejected before engine dispatch in the
+failed kaku/inline cases, and an async-space failure during warm-up before
+TSF startup. Eight direct miss warm-ups/resets passed; the intermittent
+warm-up error's root cause is not established. DebugLog now enables host
+transaction logging. Hot swap, inline Emacs and async-space require a
+coordinator rerun with the new diagnostics before being declared fixed.
+
+** SK1 / EG1 merge validation (2026-10-07)
+
+The merge preserves SK1's asynchronous skkserv cache and EG1's engine,
+relay, mutex and response-write QPC diagnostics. Builtin lookup retains
+=dictionary-source name=builtin-index=; actual send/receive in the async
+worker retains =name=skkserv-query=. New =name=skkserv-connect= and
+=name=skkserv-cache= records distinguish connection work from cache access.
+Cache timing covers LOCAL SERVER polls, hits, disabled sources and bounded
+provider waits, and logs after releasing the cache lock. The worker logs
+connect failures as well as successes. Timeout/scheduling clocks and wire
+replies are unchanged. EG1's measurements below remain baseline measurements;
+the merged host enriches file hits through SK1 instead of stopping there.
+
+Release build passed; native host 66 and local conversion 173 checks passed.
+Engine ERT 30/30, framework 31/31 and lattice 14/14 passed. The host fixture
+emitted all four source timing records. No tests were weakened. Claude will
+stage the resolved files and rerun TSF gates; no staging or commit was done
+by this merge-resolution worker.
+
+* EG1: engine conversion latency investigation (2026-10-07)
+Base =8e022fa=; changes are unstaged. All runtime invocations receive =Runtime=
+from the caller. Measurements use private LOCALAPPDATA/user dictionaries,
+GUID pipes and a synthetic seven-entry dictionary in =build/w/eg1-jisyo.utf8=.
+The TCP fixture uses only loopback port 31181. No deployment, live registry,
+live pipe, personal dictionary or other checkout was modified.
+
+** Findings and measurement limits
+The 100--300 ms delay reproduces without a real skkserv or a large dictionary:
+raw replay, interpreter work, synchronous relay/wakeups and shared-engine
+serialization account for it. An in-memory dictionary hit is cheap. A fast
+dictionary server alone cannot make this path equivalent to local conversion.
+
+QPC now measures host phases, dispatch, engine mutex wait, dictionary-index
+lookup, TCP request and reply, and response WriteFile. Client Stopwatch
+measures encode/write/flush, response wait and UTF-8 decode separately.
+No wire protocol changed. Original integer diagnostic records are preserved;
+separate =engine-phase-qpc= / =dictionary-relay-qpc= records and =qpc_ms= /
+=qpc_wait_ms= / =qpc_total_ms= / =qpc_write_ms= fields carry high resolution
+timing. The new summarizer prefers QPC records, falling back to the earlier
+EG1 decimal-only traces used for the measurements below. This preserves
+existing report-script consumers outside the permitted file scope.
+The phase profiler includes learning update/save/flush in addition to search,
+snapshot, raw-state encoding and explicit GC. =profile-eg1.py= computes nested
+inclusive/self observations and begin/end spans. These are host-observed
+intervals including PHASE I/O and scheduler delays, not pure interpreter CPU.
+Profiling noticeably raises total latency; do not subtract its medians from
+unprofiled medians as if they were independent additive costs.
+
+The supplied runtime exposes =nl-unix-time-usec= but returned zero elapsed time
+for every parser batch. The benchmark records that limitation and uses the
+external high-resolution stopwatch instead. Automatic runtime GC is internal:
+the Lisp =garbage-collect= wrapper measures explicit GC only. No automatic-GC
+pause attribution or GC tuning was possible within this lane's file scope.
+Core response parsing and TSF presentation were not instrumented: =windows/src=
+is forbidden. Client UTF-8 decode is not core STATE parsing. The previous LF1
+Space-minus-host ~15 ms remains prior evidence, not a new measurement here.
+No private registry could be created; all CTest wrappers were denied before
+their executables ran. Direct pipe/batch measurements and direct executables
+were used instead. Timing runs were not quiet-machine threshold gates.
+
+** Safe quick win and before/after
+=ddskk-user-jisyo--clean-candidate= now computes length once, stops rechecking
+visibility after finding substantive text, and allocates a character list only
+when CR/LF must actually be removed. It preserves annotations, Unicode,
+control-only rejection, whitespace classification, identity of unchanged
+strings and match data. It does not cache mutable candidate lists or suppress
+dictionary sources. The unchanged sanitation algorithm is retained only in
+the A/B benchmark and independent regression oracle.
+
+Alternating original/optimized batches in ONE runtime, five samples of 100
+parses per format (=parser-ab.json=), gave these median milliseconds per parse:
+| Reply fixture | Original | Optimized | Improvement |
+| long slash reply | 17.354 | 11.798 | 32.0% |
+| equivalent negotiated LIST reply | 13.677 | 8.393 | 38.6% |
+Earlier separate-process samples were 14.684 -> 11.562 and 10.145 -> 7.651 ms.
+A discarded regexp sanitation experiment regressed to ~55--62 ms per parse;
+the final implementation has no regexp. No threshold or test was weakened.
+
+Unprofiled host conversion, three iterations, 12 plain / 6 okuri warm samples:
+| Warm request | Unchanged p50 / p90 | Final p50 / p90 |
+| plain raw CONVERT-KEYS | 111.407 / 126.757 | 127.153 / 144.344 |
+| okuri raw CONVERT-KEYS | 127.331 / 288.228 | 112.465 / 128.009 |
+The small unquiet samples do NOT establish an overall latency improvement.
+The long annotated parser benchmark establishes a narrower, reproducible win.
+Cold observations (excluded above) were 196--605 ms and source/profile cold
+observations reached ~736 ms. Cold load and first conversion are distinct.
+
+** Phase attribution and contention
+After rebuilding successfully, =source-profile.json= used the synthetic TCP
+server with an empty host dictionary to force the server tier (plain only).
+| QPC observation | n | p50 ms | p90 ms |
+| replay begin/end | 21 | 49.644 | 65.362 |
+| convert begin/end | 37 | 62.076 | 93.065 |
+| DDSKK skk-henkan inclusive | 37 | 47.854 | 64.813 |
+| DDSKK skk-search inclusive | 37 | 16.488 | 32.819 |
+| snapshot inclusive | 194 | 0.419 | 14.668 |
+| raw-state-line inclusive | 130 | 0.239 | 0.539 |
+| server-reply parsing (short LIST) | 21 | 0.341 | 0.449 |
+| host empty built-in index lookup | 21 | 0.0008 | 0.0014 |
+| host fixture TCP query/reply | 21 | 0.131 | 0.226 |
+| entire host dictionary relay | 21 | 0.368 | 0.738 |
+The earlier combined plain/okuri profile recorded user-jisyo search p50
+0.441 ms (n=50), engine SERVER round trip p50 14.245 ms (n=32), and learning
+update p50 23.739 ms (n=24). Query latency from the synthetic server is NOT a
+measurement of production skkserv, Google/Mecab sources or a full L load.
+The L tier in this runtime resides in the host's preloaded index, not DDSKK's
+buffer-search implementation. Reply parsing now depends heavily on reply
+format/length; the old LF1 282 ms total is not a universal current cost.
+
+The source profile measured candidate-next p50 88.256 ms (n=4), learning commit
+72.444 ms (n=4), and a second client's HELLO queued behind explicit GC
+158.957 ms (n=1). Engine mutex wait normally had p50 0.0033 ms; maximum wait
+was 143.629 ms. Two explicit GCs were 142.678 and 205.636 ms. An earlier
+combined profile had four GCs p50 181.780 / max 371.347 ms and two queued
+HELLOs p50 176.053 ms. One serialized engine makes an unrelated app inherit
+an in-flight learning/GC/conversion stall. Idle scheduling avoids starting
+some GCs during typing but cannot preempt a GC already holding the mutex.
+
+** Ranked fixes and floor estimates
+The final unprofiled =floor-final.json= separates metadata from session
+switching: ten =WIRE UTF8 1= round trips had p50 15.781 / p90 16.716 ms;
+ten same-session HELLOs had p50 15.882 / p90 30.204 ms. This is the measured
+minimal current dispatch path, not a theoretical IPC lower bound.
+Four first persistent Spaces were p50 87.966 ms and eight subsequent learned
+Spaces 86.955 ms. In this run candidate-next was 87.340 ms (n=4), learning
+commit 63.422 ms (n=4), ordinary persistent commit 62.558 ms (n=12), and HELLO
+behind another client's GC 192.277 ms (mutex wait 178.807 ms). Client writes
+were usually ~0.03 ms and UTF-8 decode ~0.03--0.05 ms; read-wait dominates.
+Built-in dictionary hits were p50 0.0113 ms (n=21), host relay p50 0.8542 ms.
+This distinguishes actual index work from a synchronous interpreter relay.
+
+Persistent Space in the initial unprofiled run was p50 63.911 ms (n=24
+combined Space/candidate-next); HELLO after changing session was 31.504 ms
+(n=18). HELLO includes a session checkpoint switch and is not a pure IPC hop.
+Repeated persistent commits learn candidates, so later Space can avoid the
+server tier; this must not be credited entirely to replay elimination.
+The host's =ReadLine= and =ReadEngineResponse= poll with =Sleep(2)=. High
+resolution timestamps still show ~16 ms wakeup-sized gaps. QPC removes
+timestamp quantization; it does not remove those actual waiting costs.
+
+| Priority / fix | Evidence and conditional floor estimate |
+| 1. Preserve fed state instead of raw replay | Replay ~50 ms; current warm Space roughly 60--95 ms. This moves replay work to typing and requires correct per-client ownership/handoff. |
+| 2. Avoid synchronous relay where semantically redundant | Engine SERVER round trip ~14 ms despite sub-ms host lookup; potentially another ~10--15 ms off a server-dependent Space. Stock DDSKK already stops after user hits; host already returns built-in hits without querying skkserv. |
+| 3. Optimize parsing | Long replies save ~5 ms; short negotiated replies cost ~0.34 ms here. No universal double-digit Space improvement. |
+| 4. Avoid per-key snapshots/encoding | Snapshot/raw-state medians below 1 ms, with ~15 ms tails; batching can reduce typing/IPC work. Do not remove the final authoritative snapshot or checkpoint. |
+| 5. GC tuning / isolation | Typical Space floor may barely change; 140--370 ms explicit-GC stalls matter to tails and other clients. No tuning results claimed. |
+| 6. AOT hot interpreter functions | Target feed-string, kana-input, henkan, search and encoding after eliminating replay/round trips. No AOT experiment or speedup factor measured in this lane. |
+With replay removed and an actually redundant server round trip removed, a
+rough 45--65 ms current-implementation Space budget is plausible; it is an
+estimate, not a measured new implementation. Further AOT/serialization work
+cannot be assigned a reliable numeric floor from these overlapping samples.
+Event-driven IPC could lower the wakeup component, but host changes here are
+instrumentation only. Cross-process IPC is not inherently a 31 ms physical
+minimum. Low single-digit milliseconds would require measuring a different
+dispatch/wait/interpreter implementation; it is not established by EG1.
+
+** Gates and reproducible commands
+=$Runtime= and =$Dictionary= are caller-supplied paths; dictionary fixture
+copies and HOME-related artifacts remain private. Every Emacs command below
+was prefixed with =$env:HOME=[Environment]::GetFolderPath('UserProfile');=.
+Logs and JSON live under =build/w=, with per-run traces linked by =traceDir=.
+
+- Unchanged tree: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-input-rules.el -l engine/test-local-conversion.el -l
+  engine/test-local-conversion-oracle.el -f ert-run-tests-batch-and-exit=.
+  Verbatim tail: =Ran 37 tests, 13 results as expected, 24 unexpected=.
+  Missing private variables caused this failure. With LOCAL_LEARNING_TEST_DIR
+  corrected it was =Ran 37 tests, 28 results as expected, 9 unexpected=;
+  the oracle also requires LOCAL_ORACLE_DIR and LOCAL_ORACLE_BINARY. Accidental
+  baseline fixture outputs in the repository root were removed individually.
+- =cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64=;
+  =cmake --build build/w --config Release=. Initial configure/build succeeded.
+  One later build failed with =LINK : fatal error LNK1104= while the benchmark
+  held the host executable open. Final =verified-build.log= ends
+  =BUILD_EXIT=0=. All source instrumentation was linked before source-profile.
+- =ctest --test-dir build/w -C Release=, baseline and final:
+  =0% tests passed, 10 tests failed out of 10=; =Total Test time (real) = 2.75 sec=
+  in final-ctest.log. All fail on private HKCU creation, before test entry.
+- Under private NATIVEIME_REGISTRY_KEY/DDSKK_PIPE_NAME/LOCALAPPDATA, invoked
+  each Release executable directly: engine-protocol, engine-client,
+  candidate-ui, display-attribute, langbar-button, mode-indicator,
+  realtime-frontend, host-utf8-protocol and nativeime-local-conversion tests.
+  All nine exited 0. Verbatim substantive tails: =host UTF8 protocol: 43 checks,
+  0 failures= and =PASS local conversion 154 checks (4 corrupt/source negative
+  controls)=. Registry-settings executable not bypassed; it needs registry.
+- Engine ERT: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-input-rules.el -l engine/test-local-conversion.el -l
+  engine/test-eg1-cleaner.el -f ert-run-tests-batch-and-exit=, with private
+  LOCAL_LEARNING_TEST_DIR. Tail: =Ran 30 tests, 30 results as expected,
+  0 unexpected= (=final-engine-ert.log=).
+- Oracle helper compiled from unchanged =windows/test/local_index_portable_test.cpp=
+  with =cl /nologo /std:c++20 /EHsc /utf-8 /Iwindows/src ...
+  /Febuild/w/local-index-portable.exe /Fobuild/w/local-index-portable.obj=.
+  GCC attempt exited 1 without diagnostics; MSVC compile exited 0.
+  With private LOCAL_ORACLE_DIR, DDSKK_USER_JISYO and LOCAL_ORACLE_BINARY:
+  =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion-oracle.el -f ert-run-tests-batch-and-exit=.
+  Tail: =Ran 9 tests, 9 results as expected, 0 unexpected=.
+- Stock ERT: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-okuri-input.el -l engine/test-live-input.el -l
+  engine/test-q-reading.el -f ert-run-tests-batch-and-exit=, with private
+  OKURI_DICTIONARY and OKURI_ARTIFACT_DIRECTORY. Tail: =Ran 6 tests,
+  6 results as expected, 0 unexpected=. Reload ERT used a private bootstrap
+  supplying the GNU Emacs file-reader shim (same implementation as the
+  existing local-conversion tests), then =-l engine/test-okuri-reload.el=:
+  =Ran 1 tests, 1 results as expected, 0 unexpected=. The first bundled
+  attempt was 5/7 due to the missing artifact variable and file-reader shim.
+- Framework stateline/conformance command from the task brief: =Ran 31 tests,
+  31 results as expected, 0 unexpected=. Lattice command: =Ran 14 tests,
+  14 results as expected, 0 unexpected=.
+- =$Runtime --load engine/test-conversion-round2.el=, baseline/final, with
+  private DDSKK_USER_JISYO: =Host LIST reader: 6 checks PASS=,
+  =Replay full checkpoint/snapshot: 38/38 sequences PASS=,
+  =Checkpoint unbound/marker parity: 2 checks PASS=. Final additionally:
+  =EG1 candidate sanitation: 8 checks PASS=. Separate =--load
+  engine/test-conversion-cache.el= run: =PASS conversion-cache checked=528=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-eg1-parser.ps1 -Runtime $Runtime -Output
+  build/w/parser-ab.json=: 20 batches, each 100 parses; exit 0. Last tail:
+  =READY list-optimized 4 n=100 wall_ms=803.6295 DONE parser=list sample=4
+  n=100 total_us=0=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-conversion.ps1 -Runtime $Runtime -Dictionary
+  $Dictionary -Output build/w/conversion-final.json -Iterations 3
+  -ColdLoadSleepSec 45 -Learning -PersistentIterations 3=; 18 warm conversion
+  samples, exit 0, tails recorded in the before/after table. Profile runs add
+  =-Profile=; combined server run adds =-ServerOnly -Contention
+  -FixtureServerPython $Python -Port 31181= (same 18 warm samples).
+  Source-profile uses =-Kinds plain=, 12 warm samples; tail:
+  =plain wallMs n=12 p50=142.796 p90=160.864 max=179.120=.
+  =python windows/test-host/profile-eg1.py build/w/source-profile.json=
+  produces =source-summary.log=. A production skkserv/full-L benchmark,
+  private TSF harness, automatic-GC attribution, core parsing, GC tuning and
+  AOT validation remain unrun; no results for those are claimed.
+- The final floor command adds =-Kinds plain -ProbeIterations 10 -Contention=
+  to the unprofiled persistent benchmark, output =build/w/floor-final.json=.
+  Exit 0; conversion tail: =plain wallMs n=12 p50=143.344 p90=173.667
+  max=174.472=. It produces ten metadata and ten same-session probes,
+  four first Spaces, eight learned Spaces and one GC contention sample.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-wire.ps1 -Runtime $Runtime -Output build/w/eg1-wire.json=
+  exited 0. Verbatim sample tail (100 iterations each):
+  #+begin_example
+  legacy-reply           100 16078.125 16247.7489
+  cached-reply           100       125   123.4216
+  utf8-reply             100   171.875   169.1388
+  decimal-request        100      1125  1166.9573
+  utf8-request           100    46.875    44.2134
+  #+end_example
+  Last two columns are CPU ms / wall ms. This supports preserving the
+  existing cached/UTF-8 wire optimizations; it is not a new EG1 speedup.
+- Exact framework commands:
+  =emacs -Q --batch -L framework/src -L engines/lattice/src -l
+  framework/test/nelisp-ime-stateline-test.el -l
+  framework/test/nelisp-ime-stateline-conformance-test.el -f
+  ert-run-tests-batch-and-exit= and =emacs -Q --batch -L framework/src
+  -L engines/lattice/src -l engines/lattice/test/nelisp-ime-lattice-test.el
+  -f ert-run-tests-batch-and-exit=. Their verbatim counts are above.
+- =git diff --check= (with a process-local safe.directory option): exit 0,
+  no whitespace errors. =git diff --cached --name-only= was empty. No commit,
+  staging, push, stash, reset or live installation operation was performed.
+- Final compatibility build: =cmake --build build/w --config Release=,
+  =compat-build.log= tail =BUILD_EXIT=0=. Direct
+  =build/w/Release/ddskk-host-utf8-protocol-test.exe= tail
+  =host UTF8 protocol: 43 checks, 0 failures=; exit 0.
+  The final profile repeats the conversion command with =-Iterations 1
+  -Kinds plain -Learning -PersistentIterations 1 -ProbeIterations 2 -Profile
+  -ColdLoadSleepSec 45=, output =build/w/compat-profile.json=. Exit 0;
+  =plain wallMs n=4 p50=144.273 p90=158.294 max=158.294=.
+  The QPC summarizer read all 13 short replies; its tail includes
+  =self ddskk-engine--parse-server-reply n=13 p50=0.481700 p90=0.703300
+  max=1.034300 ms=.
+- Original-consumer compatibility: =powershell -NoProfile -ExecutionPolicy
+  Bypass -File windows/test-host/summarize-conversion-profile.ps1 -Trace $Trace=
+  exited 0: =Profile requests=13 functions=15; host timestamp resolution
+  about 16 ms; tracing overhead included=. =python
+  tools/ai/summarize-conversion-round2.py $Trace --warm 4= exited 0;
+  tail =warm total-wall n=4 p50=141 p90=156 max=156 ms=.
+- PowerShell syntax: =[Management.Automation.Language.Parser]::ParseFile=
+  on bench-conversion.ps1 and bench-eg1-parser.ps1, with errors inspected;
+  =ParseInput('(')= as a negative control. Tail: =Syntax gate: 2 scripts PASS;
+  invalid-input control rejected=. Both scripts had =syntax_errors=0=.
+  Old-trace fallback was verified by rerunning profile-eg1.py on
+  source-profile.json and =Compare-Object= against its original summary:
+  no differences.
+
+** Change inventory and cleanup
+File:line anchors refer to this lane's final working tree:
+| File:line | Change |
+| engine/skk-user-jisyo.el:402 | Allocation-free unchanged candidate sanitation; visibility checks only until first visible character. |
+| engine/conversion-profile.el:25 | Opt-in learning update/flush/save phase wrappers. |
+| engine/test-server-reader.el:13 | Eight runtime sanitation checks. |
+| engine/test-eg1-cleaner.el:1 | GNU Emacs sanitation reference, whitespace/Unicode coverage, identity and match-data regression tests. |
+| engine/bench-eg1.el:1 | Alternating parser A/B batches, parity check and attempted runtime timer. |
+| windows/host/main.cpp:50 | QPC helper; dictionary tier timing at 1121/1156, dispatch/phase timing at 1356/1386, client mutex wait and response write later in ServeClient. Original integer records preserved. Instrumentation only. |
+| windows/test-host/bench-conversion.ps1:1 | Client phase rows, tagged persistent/learning/probe operations, two-client GC contention and private fixture-server option. |
+| windows/test-host/bench-eg1-parser.ps1:1 | External high-resolution batch timing with private process environment and guaranteed process cleanup. |
+| windows/test-host/profile-eg1.py:1 | Nested phase and operation summaries. |
+| windows/test-host/profile-eg1-server.py:1 | Read-only synthetic skkserv protocol fixture restricted to loopback 31100--31199. |
+| docs/design/local-first-conversion.org:891 | EG1 evidence, limits, ranked fixes, estimates and gate ledger. |
+| tools/ai/local-first-conversion-notes.org:2268 | Short user answer and recommendation. |
+
+All launched PowerShell/tool sessions completed. Fifteen recorded owned
+engine/server PIDs from private trace/readiness logs were checked: zero remain.
+Parser/wire/batch runtime processes exited and their runners reap/kill on
+failure. No host executable from this workspace remains. Existing live host
+PID 19412 was only observed during cleanup and left untouched. WMI command
+line inventory was denied, so cleanup used owned PID records and process paths.
+No owned-process leftovers are known. The git index remains unchanged.
+
+* EG2: persistent reading sessions and native learning worker (acceptance open)
+Base: =1914d9f= (worker/eg1-engine-latency). Changes are unstaged. No commit,
+shim/ABI change, live registration, live pipe, live dictionary, or other checkout
+was modified. Runtime and dictionary paths were caller parameters. Artifacts are
+under =build/w=; the benchmark dictionary is a private six-reading fixture.
+
+** Protocol and ownership
+=SESSION ID OPEN 2= negotiates =OK OPEN 2=. Version 2 editing requests use
+=SESSION ID V2 REQUEST=. Unopened, evicted, and replacement-created v1 records
+answer =ERR SESSION LOST=; they cannot silently substitute an empty composition.
+=CLOSE= releases the buffer. At most 64 records are retained, with LRU eviction.
+Existing SESSION/v1 requests remain supported.
+
+=PREPARE 2 decimal-keys= feeds only a new reading suffix. A non-prefix edit uses
+a clean replay. =SPACE 2= carries no reading and converts the installed state;
+it preserves automatic okuri conversion instead of advancing it. =CONVERT-LIVE
+2 decimal-keys= is the full-reading recovery barrier. The core coalesces ordinary
+provider preparation on a background thread; the existing local-conversion path
+keeps its existing behavior. Focus abandonment invalidates preparation and uses
+the existing scoped reset contract. It does not resume abandoned TSF compositions.
+A per-client transaction mutex prevents preparation/control wire interleaving.
+
+The core retains only uncommitted recovery requests. Explicitly acknowledged
+commits clear that history; an implicit commit boundary prevents automatic replay
+of old confirmed text. The existing core full-reading recovery handles that case.
+An old engine rejects OPEN/V2, and the core uses SYNC/CONVERT-KEYS replay instead.
+The direct pipe client test covers eviction/loss and downgrade during navigation.
+The shim export/import structures and ABI are unchanged.
+
+** Learning, ordering, and durability
+The host negotiates =WIRE LEARNING 2=. Ordinary learning still updates DDSKK's
+in-memory order immediately. The engine captures complete rows for changed
+readings and only the changed operation watermark. =LEARNING2 scalar-count=
+is followed by a bounded raw UTF-8 frame. No learning write/save/flush executes
+in Lisp after negotiation. Older hosts/engines retain their original writer.
+
+One native worker merges row fragments, preserves candidate/okuri ordering and
+operation ids, writes a private checkpoint, flushes it, atomically replaces the
+configured user file with write-through, and clears the superseded journal.
+FIFO order and immutable row snapshots preserve at-least-once operation retries.
+The native cache is invalidated at engine publication to include fresh legacy
+learning. Shutdown drains the worker. Storage failure is not acknowledged.
+A checkpoint identifies the legacy journal it supersedes by scalar count and
+exact scalar encoding; startup skips that journal only on a match. A fresh journal
+written by an old engine is replayed. The Emacs regression and native cache
+replacement test cover both cases.
+
+The engine transaction mutex is released before a caller waits for durability.
+A blocked injected worker leaves that mutex available; the native suite verifies
+this, FIFO order, actual checkpoint bytes, failure, and shutdown drain. Replacement
+startup waits for the current storage fence outside the transaction mutex and
+retries if learning changes during cold loading. Explicit idle GC uses try_lock
+and refuses to start while requests are queued. An already-running GC still
+cannot be preempted. In-memory revisions continue to wake the overlay publisher.
+
+Strict immediate commit replies are NOT implemented: the host still waits for
+that request's durable checkpoint before returning STATE/ACK. Concurrent commits
+can wait on the FIFO worker. This deliberate durability barrier is a remaining
+EG2 acceptance gap. Overlay snapshot serialization also still runs in the shared
+engine; the TSF/overlay gates below could not execute in this sandbox. A fully
+asynchronous durable intent/spool boundary is still needed to remove the reply
+barrier without acknowledging volatile learning.
+
+** Measurements and limitations
+All timings below are EG1 QPC/client measurements, not UI acknowledgement times.
+No quiet-machine or production-L/skkserv claim is made. Before uses the unchanged
+engine with tracing; comparable after uses =eg2-final-fixed-profile.json=.
+| Profiled observation | Before n / p50 ms | After n / p50 ms |
+| plain already-fed first SPACE | 4 / 140.725 | 4 / 93.498 |
+| plain learned SPACE | 4 / 147.917 | 4 / 74.562 |
+| ordinary plain commit | 8 / 84.884 | 8 / 49.001 |
+| plain selected-candidate learning commit | 4 / 96.633 | 4 / 52.336 |
+| okuri first SPACE | 2 / 84.804 | 2 / 10.302 |
+The old okuri SPACE advances an already automatic conversion; the new SPACE
+preserves it. Its low Space time excludes preparation/automatic conversion cost.
+
+Unprofiled =eg2-final-fixed.json=: plain first SPACE 4 / 78.743 ms, learned SPACE
+8 / 72.981 ms; okuri first SPACE 2 / 13.034 ms, learned SPACE 4 / 11.960 ms.
+Next/previous: plain 12 / 48.283 and 12 / 44.132 ms; okuri 6 / 52.395 and
+6 / 47.830 ms. Plain/okuri commits: 12 / 48.214 and 6 / 55.543 ms.
+Commit-then-immediate second-context conversion: plain 1 / 159.624 ms, okuri
+1 / 144.022 ms. This includes serialized commit CPU and context handoff; it is
+not an isolated storage-wait measurement. A 20-commit burst had p50 45.205,
+p90 53.639, max 56.683 ms (=eg2-burst.json=).
+
+Two measured bad implementations were corrected: whole-table scalar-hex emission
+raised commit p50 to ~412 ms; raw whole-table emission still spent ~297 ms in
+Lisp table scanning. Row fragments initially still scanned operation metadata
+(~117 ms); emitting only the affected client's watermark reduced checkpoint
+capture to p50 4.323 / p90 5.727 ms (20 profiled events). These costs remain in the
+artifacts rather than being reported as successful final results.
+
+The plain SPACE p50 <= 40 ms target is NOT met. Later journal compatibility and
+native-cache hardening passed tests; the preceding tables predate that storage
+hardening. The final-tree private restart/latency probes are recorded below.
+The native worker eliminates file I/O under the engine mutex, but the strict
+"no request waits for another client's learning I/O" requirement remains open
+for concurrent durability ACKs. Do not mark EG2 accepted or deploy this lane
+until those gaps and the blocked integration gates are resolved.
+
+** Gate commands and verbatim tails
+=$Runtime=, =$Dictionary=, =$Release=, and =$Root= are caller-supplied paths;
+=$Release= is this checkout's =build/w/Release=. Every Emacs command was prefixed
+with =$env:HOME=[Environment]::GetFolderPath('UserProfile');=. Private variables
+LOCAL_LEARNING_TEST_DIR, LOCAL_ORACLE_DIR, LOCAL_ORACLE_BINARY, DDSKK_USER_JISYO,
+OKURI_DICTIONARY, and OKURI_ARTIFACT_DIRECTORY pointed to fixtures/build artifacts.
+
+- Unchanged reproduction: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-input-rules.el -l engine/test-local-conversion.el -l
+  engine/test-eg1-cleaner.el -f ert-run-tests-batch-and-exit=:
+  =Ran 30 tests, 30 results as expected, 0 unexpected=.
+  =cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64=:
+  =-- Build files have been written to: .../build/w=; exit 0.
+  =cmake --build build/w --config Release=: exit 0.
+  =ctest --test-dir build/w -C Release=: =0% tests passed, 10 tests failed out
+  of 10=; =Total Test time (real) = 3.07 sec=. Each test fails before executable
+  entry: =New-Item : Access to the registry key 'HKEY_CURRENT_USER\Software\NativeIME-test-...' is denied.= No code had changed.
+- Final engine ERT adds =-l engine/test-learning-v2.el= to the command above:
+  =Ran 32 tests, 32 results as expected, 0 unexpected= (=final-learning-ert.log=).
+- =$Runtime --load engine/test-conversion-round2.el --load
+  engine/test-session-v2.el= with a private user dictionary:
+  =Host LIST reader: 6 checks PASS=; =EG1 candidate sanitation: 8 checks PASS=;
+  =Replay full checkpoint/snapshot: 38/38 sequences PASS=;
+  =Checkpoint unbound/marker parity: 2 checks PASS=;
+  =EG2 sessions: 24 checks PASS= (=final-post-storage-runtime.log=). Runtime
+  errors can exit 0; the PASS markers and absence of uncaught errors were checked.
+- =$Runtime --load engine/test-conversion-cache.el=:
+  =PASS conversion-cache checked=528= (=final-cache.log=).
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion.el -l engine/test-okuri-reload.el -f
+  ert-run-tests-batch-and-exit=: =Ran 16 tests, 16 results as expected,
+  0 unexpected=; =RELOAD twice: delete-region=ac previous-candidate=25bd304b304f=.
+- Portable oracle helper: =cl /nologo /std:c++20 /EHsc /utf-8 /Iwindows/src
+  windows/test/local_index_portable_test.cpp /Febuild/w/local-index-portable.exe
+  /Fobuild/w/local-index-portable.obj=, through a caller-selected VC setup script:
+  tail =local_index_portable_test.cpp=, exit 0. The first cmd quoting attempt
+  failed before compile; an environment-parameterized batch corrected it.
+  =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion-oracle.el -f ert-run-tests-batch-and-exit=:
+  =Ran 9 tests, 9 results as expected, 0 unexpected= (=oracle-ert.log=).
+- Stock DDSKK: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-okuri-input.el -l engine/test-live-input.el -l
+  engine/test-q-reading.el -f ert-run-tests-batch-and-exit=:
+  =Ran 6 tests, 6 results as expected, 0 unexpected=.
+- Framework: =emacs -Q --batch -L framework/src -L engines/lattice/src -l
+  framework/test/nelisp-ime-stateline-test.el -l
+  framework/test/nelisp-ime-stateline-conformance-test.el -f ert-run-tests-batch-and-exit=:
+  =Ran 31 tests, 31 results as expected, 0 unexpected=.
+  Lattice: same load paths, =-l engines/lattice/test/nelisp-ime-lattice-test.el=:
+  =Ran 14 tests, 14 results as expected, 0 unexpected=.
+- =cmake --build build/w --config Release --parallel 4=, final reviewed build:
+  tail =ddskk-host-utf8-protocol-test.vcxproj -> .../ddskk-host-utf8-protocol-test.exe=;
+  exit 0. =ctest --test-dir build/w -C Release=:
+  =0% tests passed, 10 tests failed out of 10=;
+  =Total Test time (real) = 2.74 sec= (=final-post-storage-ctest.log=).
+- Direct private-resource invocations of all nine registry-independent Release
+  test executables exited 0: engine-protocol, engine-client, candidate-ui,
+  display-attribute, langbar-button, mode-indicator, realtime-frontend,
+  host-utf8-protocol, nativeime-local-conversion. Silent tests have no textual
+  tail; their process exit was checked. Host after final hardening:
+  =host UTF8 protocol: 67 checks, 0 failures=. Local conversion:
+  =PASS local conversion 154 checks (4 corrupt/source negative controls)=.
+  Registry-settings was not bypassed; its CTest gate remains blocked.
+- Before benchmark: =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-conversion.ps1 -Runtime $Runtime -Dictionary $Dictionary
+  -Output build/w/eg2-before.json -Iterations 1 -Learning -PersistentIterations 2
+  -ProbeIterations 2 -Contention -Profile -ColdLoadSleepSec 45=.
+  Tails: =plain wallMs n=4 p50=250.638 p90=287.784 max=287.784=;
+  =okuri wallMs n=2 p50=186.683 p90=206.697 max=206.697=. First attempt with
+  behavior-jisyo failed =Conversion failed kanji: STATE registration ...=;
+  it lacked corpus entries. The six-reading private dictionary corrected it.
+- Comparable after command adds =-PersistentSessions= and uses
+  =build/w/eg2-final-fixed-profile.json=. Tail:
+  =okuri wallMs n=2 p50=9.797 p90=14.769 max=14.769=.
+  Unprofiled final command omits =-Profile=, uses =-Iterations 3
+  -PersistentIterations 3 -ProbeIterations 3= and =build/w/eg2-final-fixed.json=:
+  =plain wallMs n=12 p50=85.479 p90=106.935 max=310.948=;
+  =okuri wallMs n=6 p50=9.619 p90=12.751 max=12.751=.
+  =python windows/test-host/profile-eg1.py JSON= summarized each run; tails
+  and QPC phase counts are in the corresponding =*-summary.log= artifacts.
+- Burst command: same unprofiled benchmark with =-Iterations 1 -Kinds plain
+  -PersistentIterations 1 -LearningBurstIterations 20 -Contention=,
+  output =build/w/eg2-burst.json=. Tail:
+  =plain wallMs n=4 p50=63.469 p90=84.319 max=84.319=.
+  Summarizer: =client burst-commit totalMs n=20 p50=45.205350
+  p90=53.638600 max=56.682900 ms=.
+- All ten =test-local-*.ps1= scripts were invoked with =-Runtime $Runtime
+  -BuildDir build/w -ColdLoadSleepSec 45=. Edit-recovery and state-stress also
+  received =-LargeDictionary $Dictionary=. Each exited 1 on private HKCU
+  creation in run-harness; substantive tests executed: 0. This includes cleanup,
+  conversion, edit-recovery, fallback, idle-spool, key-refusal, navigation,
+  overlay, state-stress, and two-source. Overlay/cleanup/idle-spool report
+  =Harness failed: .../harness.log=; the nested log contains the registry denial.
+- =test-ddskk-behavior.ps1 -RepositoryPath $Root -ColdLoadSleepSec 45
+  -DllPath $Release/ddskk-ime.dll -TsfHostExe $Release/tsf-host.exe
+  -EngineHostPath $Release/ddskk-engine-host.exe -EngineExecutablePath $Runtime=;
+  =test-hot-swap.ps1 -BuildDirectory $Release -EngineHostPath
+  $Release/ddskk-engine-host.exe -EngineExecutablePath $Runtime -RepositoryPath $Root=;
+  =test-core-hot-swap.ps1 -BuildDirectory $Release -EngineExecutablePath $Runtime
+  -RepositoryPath $Root -ColdLoadSleepSec 45=;
+  =test-emacs-integration.ps1= with the same DLL/host/runtime paths:
+  all exited 1 before assertions on private HKCU creation. Tails include
+  =FullyQualifiedErrorId : NativeCommandError= or
+  =System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.NewItemCommand=.
+- Inline case: =run-harness.ps1 -InlinePreedit -Script 'K a SPACE SETTLE30000
+  ENTER SETTLE30000'= with explicit private build/runtime/root paths,
+  =-ColdLoadSleepSec 45 -ArtifactDirectory build/w/inline-final=:
+  exit 1; =FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.NewItemCommand=;
+  assertions executed: 0. The earlier non-inline harness attempt is not counted
+  as an inline integration test.
+
+Claude must run CTest (all 10), DDSKK behavior, host/core hot swap, Emacs
+integration, the actual inline Emacs case, all ten local scripts and overlay
+=-Burst= on a machine/session that permits private HKCU keys. Use this build,
+private pipes/dictionaries and the specified runtime; no live deployment scripts.
+Do not interpret these sandbox prerequisite failures as successful gates.
+
+** Change inventory (working-tree anchors)
+| File:line | Change |
+| engine/session-v2.el:1 | LRU eviction and exact prefix/suffix preparation with full-reading recovery. |
+| engine/ddskk-engine.el:357 | Load the session v2 helpers. |
+| engine/ddskk-engine.el:1210 | Extend context records, evict on allocation, timestamp use. |
+| engine/ddskk-engine.el:1262 | OPEN/SPACE/reading commands and scoped prepared state. |
+| engine/ddskk-engine.el:1318 | Versioned ownership check and explicit session loss. |
+| engine/ddskk-engine.el:1294 | Learning worker negotiation (metadata path). |
+| engine/ddskk-engine.el:1364 | Changed-client metadata and framed changed-row checkpoint emission. |
+| engine/skk-user-jisyo.el:546 | Superseded-journal identity and compatible legacy replay. |
+| engine/skk-user-jisyo.el:631 | Worker dirty-row state and in-memory save/append/flush routing (663, 705, 735, 867). |
+| engine/skk-local-conversion.el:115 | Native-worker save routing; legacy durable handshake retained. |
+| engine/conversion-profile.el:28 | Whole-table/row serialization QPC attribution. |
+| engine/test-session-v2.el:1 | Runtime replay, key-once, context, LRU, replacement, restart boundary checks. |
+| engine/test-learning-v2.el:1 | No-I/O update/purge/flush and old/fresh journal regression tests. |
+| windows/host/learning_queue.h:1 | FIFO storage worker, atomic checkpoint/journal handling, cache/fence/drain and injected-writer tests. |
+| windows/host/main.cpp:343 | High resolution per-thread pipe polling timer; no global timer-resolution change. |
+| windows/host/main.cpp:1297 | Bounded UTF-8 learning frame reader. |
+| windows/host/main.cpp:1389 | Worker ownership, dictionary target and per-caller durability future. |
+| windows/host/main.cpp:1495 | Capture native learning jobs while completing interpreter dispatch. |
+| windows/host/main.cpp:1607 | Queued-request accounting; idle GC try-lock/revalidation later in IdleGcLoop. |
+| windows/host/main.cpp:1806 | Cold-load learning fence and publication generation check/reset. |
+| windows/host/main.cpp:2177 | Spool ACK durability wait outside the engine mutex. |
+| windows/host/main.cpp:2439 | Reply durability barrier outside the engine mutex. |
+| windows/host/main.cpp:2705 | Drain storage on shutdown. |
+| windows/src/engine_client.h:54 | Preparation API, protocol/recovery state, transaction lock and abandonment flag. |
+| windows/src/engine_client.cpp:49 | Protect pipe transactions/connection ownership; cancellation remains lock-free. |
+| windows/src/engine_client.cpp:85 | Separate explicit context abandonment from reconnect recovery. |
+| windows/src/engine_client.cpp:109 | Recover uncommitted requests, downgrade old engines, prevent implicit-commit replay. |
+| windows/src/engine_client.cpp:300 | Explicit open, preparation and keyless Space selection. |
+| windows/src/text_service.h:217 | Background reading preparation declaration and invalidation sequence (263). |
+| windows/src/text_service.cpp:405 | Coalesced provider preparation on a background thread. |
+| windows/src/text_service.cpp:427 | Conversion supersedes queued preparation. |
+| windows/src/text_service.cpp:789 | Cancellation/focus cleanup invalidates queued preparation. |
+| windows/src/text_service.cpp:2311 | New key events invalidate older preparation. |
+| windows/src/text_service.cpp:3188 | Feed ordinary provider reading preparation after local frontend input. |
+| windows/test/engine_client_test.cpp:59 | Old-engine negotiation regression. |
+| windows/test/engine_client_test.cpp:122 | Persistent pipe recovery and downgrade navigation tests. |
+| windows/test-host/host_utf8_protocol_test.cpp:53 | Framing failures, blocked worker/mutex, durable order, fragments and legacy cache reload checks. |
+| windows/test-host/bench-conversion.ps1:15 | Persistent-session and burst switches; preparation/Space timing (182), navigation (224), contention (242), burst (279). |
+| windows/test-host/test-engine-session-v2.ps1:1 | Private direct-host LRU/interleaving, actual child restart and durable operation retry gate. |
+| docs/design/local-first-conversion.org:1182 | EG2 protocol, evidence, commands, acceptance gaps and inventory. |
+| tools/ai/local-first-conversion-notes.org:2308 | EG2 handoff and remaining acceptance work. |
+
+** Final delivery evidence
+- Final build: =cmake --build build/w --config Release --parallel 4=; exit 0;
+  tail =ddskk-host-utf8-protocol-test.vcxproj -> .../ddskk-host-utf8-protocol-test.exe=
+  (=final-delivery-build.log=).
+- =build/w/Release/ddskk-engine-client-test.exe= with private resource variables:
+  exit 0, silent tail (=delivery-client.log=), including absent-pipe connection
+  notification regression. =build/w/Release/ddskk-host-utf8-protocol-test.exe=:
+  =host UTF8 protocol: 67 checks, 0 failures= (=delivery-host.log=).
+- The final engine ERT command above, with =-l engine/test-learning-v2.el=:
+  =Ran 32 tests, 32 results as expected, 0 unexpected= (=delivery-ert.log=).
+  Exact journal identity includes non-ASCII/supplementary Unicode, avoiding
+  checksum collisions across the native and Lisp loaders.
+- Latest QPC command: =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-conversion.ps1 -Runtime $Runtime -Dictionary $Dictionary
+  -Output build/w/eg2-final-tree.json -Iterations 1 -Learning -PersistentSessions
+  -PersistentIterations 2 -LearningBurstIterations 20 -ProbeIterations 3
+  -Contention -Profile -ColdLoadSleepSec 45=; exit 0.
+  Verbatim tails: =plain wallMs n=4 p50=72.431 p90=96.419 max=96.419=;
+  =okuri wallMs n=2 p50=9.145 p90=10.961 max=10.961=.
+  =python windows/test-host/profile-eg1.py build/w/eg2-final-tree.json=:
+  =learning-checkpoint n=60 p50=3.407000 p90=5.912400 max=8.500700 ms=.
+  Combined plain/okuri transaction totals: first Space n=6 p50=74.606 ms,
+  learned Space n=6 p50=65.967 ms, next n=12 p50=53.722 ms, previous n=12
+  p50=37.528 ms, commit n=12 p50=44.288 ms, burst commit n=40 p50=43.392
+  p90=64.126 ms, immediate second-context conversion n=2 p50=139.938 ms.
+  This run precedes only exact-journal-identity and error-notification hardening;
+  those final changes have focused regression coverage, not a new latency run.
+
+- Final actual-restart command: =powershell -NoProfile -ExecutionPolicy Bypass
+  -File windows/test-host/test-engine-session-v2.ps1 -Runtime $Runtime
+  -BuildDir build/w -ColdLoadSleepSec 45=; exit 0; verbatim tail:
+  =EG2 private sessions: 17 checks PASS (real restart, eviction, durable retry)=
+  (=delivery-session.log=). The gate uses private pipes and dictionaries directly,
+  without registry creation; it terminates only its own verified child to test
+  restart. An earlier version compared against the pre-learning oracle and failed;
+  the correct post-learning reference now passes.
+- =git diff --check= (with process-local safe.directory for this checkout): exit 0,
+  no whitespace errors; only existing Git profile-access/line-ending warnings.
+  =git diff --cached --name-only=: no output, index empty. All edits remain
+  unstaged and inside the authorized scope.
+- Cleanup scanned owned host/child ids and start timestamps from private logs:
+  45 recorded ids, 0 matching owned processes remaining
+  (=delivery-owned-process-check.json=). One old id was reused by WmiPrvSE with
+  inaccessible start time; that unrelated process was neither started nor killed
+  by this worker. All directly invoked runtime/batch/native commands completed;
+  owned hosts use shutdown/kill-on-close cleanup. Known owned leftovers: none.
+
+** EG2 follow-up: immediate state, independent publication, SPACE floor
+This follow-up supersedes the earlier EG2 delivery numbers and the statements
+that every reply waits for durability or that v2 overlay snapshots run in the
+interpreter. Changes remain unstaged. Acceptance remains open for the strict
+provider-learning crash window, the plain SPACE target and registry gates.
+
+STATE replies return after the interpreter has finalized the in-memory session
+and enqueued immutable learning rows. They do not wait for storage. LOCAL ACK
+still waits outside the engine mutex: it is the existing durable producer-spool
+retirement signal. The FIFO worker merges rows, writes/flushed a complete private
+checkpoint, atomically replaces the dictionary, and clears only its incorporated
+journal. Transient failures retry the same head job; shutdown stops retrying
+permanent failures and drains queued jobs. A complete staged checkpoint includes
+candidate order, revision, operation ids and an exact length footer. Startup
+validates and reflushes it before publication and engine loading. Torn stages
+are rejected. These guarantees cover durable stages and LOCAL spool replay.
+
+There is an explicit remaining limit: a normal provider STATE reply can precede
+the worker's first durable write. Abrupt host loss in that interval can lose
+provider learning, because that producer has no durable outbox/operation id.
+The staged-crash test does not cover that interval. Immediate STATE is not a
+durable learning acknowledgement. Strict crash-safe at-least-once learning for
+all such commits requires a producer outbox/protocol extension; it is not proven
+or implemented by this queue. Do not mark requirement B fully accepted.
+
+The publication thread now owns a native row mirror. It copies capability and
+rules metadata briefly under the engine mutex; dictionary reads, merges, full
+snapshot encoding, source metadata checks and publication occur outside it.
+Spool recovery runs on a separate maintenance thread, so its durable ACK wait
+cannot stall overlay publication. Candidate fragments publish before storage;
+operation watermarks publish after storage. The current client also requires
+a pipe ACK before retiring its spool. Publication generations ensure that the
+later durable watermark republishes at the same learning revision. Disabled
+local conversion consumes mirror fragments once a second without full encoding.
+Legacy engines retain the previous snapshot/writer route and negotiation fallback.
+
+SPACE preparation caches the modal checkpoint and state; keyless SPACE takes no
+new checkpoint and real conversion takes one result snapshot. Editing invalidates
+the cache; registration/repeated SPACE preserve modal behavior. A literal
+char-after predicate replaces the stock marker regexp only on NeLisp, preserving
+stock edits, undo suppression, errors, point and mode. GNU Emacs retains stock
+DDSKK. Stock search/eval/source hooks remain intact: a direct-provider-call
+experiment gave no reliable benefit and was removed. Session ids now include
+a QPC nonce to avoid DLL reload address/counter reuse. LRU/loss/restart fallback
+and old-engine downgrade remain tested.
+
+*** Measurements and floor
+The before/after runtime, corpus and private dictionary hashes match. The
+unchanged follow-up reproduction (=eg2-resume-before.log=) reported
+=plain wallMs n=8 p50=78.621 p90=110.539 max=110.539=.
+The final unprofiled broad benchmark (=eg2-delivery2.json=) reports
+=plain wallMs n=16 p50=80.326 p90=100.870 max=116.602= and
+=okuri wallMs n=8 p50=6.207 p90=8.179 max=8.179=.
+These broad wall samples and the persistent learned samples are distinct;
+do not present the former as a uniform speedup.
+
+Persistent transactions, split by the host's plain/okuri workload:
+| Operation | Plain n / p50 ms | Okuri n / p50 ms |
+| first already-fed SPACE | 4 / 70.592750 | 2 / 8.224300 |
+| learned already-fed SPACE | 28 / 57.001050 | 14 / 6.807600 |
+| next | 32 / 43.224000 | 16 / 60.811500 |
+| previous | 32 / 37.578000 | 16 / 50.730700 |
+| commit STATE | 32 / 37.799700 | 16 / 49.395750 |
+| burst commit STATE | 20 / 39.276150 | 20 / 52.886700 |
+Okuri automatic conversion happens during feeding; its post-feed SPACE cost
+does not include that work. Both burst workloads commit the benchmark's fixed
+plain kana, so the combined 40-event burst is not mixed okuri learning:
+p50 47.790 ms, p90 62.4434 ms, max 337.4166 ms.
+The broad immediate-second-context full conversions measured 143.7086 and
+179.2612 ms (one each); those include preparation/context CPU. The separate
+already-prepared second-client gate isolates storage blocking instead.
+
+The observed plain learned SPACE floor is 57.0 ms p50, not a physical lower
+bound. Plain <=40 ms is not reached. Final keyless SPACE QPC attribution:
+| Phase | n | p50 ms | Interpretation |
+| host mutex wait | 78 | 0.003100 | max 0.021300 in this filtered sample |
+| dictionary relay | 13 | 0.218200 | max 0.685400 |
+| change-marker self | 65 | 10.258500 | initial deep profile self 18.421 ms |
+| dispatch self | 78 | 8.207250 | command/interpreter work |
+| start-henkan self | 65 | 6.977200 | DDSKK transition work |
+| treat-new-word self | 65 | 6.131400 | stock buffer/state work |
+| henkan inclusive / self | 65 | 39.393100 / 4.331900 | nested costs, not additive |
+| search inclusive / self | 65 | 4.213900 / 3.693500 | stock hooks preserved |
+| delete-region self | 65 | 3.439900 | buffer edit |
+| insert-new-word self | 65 | 3.198700 | buffer/state work |
+| snapshot | 65 | 1.513000 | one per actual conversion |
+| raw-state | 78 | 0.466300 | max 235.315800, allocation/GC tail |
+No checkpoint event remains inside keyless SPACE. Overall learning capture
+(72 events) is p50 3.79705 ms, p90 6.1564, max 9.1097. Medians of nested
+phases cannot be added. Remaining costs are interpreter transitions and buffer
+edits; relay polling and raw-state are already small. Further native buffer/AOT
+work would involve the runtime outside this worker's scope. Candidate coverage,
+registration and stock search hooks were not bypassed to meet the threshold.
+Explicit idle GC defers queued requests, but GC/allocation and another client's
+conversion CPU can still produce tails; this is not a claim of wait-free clients.
+
+*** Follow-up command/tail/count ledger
+All commands run from this checkout. $Runtime is caller-supplied; $Dictionary
+is the private six-reading benchmark fixture; $Release is build/w/Release.
+Every Emacs invocation below was prefixed with
+=$env:HOME=[Environment]::GetFolderPath('UserProfile');=.
+Private DDSKK_USER_JISYO and all artifact variables point under build/w.
+
+- Red control, before changing LearningReply's behavior: rebuild and invoke
+  =build/w/Release/ddskk-host-utf8-protocol-test.exe= with private variables.
+  Exit 1; verbatim tail (=eg2-reply-red.log=):
+  =FAIL commit reply leaves durability pending=;
+  =commit durability reply QPC wait_ms=161.994100=;
+  =host UTF8 protocol: 70 checks, 1 failures=.
+- Final =cmake --build build/w --config Release --parallel 4=: exit 0
+  (=eg2-watermark-build.log=). Tail project/product:
+  =ddskk-host-utf8-protocol-test.vcxproj -> .../ddskk-host-utf8-protocol-test.exe=.
+  That executable: exit 0; verbatim tail (=eg2-watermark-native.log=):
+  =LEARNING_IO retry= (twice, intentional negative controls);
+  =commit durability reply QPC wait_ms=0.020800=;
+  =host UTF8 protocol: 79 checks, 0 failures=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-learning-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: exit 0 (=eg2-watermark-learning-pipe.log=).
+  Verbatim tails: =second-client SPACE QPC mutex_wait_ms=0.006800=;
+  =EG2 learning: 16 checks PASS (reply, second client, overlay, shutdown)=.
+  The test holds checkpoint I/O after FlushFileBuffers/before rename, obtains
+  commit STATE, runs a prepared SPACE from a second client before release,
+  observes candidate publication while LOCAL ACK is pending, then verifies
+  durable ACK, same-revision watermark republication and shutdown storage.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-learning-crash-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: real owned-host crash after durable staging, restart,
+  operation-id replay twice, candidate/order recovery and shutdown. Previous
+  final-tree run exit 0 (=eg2-delivery2-learning-crash.log=):
+  =EG2 learning crash: 15 checks PASS (host crash, staged outbox, idempotent replay)=.
+  Post-watermark/spool-thread rerun: exit 0, the same verbatim 15-check tail
+  (=eg2-watermark-learning-crash.log=). An initial combined script-creation
+  shell command was policy rejected; creating the reviewed script separately
+  with explicit owned-host path guards and invoking it directly succeeded.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-session-v2.ps1 -Runtime $Runtime
+  -BuildDir build/w -ColdLoadSleepSec 45=: exit 0 (=eg2-delivery2-session.log=);
+  =EG2 private sessions: 17 checks PASS (real restart, eviction, durable retry)=.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-input-rules.el -l engine/test-local-conversion.el -l
+  engine/test-eg1-cleaner.el -l engine/test-learning-v2.el -f
+  ert-run-tests-batch-and-exit=: exit 0 (=eg2-cached-engine-ert.log=);
+  =Ran 34 tests, 34 results as expected, 0 unexpected=.
+- =$Runtime --load engine/test-conversion-round2.el --load
+  engine/test-session-v2.el --load engine/test-conversion-cache.el=: exit 0
+  (=eg2-delivery2-runtime.log=). Verbatim result lines:
+  =Host LIST reader: 6 checks PASS=;
+  =EG1 candidate sanitation: 8 checks PASS=;
+  =Replay full checkpoint/snapshot: 38/38 sequences PASS=;
+  =Checkpoint unbound/marker parity: 2 checks PASS=;
+  =EG2 sessions: 28 checks PASS=;
+  =PASS conversion-cache checked=528=.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion-oracle.el -f ert-run-tests-batch-and-exit=,
+  LOCAL_ORACLE_DIR=build/w, LOCAL_ORACLE_BINARY=build/w/local-index-portable.exe:
+  exit 0 (=eg2-delivery2-oracle.log=);
+  =Ran 9 tests, 9 results as expected, 0 unexpected=.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-okuri-input.el -l engine/test-live-input.el -l
+  engine/test-q-reading.el -f ert-run-tests-batch-and-exit=,
+  OKURI_DICTIONARY=windows/test-host/data/okuri-jisyo.utf8,
+  OKURI_ARTIFACT_DIRECTORY=build/w: exit 0 (=eg2-delivery2-stock-final.log=);
+  =Ran 6 tests, 6 results as expected, 0 unexpected=.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion.el -l engine/test-okuri-reload.el -f
+  ert-run-tests-batch-and-exit=, LOCAL_LEARNING_TEST_DIR=build/w: exit 0
+  (=eg2-delivery2-reload-fixed.log=);
+  =Ran 16 tests, 16 results as expected, 0 unexpected=.
+  Initial invocations omitted the artifact variables and failed stock 5/6 and
+  reload 1/16; a second stock run used the wrong fixture lacking かk and failed
+  5/6. The proper private artifact variables/okuri fixture yielded the results
+  above; no assertions or thresholds were changed.
+- Nine private direct native executable gates exit 0, with logs
+  =eg2-delivery2-<executable-stem>.log=: =ddskk-engine-protocol-test=,
+  =ddskk-engine-client-test=, =ddskk-candidate-ui-test=,
+  =ddskk-display-attribute-test=, =ddskk-langbar-button-test=,
+  =ddskk-mode-indicator-test=, =ddskk-realtime-frontend-test=,
+  =ddskk-host-utf8-protocol-test=, =nativeime-local-conversion-test=.
+  Command for each: =$Release/<executable-stem>.exe= with private resource
+  variables. Silent gates have no tail.
+  Local tail: =PASS local conversion 154 checks (4 corrupt/source negative controls)=.
+  The later nonce-focused engine-client invocation also exited 0, silent
+  (=eg2-delivery2-client-final.log=); the later host gate has 79 checks above.
+- Unprofiled benchmark: =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-conversion.ps1 -Runtime $Runtime -Dictionary $Dictionary
+  -Output build/w/eg2-delivery2.json -Iterations 4 -PersistentSessions
+  -PersistentIterations 8 -Learning -LearningBurstIterations 20 -Contention
+  -ProbeIterations 2 -ColdLoadSleepSec 45=: exit 0; wall tails above
+  (=eg2-delivery2-bench.log=). Per-kind transaction counts/tails are preserved
+  verbatim in =eg2-delivery2-kind-summary.log=.
+- Profile command: same benchmark, =-Output build/w/eg2-delivery2-profile.json
+  -Iterations 2 -PersistentIterations 4 -Profile=, other switches as above:
+  exit 0 (=eg2-delivery2-profile.log=). Verbatim wall tails:
+  =plain wallMs n=8 p50=68.266 p90=87.624 max=87.624=;
+  =okuri wallMs n=4 p50=6.996 p90=11.638 max=11.638=.
+  =python windows/test-host/profile-eg1.py build/w/eg2-delivery2-profile.json
+  --request-suffix 'SPACE 2'=: exit 0; QPC counts/tails above
+  (=eg2-delivery2-space-summary.log=). Unfiltered summarizer exit 0 too.
+  An attempted macro wrapper for skk-delete-overlay failed invalid-function/
+  closed pipe; it was removed. Corrected deep profile and final runs completed.
+  These measurements precede only final durable-watermark generation and spool
+  maintenance separation, which have focused native/private-pipe coverage.
+
+Framework 31/31 and lattice 14/14 are unchanged prior-delivery results, not
+newly rerun follow-up gates. Registry-dependent tests remain delegated to Claude:
+CTest 10, all ten test-local-* scripts plus overlay -Burst, DDSKK behavior,
+host/core hot swap, Emacs integration and actual inline Emacs case. Earlier
+invocations all failed private HKCU creation before assertions; no acceptance
+credit is taken. See the preceding EG2 ledger for exact gate commands/tails.
+
+*** Follow-up change anchors
+These supplement the preceding inventory for all unchanged EG2 edits.
+| File:line | Follow-up change |
+| windows/host/main.cpp:1394 | Immediate STATE versus durable LOCAL ACK. |
+| windows/host/main.cpp:1424 | Negotiated worker/capability metadata. |
+| windows/host/main.cpp:2094 | Stop permanent retry before shutdown joins. |
+| windows/host/main.cpp:2157 | Durable spool replay outside engine lock; queued request accounting. |
+| windows/host/main.cpp:2211 | Independent spool-recovery maintenance thread. |
+| windows/host/main.cpp:2226 | Native mirror publication, metadata-only lock and generation wakeups. |
+| windows/host/main.cpp:2616 | Recover complete staged learning before cold load. |
+| windows/host/main.cpp:2712 | Start/join spool worker (join 2764). |
+| windows/host/learning_queue.h:31 | Validated durable staged recovery. |
+| windows/host/learning_queue.h:60 | Short enqueue, candidate mirror fragments. |
+| windows/host/learning_queue.h:81 | Native off-engine overlay merge/snapshot. |
+| windows/host/learning_queue.h:108 | Candidate/metadata durability separation. |
+| windows/host/learning_queue.h:199 | Atomic worker checkpoint and private I/O hold injection. |
+| windows/host/learning_queue.h:248 | FIFO retry, drain and durable metadata publication. |
+| engine/conversion-hot-path.el:8 | NeLisp literal marker transition; stock sequencing. |
+| engine/ddskk-engine.el:358 | Load narrow optimization. |
+| engine/ddskk-engine.el:702 | Reuse prepared modal checkpoint/result state. |
+| engine/ddskk-engine.el:1252 | Cache active prefix and per-session state. |
+| engine/ddskk-engine.el:1272 | Keyless SPACE cached state/registration behavior. |
+| engine/ddskk-engine.el:1322 | Consecutive context prefix fast path. |
+| engine/ddskk-engine.el:1416 | Mirror revision metadata. |
+| engine/session-v2.el:7 | Prepared state scope and preparation capture (43). |
+| engine/skk-user-jisyo.el:575 | Restore persisted revision at startup. |
+| engine/conversion-profile.el:37 | Deeper interpreter/buffer QPC phases. |
+| engine/test-learning-v2.el:48 | Stock marker equivalence and numeric/search order (61). |
+| engine/test-session-v2.el:64 | Cached checkpoint, repeated/modal SPACE regression checks. |
+| windows/src/engine_client.cpp:32 | QPC nonce in session identity. |
+| windows/test-host/host_utf8_protocol_test.cpp:53 | FIFO/recovery/fault/overlay and reply tests. |
+| windows/test-host/test-engine-learning-v2.ps1:1 | Real two-client blocked-I/O/overlay/shutdown gate. |
+| windows/test-host/test-engine-learning-crash-v2.ps1:1 | Verified owned-host crash/staged replay gate. |
+| windows/test-host/profile-eg1.py:17 | Request-suffix filtering of QPC/client samples. |
+| windows/test-host/bench-conversion.ps1:286 | Name burst failure as commit state, not durability. |
+
+*** Follow-up workspace checks and cleanup
+=git -c safe.directory=$Root diff --check=: exit 0, no whitespace errors;
+Git emits only profile-access/CRLF warnings. =git -c safe.directory=$Root diff
+--cached --name-only=: exit 0, no output, index empty. All changed/untracked
+source files are in the authorized scope. Changes remain unstaged, no commit.
+An owned-process audit scanned private child-start logs and compared process
+names/start timestamps: 84 recorded ids, 0 matching owned processes remaining
+(=eg2-followup-owned-process-check.json=). All directly invoked batch/native
+commands completed. No known owned host, NeLisp or TSF-host leftovers.
+
+
+** EG2 durability closure: durable provider outbox (2026-10-08)
+This section supersedes the preceding provider-learning crash-gap limitation.
+Provider learning is durably recoverable before STATE is sent. Overall rollout
+acceptance still awaits Claude's registry-dependent gates. The user explicitly
+accepts documenting plain SPACE <=40 ms as not met: retain the measured
+57.001050 ms learned / 70.592750 ms first-conversion p50 and the preceding QPC
+attribution. The new small burst run is not a replacement floor measurement.
+
+A learning frame reserves a monotonic provider operation id and FIFO position
+under engine ownership. After interpreter dispatch releases the engine mutex,
+the reply path appends a versioned, bounded, checksummed record containing that
+id, complete changed rows, candidate order and learning revision to
+=user-jisyo.utf8.eg2-outbox=. FILE_FLAG_WRITE_THROUGH plus FlushFileBuffers must
+succeed before any provider STATE reply containing that learning is sent.
+Append failure returns =ERR LOCAL STORAGE= and prevents worker publication of
+that job; partial failed appends are rolled back, and failed rollback disables
+further appends. No-learning STATE replies incur no outbox write. LOCAL LEARN
+keeps its existing durable client-spool/ACK route. Legacy engines retain their
+own synchronous durable writer and negotiation fallback; no new engine protocol
+version or shim/ABI change is required by this host-side durability boundary.
+
+The worker waits for the earliest reservation to be sealed, so later clients
+can flush their own records without overtaking dictionary updates. Its full
+checkpoint atomically includes =;; EG2 provider ID= alongside learned rows.
+Replay skips ids already in that checkpoint. The worker also atomically saves
+an independent =.eg2-provider-watermark= before completing its durability fence,
+so a legacy engine's later dictionary rewrite cannot erase operation identity.
+That worker-owned I/O does not hold the engine or outbox append mutex. Once
+all appended records are checkpointed, the outbox is truncated and flushed.
+Growing bursts are not repeatedly rewritten. Failed retirement may leave stale
+records, which the durable watermark makes safe to skip. Watermark failure
+retries the same FIFO job; shutdown failure retains the producer record for
+startup replay. The pre-reply guarantee therefore does not depend on worker
+success or orderly shutdown.
+
+Startup recovers complete staged checkpoints, validates the provider outbox and
+independent watermark, then replays unretired records in operation-id order
+before loading the interpreter. Complete corrupt records/cursors fail startup
+closed. An incomplete trailing record was not acknowledged and is discarded
+only after all complete records are durable. Repeated replay after publication
+but before retirement cannot reorder newer candidates or increment learning
+revision again. Native tests model an old-engine save dropping unknown comments
+and verify replay/monotonic ids still work. No personal dictionary or live
+settings were used by these tests.
+
+*** Crash proof and append cost
+The new direct-pipe gate uses an exclusive file lock on the worker's checkpoint
+file, rather than a special engine branch: after provider COMMIT receives STATE,
+the checkpoint is still empty, worker writes fail/retry, and the flushed outbox
+exists. It terminates only the verified owned host; the owned child job exits.
+Startup recovers one row, one candidate and revision 1, retires the operation,
+and makes the learning available to conversion. A second host restart preserves
+revision 1 and the candidate. Final result: 18 checks PASS.
+
+On the unchanged implementation, the same test returned commit STATE in
+50.405400 ms and then failed after restart because user.jisyo did not exist
+(=eg2-outbox-red.log=, exit 1, FileNotFoundException). This was reported before
+production edits. Later test code turns a missing file into an empty string so
+the existing learning-survival assertion produces a clearer failure; it does
+not weaken that assertion.
+
+Final append measurements (=eg2-outbox-acceptance-measure.log=):
+| Sample | n | p50 ms | p90 ms | max ms |
+| all provider durable append | 53 | 1.650900 | 2.158300 | 2.766700 |
+| burst provider durable append | 40 | 1.621000 | 2.156300 | 2.766700 |
+| burst commit STATE wall | 40 | 34.854200 | 37.217800 | 41.759300 |
+Payloads are 107--125 bytes plus record framing. Timings cover the complete
+append path, including append-mutex wait, open/write-through/flush/close, using
+MSVC's QPC-backed steady clock; =profile-eg1.py= now includes this host phase.
+The final locked-worker crash commit reply is 38.038600 ms; its 113-byte payload
+append is 2.741200 ms. These are measured storage costs, not subtracted guesses.
+The separate held-I/O two-client gate passes 16/16: already-fed SPACE's QPC
+engine-mutex wait is 0.007200 ms while another client's dictionary I/O remains
+blocked. Outbox retirement/cursor writes remain on the FIFO worker. Candidate
+publication and durable-watermark generation behavior remain covered by that
+gate. No request waits under the engine mutex for learning file I/O.
+
+*** Durability closure gate ledger
+Commands run from this checkout with caller-supplied $Runtime, private resource
+variables and dictionaries, and build/w Release products. Emacs commands retain
+the mandatory prefix =$env:HOME=[Environment]::GetFolderPath('UserProfile');=.
+
+- =cmake --build build/w --config Release --parallel 4=: final exit 0
+  (=eg2-outbox-acceptance-build.log=), no compiler errors. Final product-line
+  excerpt: =ddskk-host-utf8-protocol-test.exe=. Two earlier builds failed
+  LNK1104 because this worker's running host/test held its executable open.
+  The stalled native test was stopped only after verifying its executable path
+  and start time (within 0.002432 seconds of its gate log creation time).
+  Get-CimInstance was denied; Get-Process supplied that ownership evidence.
+  After owned processes exited, builds passed. Existing-file apply_patch writes
+  failed; direct Python writes inside the authorized workspace succeeded.
+- =$Release/ddskk-host-utf8-protocol-test.exe= with private LOCALAPPDATA and
+  NATIVEIME_REGISTRY_KEY: final exit 0 (=eg2-outbox-acceptance-native.log=).
+  Verbatim tail: =commit durability reply QPC wait_ms=0.020600=;
+  =host UTF8 protocol: 101 checks, 0 failures=.
+  =LEARNING_IO retry= twice is intentional negative-control output. Added tests
+  cover reservation order with reversed append completion, replay, retirement,
+  stale ids, torn records, corruption, monotonic restart ids, legacy rewriting,
+  cursor corruption and append failure preventing STATE acknowledgement.
+  Initial native batch: 8/9 passed after the host test was interrupted because
+  the test retained target read handles across replacement. Closing those test
+  streams fixed the blockage. The next host run was 96 checks/1 failure because
+  its FIFO observer matched '/first/' inside the second row '/second/first/';
+  matching the complete expected first row corrected the observer. No assertions
+  or thresholds were removed. Corrected runs were 96/96, 99/99 and final 101/101.
+- Other eight direct executable commands, =$Release/<stem>.exe= with private
+  resource variables, exit 0 (=eg2-outbox-<stem>.log=):
+  =ddskk-engine-protocol-test=, =ddskk-engine-client-test=,
+  =ddskk-candidate-ui-test=, =ddskk-display-attribute-test=,
+  =ddskk-langbar-button-test=, =ddskk-mode-indicator-test=,
+  =ddskk-realtime-frontend-test=, =nativeime-local-conversion-test=.
+  Seven are silent; local verbatim tail:
+  =PASS local conversion 154 checks (4 corrupt/source negative controls)=.
+  Together with the corrected host executable, all nine applicable direct
+  native gates pass. Registry-settings/CTest wrappers remain Claude's gates.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-input-rules.el -l engine/test-local-conversion.el -l
+  engine/test-eg1-cleaner.el -l engine/test-learning-v2.el -f
+  ert-run-tests-batch-and-exit=, LOCAL_LEARNING_TEST_DIR=build/w: exit 0
+  (=eg2-outbox-ert.log=);
+  =Ran 34 tests, 34 results as expected, 0 unexpected=.
+- =$Runtime --load engine/test-conversion-round2.el --load
+  engine/test-session-v2.el --load engine/test-conversion-cache.el=, private
+  DDSKK_USER_JISYO: exit 0 (=eg2-outbox-runtime.log=). Verbatim result lines:
+  =Host LIST reader: 6 checks PASS=;
+  =EG1 candidate sanitation: 8 checks PASS=;
+  =Replay full checkpoint/snapshot: 38/38 sequences PASS=;
+  =Checkpoint unbound/marker parity: 2 checks PASS=;
+  =EG2 sessions: 28 checks PASS=;
+  =PASS conversion-cache checked=528=.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion-oracle.el -f ert-run-tests-batch-and-exit=,
+  LOCAL_ORACLE_DIR=build/w, LOCAL_ORACLE_BINARY=build/w/local-index-portable.exe:
+  exit 0 (=eg2-outbox-oracle.log=);
+  =Ran 9 tests, 9 results as expected, 0 unexpected=.
+- Stock command =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-okuri-input.el -l engine/test-live-input.el -l
+  engine/test-q-reading.el -f ert-run-tests-batch-and-exit= with
+  OKURI_DICTIONARY=windows/test-host/data/okuri-jisyo.utf8,
+  OKURI_ARTIFACT_DIRECTORY=build/w: exit 0 (=eg2-outbox-stock.log=);
+  =Ran 6 tests, 6 results as expected, 0 unexpected=.
+- Reload command =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion.el -l engine/test-okuri-reload.el -f
+  ert-run-tests-batch-and-exit=, LOCAL_LEARNING_TEST_DIR=build/w: exit 0
+  (=eg2-outbox-reload.log=);
+  =Ran 16 tests, 16 results as expected, 0 unexpected=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-provider-outbox-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: final exit 0 (=eg2-outbox-acceptance-crash.log=).
+  Verbatim tails: =provider commit reply wall_ms=38.038600=;
+  =EG2 provider outbox: 18 checks PASS (reply-before-write crash, exactly once, retirement)=.
+  Earlier successful runs passed 16 checks and, after adding explicit outbox/
+  single-candidate checks, 18. Final run includes the independent cursor.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-learning-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: final exit 0 (=eg2-outbox-acceptance-learning.log=).
+  Verbatim tails: =second-client SPACE QPC mutex_wait_ms=0.007200=;
+  =EG2 learning: 16 checks PASS (reply, second client, overlay, shutdown)=.
+- Append/burst benchmark: =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/bench-conversion.ps1 -Runtime $Runtime -Dictionary $Dictionary
+  -Output build/w/eg2-outbox-acceptance-bench.json -Iterations 1 -Kinds plain
+  -PersistentSessions -PersistentIterations 2 -Learning -LearningBurstIterations 40
+  -Contention -ProbeIterations 1 -ColdLoadSleepSec 45=: exit 0
+  (=eg2-outbox-acceptance-bench.log=). Verbatim wall line:
+  =plain wallMs n=4 p50=52.866 p90=55.586 max=55.586=.
+  $Dictionary=build/w/corpus.jisyo is the unchanged private six-reading fixture.
+  This small run measures the new commit cost, not a revised SPACE floor.
+- =python windows/test-host/profile-eg1.py build/w/eg2-outbox-acceptance-bench.json=:
+  exit 0 (=eg2-outbox-acceptance-eg1-summary.log=). Verbatim learning tail:
+  =host producer-outbox n=53 p50=1.650900 p90=2.158300 max=2.766700 ms=;
+  =learning-checkpoint n=53 p50=2.490200 p90=3.437000 max=3.830900 ms=.
+  A private Python reduction of the same JSON/host traces reports the 40 burst
+  samples and payload sizes in =eg2-outbox-acceptance-measure.log=; all counts
+  and tails are reproduced in the table above.
+
+The final existing direct child-restart and staged LOCAL-crash gates and workspace
+cleanup are recorded below after completion. Registry-dependent CTest, TSF/local,
+hot-swap and Emacs/inline integration remain delegated to Claude as previously
+listed; no new attempt or success is claimed. Framework/lattice retain their
+prior 31/31 and 14/14 results. No deployment was performed.
+
+*** Durable-outbox change anchors
+This inventory supplements the earlier complete EG2 working-tree inventory.
+| File:line | Change |
+| windows/host/provider_outbox.h:16 | Versioned producer log and independent cursor. |
+| windows/host/provider_outbox.h:31 | Single write-through append/flush; partial-write rollback. |
+| windows/host/provider_outbox.h:58 | Ordered startup replay and durable-id skip. |
+| windows/host/provider_outbox.h:75 | Worker retirement after checkpoint/cursor durability. |
+| windows/host/provider_outbox.h:89 | Cursor validation and atomic save (105). |
+| windows/host/provider_outbox.h:127 | Bounded/checksummed framed-record validation. |
+| windows/host/learning_queue.h:27 | Reserved producer job and persistent sequence initialization. |
+| windows/host/learning_queue.h:39 | Recover producer records before engine loading. |
+| windows/host/learning_queue.h:45 | Reserve FIFO position without file I/O. |
+| windows/host/learning_queue.h:60 | Seal outside engine ownership and log QPC append cost. |
+| windows/host/learning_queue.h:170 | Merge provider watermark, persist with rows (212). |
+| windows/host/learning_queue.h:298 | Prevent overtaking unsealed operations. |
+| windows/host/learning_queue.h:315 | Durable cursor/retirement within FIFO retry. |
+| windows/host/main.cpp:1393 | Thread-local producer reservations. |
+| windows/host/main.cpp:1396 | Append before STATE or return storage error. |
+| windows/host/main.cpp:1523 | Reserve provider frames; retain LOCAL/internal routing. |
+| windows/host/main.cpp:2373 | Capture producer learning only for client dispatch/replies. |
+| windows/host/main.cpp:2518 | Seal/reply outside engine mutex; end capture. |
+| windows/host/main.cpp:2634 | Fail-closed recovery before creating/loading active engine. |
+| windows/test-host/host_utf8_protocol_test.cpp:195 | Producer FIFO/replay/retirement/cursor/legacy/error tests. |
+| windows/test-host/test-engine-provider-outbox-v2.ps1:1 | Real before-first-write host-crash regression. |
+| windows/test-host/profile-eg1.py:70 | Producer append QPC summarization. |
+| docs/design/local-first-conversion.org:1748 | Durability closure, evidence and acceptance limits. |
+| tools/ai/local-first-conversion-notes.org:2388 | Updated EG2 coordinator handoff. |
+
+
+*** Final outbox delivery checks and owned-process cleanup
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-session-v2.ps1 -Runtime $Runtime
+  -BuildDir build/w -ColdLoadSleepSec 45=: exit 0
+  (=eg2-outbox-acceptance-sessions.log=). Verbatim tail:
+  =EG2 private sessions: 17 checks PASS (real restart, eviction, durable retry)=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-learning-crash-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: exit 0 (=eg2-outbox-acceptance-staged-crash.log=).
+  Verbatim tail:
+  =EG2 learning crash: 15 checks PASS (host crash, staged outbox, idempotent replay)=.
+  This separately preserves the prior durable LOCAL staged-crash coverage.
+- =git -c safe.directory=$Root diff --check=: exit 0, no whitespace errors
+  (=eg2-outbox-whitespace.log=, only Git profile/line-ending warnings).
+  =git -c safe.directory=$Root diff --cached --name-only=: exit 0, empty.
+  Scope audit of diff plus untracked paths: 15 modified, 10 new, 0 staged,
+  0 outside authorized scope. No commit, deployment or live-setting action.
+- Private child-start log/process-name/start-time audit: 120 recorded ids,
+  0 matching owned host/runtime/TSF-host processes remaining
+  (=eg2-outbox-owned-process-check.json=). All batch/native commands completed;
+  the one stalled owned native test was explicitly stopped as recorded above.
+  No native test process remains. Known owned leftovers: none. The initial
+  scan's final Get-Process no-match caused shell exit 1 despite its empty result;
+  an explicit report check below returns exit 0 when ownedRemaining is zero.
+
+The producer learning-loss window is closed by the flushed pre-reply outbox.
+The <=40 ms plain SPACE target remains documented-not-met by user instruction;
+registry-dependent acceptance gates remain Claude's work. No other known failing
+registry-independent gate remains after the corrected runs above.
+
+
+** EG2 merge resolution with SK1/TL1/KM2 (2026-10-08)
+Resolved working-tree conflicts for HEAD 5bafa89 and MERGE_HEAD 4da84de
+(fix/lattice-segments-and-cancel). No git add or commit was run. The two source
+files have no conflict markers; the index deliberately retains their six
+stage-1/2/3 entries until Claude stages the resolved files. Existing auto-merged
+index entries were not reset or rewritten. Incoming TL1/SK1/KM2 changes remain.
+
+Host shutdown retains both the EG2 learning-worker drain and SK1 server-cache
+stop. Core resolution retains EG2's background PrepareProviderReading and its
+preparation-sequence invalidation while adopting SK1's BeginProviderConversion
+skip argument, lambda capture and candidate-navigation loop. Existing incoming
+local/server merge, terminal Latin, retry, cancellation and keymap code was not
+replaced with the older EG2 version.
+
+SK1's socket worker/cache/union implementation remains intact. Its provider
+cache wait was still inside the old engine mutex. EngineTransaction now reserves
+interpreter request/reply identity with a separate gate, while
+RelayMetadataRelease drops/reacquires the engine metadata mutex around the
+bounded 200-ms cache wait. Replacement/publication of the active child, cleanup,
+spool replay, idle GC and client dispatch obey that gate. DIAG CHILD-PID remains
+a metadata-only read. A legacy overlay snapshot uses a nonblocking gate check;
+the native v2 overlay remains independent of the interpreter gate and encodes
+outside the engine mutex. The separate gate is necessary because an interpreter
+awaiting SERVER input cannot consume another client's command bytes. Other
+interpreter transactions still serialize on it; host-only polls and native
+publication can proceed. This does not claim concurrent interpreter execution.
+Socket I/O never acquires the engine mutex, and the provider's cache wait now
+releases it as well. Outbox append/flush and full learning I/O remain outside
+both interpreter locks. Session ownership, restart/LRU recovery, old-engine
+negotiation, durable replay and overlay watermark publication are preserved.
+
+The combined native test additionally probes the metadata mutex from another
+thread while a fresh slow server lookup waits, verifies that the interpreter
+gate is still held, and checks the existing bounded-miss behavior. Fixture
+completion accounting isolates that observation from the preceding slow request.
+Auto-merging both native suites also collided on the variable name started
+(timer versus worker promise); only the SK1 timer was renamed cache_started.
+No test threshold was relaxed.
+
+*** Merge gate ledger
+All runtime arguments and dictionaries are caller-supplied/private, Release
+products come from build/w, and every Emacs shell command retains the prefix
+=$env:HOME=[Environment]::GetFolderPath('UserProfile');=.
+
+- Unchanged reproduction: =cmake --build build/w --config Release --parallel 4=,
+  exit 1 (=eg2-merge-red-build.log=). Verbatim failing tail excerpt:
+  =text_service.cpp(455,90): error C1075: '{': 一致するトークンが見つかりませんでした=.
+  Conflict markers caused parse errors; the full localized tail is preserved.
+- First resolved build, same command: exit 1 (=eg2-merge-build.log=);
+  =host_utf8_protocol_test.cpp(162,22): error C2371: 'started': 再定義されています。異なる基本型です。=.
+  The auto-merge variable collision was corrected. Final same build command:
+  exit 0 (=eg2-merge-final-build.log=). Product-line tail excerpt:
+  =ddskk-host-utf8-protocol-test.exe=.
+- Private direct =$Release/<stem>.exe= gates all exit 0, nine of nine
+  (=eg2-merge-<stem>.log=): ddskk-engine-protocol-test,
+  ddskk-engine-client-test, ddskk-candidate-ui-test,
+  ddskk-display-attribute-test, ddskk-langbar-button-test,
+  ddskk-mode-indicator-test, ddskk-realtime-frontend-test,
+  ddskk-host-utf8-protocol-test, nativeime-local-conversion-test.
+  Seven are silent. Verbatim host tail:
+  =commit durability reply QPC wait_ms=0.034900=;
+  =host UTF8 protocol: 128 checks, 0 failures=.
+  Verbatim local tail:
+  =PASS local conversion 173 checks (4 corrupt/source negative controls)=.
+- Engine ERT command: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-input-rules.el -l engine/test-local-conversion.el -l
+  engine/test-eg1-cleaner.el -l engine/test-learning-v2.el -f
+  ert-run-tests-batch-and-exit=: exit 0 (=eg2-merge-ert.log=);
+  =Ran 34 tests, 34 results as expected, 0 unexpected=.
+- Runtime: =$Runtime --load engine/test-conversion-round2.el --load
+  engine/test-session-v2.el --load engine/test-conversion-cache.el=, private
+  DDSKK_USER_JISYO: exit 0 (=eg2-merge-runtime.log=). Verbatim result lines:
+  =Host LIST reader: 6 checks PASS=;
+  =EG1 candidate sanitation: 8 checks PASS=;
+  =Replay full checkpoint/snapshot: 38/38 sequences PASS=;
+  =Checkpoint unbound/marker parity: 2 checks PASS=;
+  =EG2 sessions: 28 checks PASS=; =PASS conversion-cache checked=528=.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion-oracle.el -f ert-run-tests-batch-and-exit=,
+  private LOCAL_ORACLE_DIR and LOCAL_ORACLE_BINARY: exit 0
+  (=eg2-merge-oracle.log=);
+  =Ran 9 tests, 9 results as expected, 0 unexpected=.
+- Stock command: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-okuri-input.el -l engine/test-live-input.el -l
+  engine/test-q-reading.el -f ert-run-tests-batch-and-exit=, private
+  OKURI_DICTIONARY=windows/test-host/data/okuri-jisyo.utf8 and artifact directory:
+  exit 0 (=eg2-merge-stock.log=);
+  =Ran 6 tests, 6 results as expected, 0 unexpected=.
+- Reload: =emacs -Q --batch -L engine -L vendor/ddskk -l
+  engine/test-local-conversion.el -l engine/test-okuri-reload.el -f
+  ert-run-tests-batch-and-exit=, private LOCAL_LEARNING_TEST_DIR:
+  exit 0 (=eg2-merge-reload.log=);
+  =Ran 16 tests, 16 results as expected, 0 unexpected=.
+- Framework: =emacs -Q --batch -L framework/src -L engines/lattice/src -l
+  framework/test/nelisp-ime-stateline-test.el -l
+  framework/test/nelisp-ime-stateline-conformance-test.el -f
+  ert-run-tests-batch-and-exit=: exit 0 (=eg2-merge-framework.log=);
+  =Ran 31 tests, 31 results as expected, 0 unexpected=.
+  Lattice: same load paths, =-l engines/lattice/test/nelisp-ime-lattice-test.el
+  -f ert-run-tests-batch-and-exit=: exit 0 (=eg2-merge-lattice.log=);
+  =Ran 14 tests, 14 results as expected, 0 unexpected=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-provider-outbox-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: exit 0 (=eg2-merge-provider-crash.log=).
+  Verbatim tails: =provider commit reply wall_ms=42.469400=;
+  =EG2 provider outbox: 18 checks PASS (reply-before-write crash, exactly once, retirement)=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-learning-v2.ps1 -Runtime $Runtime
+  -ColdLoadSleepSec 45=: exit 0 (=eg2-merge-learning-pipe.log=).
+  =second-client SPACE QPC mutex_wait_ms=0.006900=;
+  =EG2 learning: 16 checks PASS (reply, second client, overlay, shutdown)=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-engine-session-v2.ps1 -Runtime $Runtime
+  -BuildDir build/w -ColdLoadSleepSec 45=: exit 0 (=eg2-merge-sessions.log=);
+  =EG2 private sessions: 17 checks PASS (real restart, eviction, durable retry)=.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File
+  windows/test-host/test-sk1-provider-relay.ps1 -Runtime $Runtime
+  -BuildDir build/w -ColdLoadSleepSec 45=: exit 0 (=eg2-merge-sk1-provider.log=).
+  Verbatim tails: =OWNED_HOST_EXITED=True=; =OWNED_CHILD_EXITED=True=;
+  =PASS SK1 provider modes=2 checks=20 artifacts=...= (artifact path in full log).
+  Modes are disabled and unreachable, ten assertions each; -Tsf was not used.
+- Owned =python windows/test-host/sk1-skkserv-fixture.py --port 31103=,
+  then =emacs -Q --batch -L engine -L vendor/ddskk -l
+  windows/test-host/sk1-stock-oracle.el= with private LOCAL_ORACLE_DIR and
+  SK1_FIXTURE_PORT=31103: exit 0 (=eg2-merge-sk1-stock.log=).
+  =PASS SK1 stock oracle rows=4 readings=2 learning=1=;
+  =OWNED_FIXTURE_EXITED=True=. The fixture was stopped in finally.
+
+TSF, actual core/host hot swap, SK1 TSF candidate-merge cases, local harness,
+Emacs/inline integration and registry-dependent CTest remain Claude's gates.
+They were not rerun or counted green here. The previous 57/70.6 ms plain SPACE
+floor remains a documented-not-met measurement, not a new merged-tree claim.
+
+*** Merge change anchors
+| File:line | Working-tree resolution/change |
+| windows/host/main.cpp:1245 | Separate interpreter gate and engine metadata ownership. |
+| windows/host/main.cpp:1259 | Release metadata during bounded server cache wait (1278). |
+| windows/host/main.cpp:1921 | Replacement metadata and active-child publication use the gate (1994). |
+| windows/host/main.cpp:2034 | Replacement session cleanup uses the gate. |
+| windows/host/main.cpp:2120 | Idle work tries the gate without blocking requests. |
+| windows/host/main.cpp:2304 | Spool replay uses gate; durability wait remains outside it. |
+| windows/host/main.cpp:2386 | Legacy snapshot try-gate; native overlay stays independent. |
+| windows/host/main.cpp:2537 | Client interpreter transaction; cache waits free metadata. |
+| windows/host/main.cpp:2650 | Disconnect/session cleanup cannot interleave SERVER input. |
+| windows/host/main.cpp:2902 | Teardown waits for transaction; retain drain and cache stop (2905, 2906). |
+| windows/src/text_service.cpp:433 | Keep persistent reading preparation. |
+| windows/src/text_service.cpp:454 | Keep invalidation with incoming skip signature and loop. |
+| windows/test-host/host_utf8_protocol_test.cpp:31 | Fixture completion accounting for relay probe. |
+| windows/test-host/host_utf8_protocol_test.cpp:58 | Resolve timer/promise name collision. |
+| windows/test-host/host_utf8_protocol_test.cpp:64 | Slow-network metadata/gate regression checks. |
+
+Workspace checks and final owned-process audit follow below. No git add/commit.
+
+
+*** Merge workspace and cleanup result
+- =git -c safe.directory=$Root diff --check=: exit 0, no whitespace errors
+  (=eg2-merge-whitespace.log=; only existing Git profile/line-ending warnings).
+- =rg -n '^(<<<<<<<|=======|>>>>>>>)' windows/host/main.cpp
+  windows/src/text_service.cpp=: exit 1, zero matches (no conflict markers).
+- =git -c safe.directory=$Root ls-files -u=: six original stage entries;
+  comparison with =eg2-merge-index-stages.txt= shows zero changes. No git add,
+  reset or commit. Git UU status is expected until Claude stages the resolutions.
+- Owned host/runtime audit: 135 recorded ids, 0 matching names/start timestamps
+  remaining (=eg2-merge-owned-process-check.json=). All native/batch/direct-host
+  commands completed; the SK1 Python fixture exited in finally. Known owned
+  host, runtime, TSF-host, native test or fixture leftovers: none.
+- Documentation change anchors: this merge section at
+  docs/design/local-first-conversion.org:2100 and coordinator handoff at
+  tools/ai/local-first-conversion-notes.org:3123. These are unstaged additions
+  alongside the pre-existing auto-merged staged documentation changes.
+
+All registry-independent merge gates above pass after fixing the compiler name
+collision. Claude must stage the resolved files and run the deferred TSF gates
+before completing the merge. This worker performed neither action.
+
+** EG2 refused-write recovery and stress investigation (2026-10-08)
+Base 5207611. Acceptance is INCOMPLETE: the 107443 us stress callback has
+not been reproduced or fixed in the registry-restricted worker shell.
+Claude must rerun both large-dictionary TSF scripts and inspect the private
+DDSKK/dll-debug.log phase timestamps if the watchdog still fails.
+
+The supplied unchanged stress log places the outlier on token d, branch
+local-okuri-preedit, provider_pending=0, after rendering the native state.
+That branch calls no EngineClient method, provider outbox append or ACK wait.
+The existing mirror writer uses a zero-timeout try-acquire. These observations
+do not establish where the 107 ms went. New debug phases bracket Current,
+frontend rollback snapshot, Feed, okuri edit and observer publication; the
+key-locals-released phase runs after key-local destructors, allowing expensive
+snapshot reclamation to be distinguished from an engine wait. The stress
+harness enables DebugLog into its private artifact directory. No threshold
+was changed and no speculative scheduling/locking fix is claimed.
+
+The supplied provider-denied log shows the second candidate applied BEFORE
+REFUSEWRITE: its pending refusal instead rejects the following retry SPACE.
+Arm REFUSEWRITE before the second SPACE, and assert the denied checkpoint is
+reading text and retry checkpoint is the first candidate, in addition to the
+existing final committed text and denial/fallback requirements. This removes
+a timing-dependent injection without reducing coverage.
+
+ResolveLocalFallback now marks this client's persistent session abandoned
+without I/O or locking. Its next worker transaction resets and rebuilds the
+native reading. ConvertKeys must also ignore prepared_keys when resync is
+pending: otherwise it selects SPACE before Transact performs RESET, sending a
+keyless conversion to an empty session. A real private-pipe regression proves
+this ordering. Old-engine negotiation and eviction/restart replay are retained.
+
+Change anchors (line numbers at delivery): engine_client.cpp:338;
+text_service.cpp:804 (abandon fallback), :2351 (tail phase), :2447 (index),
+:3191 (snapshot/feed), :3231 (edit), :3760 (observer);
+engine_client_test.cpp:163; test-local-edit-recovery.ps1:23,38;
+test-local-state-stress.ps1:72. All files are under windows/src, windows/test
+or windows/test-host. No changes to host learning/outbox durability.
+
+*** Gates actually run and verbatim result tails
+- Before production edits, build only the new regression with
+  =cmake --build build/w --config Release --target ddskk-engine-client-test=,
+  then run =build/w/Release/ddskk-engine-client-test.exe= with a unique private
+  DDSKK_PIPE_NAME. Red exit -1073740791, =eg2-recovery-red.log=:
+  =Abandon recovery expected=V2 CONVERT-LIVE 2 75,97,110,97 actual=SESSION ... V2 SPACE 2=.
+- =cmake --build build/w --config Release=: exit 0, =eg2-recovery-build.log=.
+  Final rebuild after diagnostic additions: exit 0, =eg2-recovery-final-build.log=;
+  final tail =tsf-host.vcxproj -> .../build/w/Release/tsf-host.exe=.
+- Direct private-environment invocation of all nine non-registry executables:
+  =nativeime-local-conversion-test=, =ddskk-engine-protocol-test=,
+  =ddskk-engine-client-test=, =ddskk-candidate-ui-test=,
+  =ddskk-display-attribute-test=, =ddskk-langbar-button-test=,
+  =ddskk-mode-indicator-test=, =ddskk-realtime-frontend-test=,
+  =ddskk-host-utf8-protocol-test=. All exit 0, 9/9 executables. Logs in
+  =build/w/recovery-native-d50f3d8641114ef48f9597f932311a49/=.
+  Local tail: =PASS rules-only publication checks=5=;
+  =PASS local conversion 178 checks (4 corrupt/source negative controls)=.
+  Host tail: =commit durability reply QPC wait_ms=0.017500=;
+  =host UTF8 protocol: 128 checks, 0 failures=. Seven are silent on success.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l engine/test-input-rules.el
+  -l engine/test-local-conversion.el -l engine/test-eg1-cleaner.el
+  -l engine/test-learning-v2.el -f ert-run-tests-batch-and-exit=,
+  process HOME set to UserProfile, private LOCAL_LEARNING_TEST_DIR: exit 0,
+  =eg2-recovery-ert.log=: =Ran 34 tests, 34 results as expected, 0 unexpected=.
+- Caller-supplied =$Runtime --load engine/test-conversion-round2.el --load
+  engine/test-session-v2.el --load engine/test-conversion-cache.el=, private
+  DDSKK_USER_JISYO: exit 0, =eg2-recovery-runtime.log=:
+  =Host LIST reader: 6 checks PASS=; =EG1 candidate sanitation: 8 checks PASS=;
+  =Replay full checkpoint/snapshot: 38/38 sequences PASS=;
+  =Checkpoint unbound/marker parity: 2 checks PASS=;
+  =EG2 sessions: 28 checks PASS=; =PASS conversion-cache checked=528=.
+- =ctest --test-dir build/w -C Release=: exit 8, 0/10 launched through their
+  registry wrapper, =eg2-recovery-ctest.log=: =0% tests passed, 10 tests failed
+  out of 10=. All ten fail before executable invocation: =New-Item : Access
+  to the registry key 'HKEY_CURRENT_USER\Software\NativeIME-test-...' is denied.=
+  This is a sandbox prerequisite failure, not ten native test failures.
+- =windows/test-host/test-local-state-stress.ps1 -Runtime $Runtime
+  -LargeDictionary $LargeDictionary= and =windows/test-host/test-local-edit-recovery.ps1
+  -Runtime $Runtime -LargeDictionary $LargeDictionary -Only provider-denied=:
+  both exit 1 before host launch, private registry New-Item denied at
+  run-harness.ps1:247. Logs =eg2-recovery-stress.log= / =eg2-recovery-edit.log=.
+  TSF acceptance not measured. Claude must run these with SKK-JISYO.L and the
+  full ctest in a registry-capable shell; stress phase evidence is still needed.
+
+SPACE target remains documented-not-met, learned 57.001050 / first 70.592750 ms
+p50 with prior attribution. No new SPACE floor measurement in this task.
+Changes remain unstaged; no commit/add. All directly started native/Emacs/runtime
+processes completed; denied harnesses started no hosts. No known owned leftovers.
+
+** EG2 Ctrl+G claim mutex regression (2026-10-08)
+Base 6c611ff. Claude reports prior stress 2/2 (max 5.6 ms) and edit recovery
+2/2 passing; these supersede the preceding unresolved stress acceptance note.
+New behavior acceptance awaits Claude's registry-capable rerun.
+
+Before editing, inspected all four supplied failure logs and their detailed
+private tsf.stdout.log files. The third Ctrl+G cancels registration. Its time is
+in TestKeyDown, not in the cancellation edit or provider QUIT:
+| Detailed harness suffix | test_us | down_us | total_us |
+| 3cc3e4566997 | 40812 | 145 | 40957 |
+| 50085e8ca02c | 28578 | 165 | 28743 |
+| 4971a36cce15 | 47041 | 195 | 47236 |
+| 5509e8cd9872 | 31584 | 264 | 31848 |
+The unchanged outer gate tail is =DDSKK behavior failed: Ctrl+G exceeded
+20 ms (104,221,40957,194,78 us)=. This is existing red TSF evidence, not a
+worker rerun: the worker shell cannot create the private registry keys.
+
+OnTestKeyDown falls through to EngineClient::Connect when registration owns
+input. Connect acquires the recursive transaction mutex before even testing an
+already-open pipe. Registration typing runs on a worker and can hold that mutex
+while awaiting the engine. Thus the cancellation claim waited for that worker.
+The fix claims Ctrl+G/Escape locally after the existing ownership checks, even
+if the engine is absent. KeyDown retains the immediate native reading restore;
+provider-only QUIT fallbacks now run through BeginProviderControl, with local
+abandonment if scheduling fails. ForceCancelComposition and context settlement
+cancel pending overlapped I/O and mark resync without synchronous Disconnect.
+The next provider transaction owns RESET/rebuild. The denied-edit abandonment
+and no-keyless-SPACE-after-RESET fix remain unchanged, as do v2 restart/eviction
+fallback and old-engine negotiation. Outbox durability is unchanged.
+
+*** Change anchors
+- =windows/src/text_service.cpp:1745=: cancellation claims bypass Connect.
+- =windows/src/text_service.cpp:3128=: Escape provider-only QUIT on worker.
+- =windows/src/text_service.cpp:3164=: Ctrl+G provider-only QUIT on worker.
+- =windows/src/text_service.cpp:3436=: forced cancel without Disconnect.
+- =windows/src/text_service.cpp:3518=: context abandonment without Disconnect.
+- =windows/test/engine_client_test.cpp:237=: a server withholds its reply while
+  the provider holds its transaction mutex; invalidation must finish under
+  20000 us, preserve the dirty flag, and leave that provider blocked until
+  cancellation. Existing prepared-reading recovery regression also runs.
+- =windows/test-host/test-ddskk-behavior.ps1:118=: require all five cancellation
+  samples, preserving the existing total 20 ms watchdog. At :124 check the
+  third sample's TestKeyDown time explicitly; :132 reports 46 assertions.
+
+*** Gates actually run
+- =cmake --build build/w --config Release=: exit 0, =build/w/eg2-cancel-build.log=.
+  Verbatim final tail: =tsf-host.vcxproj -> .../build/w/Release/tsf-host.exe=.
+- Directly ran =build/w/Release/<name>.exe= for all nine non-registry suites,
+  using private DDSKK_PIPE_NAME, DDSKK_USER_JISYO, LOCALAPPDATA and
+  NATIVEIME_REGISTRY_KEY environment values. All exit 0, 9/9 executables:
+  nativeime-local-conversion-test, ddskk-engine-protocol-test,
+  ddskk-engine-client-test, ddskk-candidate-ui-test,
+  ddskk-display-attribute-test, ddskk-langbar-button-test,
+  ddskk-mode-indicator-test, ddskk-realtime-frontend-test,
+  ddskk-host-utf8-protocol-test. Logs:
+  =build/w/cancel-native-5e5f292cf11b44b09c9a563abd9f1d0e/=.
+  Verbatim result tails: =PASS rules-only publication checks=5=;
+  =PASS local conversion 178 checks (4 corrupt/source negative controls)=;
+  =cancel invalidation while provider blocked: 0 us=;
+  =commit durability reply QPC wait_ms=0.020100=;
+  =host UTF8 protocol: 128 checks, 0 failures=. Six suites are silent.
+- =emacs -Q --batch -L engine -L vendor/ddskk -l engine/test-input-rules.el
+  -l engine/test-local-conversion.el -l engine/test-eg1-cleaner.el
+  -l engine/test-learning-v2.el -f ert-run-tests-batch-and-exit=, process HOME
+  set to UserProfile, private LOCAL_LEARNING_TEST_DIR: exit 0,
+  =build/w/eg2-cancel-ert.log=:
+  =Ran 34 tests, 34 results as expected, 0 unexpected=.
+- =ctest --test-dir build/w -C Release=: exit 8,
+  =build/w/eg2-cancel-ctest.log=: =0% tests passed, 10 tests failed out of 10=.
+  Every wrapper fails private registry New-Item before invoking its executable.
+  No native failure is implied; the direct nine-suite run above is separate.
+- =windows/test-host/test-ddskk-behavior.ps1 -RepositoryPath $Root
+  -DllPath $Build/Release/ddskk-ime.dll -TsfHostExe $Build/Release/tsf-host.exe
+  -EngineHostPath $Build/Release/ddskk-engine-host.exe
+  -EngineExecutablePath $Runtime -ColdLoadSleepSec 45=: exit 1,
+  =build/w/eg2-cancel-behavior.log=. Verbatim tail:
+  =New-Item : Access to the registry key 'HKEY_CURRENT_USER\Software\NativeIME-test-a117fd9ea295' is denied.=;
+  =run-harness failed with exit code 1=. No hosts launched and no TSF latency
+  result measured here. Claude must rerun this behavior gate with these built
+  binaries in a registry-capable shell; also rerun ctest there.
+
+Changes remain unstaged. No commit/add. All started native and Emacs processes
+completed; the denied harness started no host/NeLisp/TSF-host. No known owned
+process leftovers. The 40 ms SPACE target remains documented-not-met with the
+prior 57.001050 / 70.592750 ms p50 measurements; no new floor claim.

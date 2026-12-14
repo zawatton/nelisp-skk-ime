@@ -1,3 +1,5 @@
+#include "../src/state_mirror.h"
+#include "../src/state_mirror_notify.h"
 // Copyright (C) 2026 nelisp-skk-ime contributors
 //
 // This program is free software: you can redistribute it and/or
@@ -23,37 +25,108 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <psapi.h>
+#include "../src/registry_settings.h"
+#include "../src/local_index.h"
+#include "../src/engine_protocol.h"
+#include "learning_queue.h"
+#include "client_mode_sync.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <fstream>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace {
+// Diagnostics only; scheduling and timeout clocks retain GetTickCount64.
+double ProfileMilliseconds() {
+  static const double frequency = [] {
+    LARGE_INTEGER value{};
+    QueryPerformanceFrequency(&value);
+    return static_cast<double>(value.QuadPart);
+  }();
+  LARGE_INTEGER value{};
+  QueryPerformanceCounter(&value);
+  return 1000.0 * static_cast<double>(value.QuadPart) / frequency;
+}
+std::atomic<bool> g_stopping{false};
+std::atomic<bool> g_private_handover{false};
+HANDLE g_child_job = nullptr;
+std::wstring g_log_path;
+std::atomic<const char*> g_stop_reason{"accept-loop-ended"};
+
+void LogEvent(const std::string& event) {
+  // Intentionally process-lifetime: detached pipe workers can still log
+  // during CRT shutdown. Never hold this lock while waiting for a child.
+  static auto* mutex = new std::mutex;
+  std::lock_guard<std::mutex> lock(*mutex);
+  if (g_log_path.empty()) return;
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  if (GetFileAttributesExW(g_log_path.c_str(), GetFileExInfoStandard, &info) &&
+      (info.nFileSizeHigh || info.nFileSizeLow >= 1024 * 1024)) {
+    if (!MoveFileExW(g_log_path.c_str(), (g_log_path + L".1").c_str(),
+                    MOVEFILE_REPLACE_EXISTING)) return;
+  }
+  HANDLE file = CreateFileW(g_log_path.c_str(), FILE_APPEND_DATA,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  SYSTEMTIME now{};
+  GetSystemTime(&now);
+  char prefix[128]{};
+  sprintf_s(prefix, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ host=%lu ",
+      now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+      now.wSecond, now.wMilliseconds, GetCurrentProcessId());
+  std::string message = event.substr(0, 2048);
+  std::replace(message.begin(), message.end(), '\r', ' ');
+  std::replace(message.begin(), message.end(), '\n', ' ');
+  const std::string line = prefix + message + "\r\n";
+  DWORD written = 0;
+  WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+  CloseHandle(file);
+}
+
+void InitializeLog() {
+  wchar_t path[32768]{};
+  DWORD size = GetEnvironmentVariableW(L"DDSKK_HOST_LOG", path, _countof(path));
+  if (size && size < _countof(path)) { g_log_path = path; return; }
+  size = GetEnvironmentVariableW(L"LOCALAPPDATA", path, _countof(path));
+  if (!size || size >= _countof(path)) return;
+  const std::wstring directory = std::wstring(path) + L"\\DDSKK";
+  CreateDirectoryW(directory.c_str(), nullptr);
+  g_log_path = directory + L"\\host.log";
+}
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\ddskk-ime-v1";
 constexpr wchar_t kStateMapName[] = L"Local\\ddskk-ime-state-v1";
 
 /* A read-only snapshot channel for the Sumi companion UI.  It deliberately
  * is not another request path: keyboard requests retain the engine mutex,
  * while Sumi can observe the newest STATE without queuing behind them. */
-struct SharedImeState {
-  volatile LONG sequence;
-  char line[8192];
-};
+using SharedImeState = NativeStateMirror;
 HANDLE g_state_map = nullptr;
 SharedImeState* g_state_view = nullptr;
+HANDLE g_state_owner_map = nullptr, g_state_writer = nullptr;
+NativeStateOwner* g_state_owner = nullptr;
+std::unique_ptr<NativeStateMirrorNotifier> g_state_notifier;
 
 void InitializeStateMirror(const std::wstring& pipe_name) {
+  g_state_notifier = std::make_unique<NativeStateMirrorNotifier>(NativeImeRegistryKey());
   std::wstring map_name = kStateMapName;
   if (pipe_name != kPipeName) {
     std::wstring suffix = pipe_name;
@@ -64,6 +137,7 @@ void InitializeStateMirror(const std::wstring& pipe_name) {
   }
   g_state_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                    0, sizeof(SharedImeState), map_name.c_str());
+  const bool existing = GetLastError() == ERROR_ALREADY_EXISTS;
   if (g_state_map == nullptr) return;
   g_state_view = static_cast<SharedImeState*>(
       MapViewOfFile(g_state_map, FILE_MAP_WRITE, 0, 0, sizeof(SharedImeState)));
@@ -72,18 +146,46 @@ void InitializeStateMirror(const std::wstring& pipe_name) {
     g_state_map = nullptr;
     return;
   }
-  std::memset(g_state_view, 0, sizeof(*g_state_view));
+  if (!existing) std::memset(g_state_view, 0, sizeof(*g_state_view));
+  g_state_writer = CreateMutexW(nullptr, FALSE, (map_name + L"-writer").c_str());
+  g_state_owner_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+      0, sizeof(NativeStateOwner), (map_name + L"-owner").c_str());
+  if (g_state_owner_map) g_state_owner = static_cast<NativeStateOwner*>(
+      MapViewOfFile(g_state_owner_map, FILE_MAP_WRITE, 0, 0, sizeof(NativeStateOwner)));
+  if (existing && (!g_state_owner || !g_state_owner->requested_owner)) {
+    LONG sequence = 0;
+    if (TryOwnStateMirror(g_state_view, &sequence, g_state_writer)) {
+      if (!g_state_owner || !g_state_owner->requested_owner) {
+        std::memset(g_state_view->line, 0, sizeof(g_state_view->line));
+        InterlockedExchange(&g_state_view->sequence, 0); // legacy STATUS bootstrap
+        ReleaseMutex(g_state_writer);
+      } else ReleaseStateMirror(g_state_view, sequence, g_state_writer);
+    }
+  }
 }
 
-void PublishStateMirror(const std::string& response) {
+void PublishStateMirror(const std::string& response, DWORD input_pid = 0, bool input = false) {
   if (g_state_view == nullptr || response.compare(0, 6, "STATE ") != 0) return;
-  InterlockedIncrement(&g_state_view->sequence);  // odd = writer owns it
+  LONG sequence = 0;
+  if (!TryOwnStateMirror(g_state_view, &sequence, g_state_writer)) return;
+  if (g_state_owner && g_state_owner->requested_owner && g_state_owner->local_owner > 0 && (!input || input_pid == static_cast<DWORD>(g_state_owner->local_owner))) {
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(g_state_owner->local_owner));
+    const bool alive = process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    if (process) CloseHandle(process);
+    if (alive) { ReleaseStateMirror(g_state_view, sequence, g_state_writer); return; }
+  }
+  if (g_state_owner) {
+    g_state_owner->local_owner = 0;
+    if (input) InterlockedExchange(&g_state_owner->requested_owner, 0);
+  }
   const size_t capacity = sizeof(g_state_view->line) - 1;
   const size_t count = response.size() < capacity ? response.size() : capacity;
+  const bool changed = std::memcmp(g_state_view->line, response.data(), count) != 0 ||
+      g_state_view->line[count] != '\0';
   std::memcpy(g_state_view->line, response.data(), count);
   g_state_view->line[count] = '\0';
-  MemoryBarrier();
-  InterlockedIncrement(&g_state_view->sequence);  // even = stable snapshot
+  ReleaseStateMirror(g_state_view, sequence, g_state_writer);
+  if (changed && g_state_notifier) g_state_notifier->Notify();
 }
 
 std::wstring PipeName() {
@@ -134,13 +236,30 @@ constexpr wchar_t kFrameworkRunner[] = L"framework/nelisp-ime-stdio.el";
 // value the settings UI writes, then the historical default -- the same
 // env-first order as PipeName()/UseNativeEntry() above, so a harness can
 // exercise an engine without touching the live configuration.
-std::wstring ConfiguredEngineId() {
+std::wstring InputMethodSetting(const wchar_t* name) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0,
+                    KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return {};
+  wchar_t value[32768]{};
+  DWORD bytes = sizeof(value) - sizeof(wchar_t), type = 0;
+  const auto status = RegQueryValueExW(key, name, nullptr, &type,
+                                      reinterpret_cast<BYTE*>(value), &bytes);
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS && type == REG_SZ ? value : L"";
+}
+
+bool GenericInputTransport() {
+  return InputMethodSetting(L"InputMethodTransport") == L"quail";
+}
+
+std::wstring ConfiguredEngineId(bool use_environment = true) {
+  if (GenericInputTransport()) return L"quail";
   wchar_t value[64]{};
   const DWORD size = GetEnvironmentVariableW(L"NELISP_IME_ENGINE", value, 64);
-  if (size > 0 && size < 64) return value;
+  if (use_environment && size > 0 && size < 64) return value;
 
   HKEY key = nullptr;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\NativeIME", 0, KEY_READ,
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0, KEY_READ,
                     &key) != ERROR_SUCCESS) return L"ddskk";
   wchar_t engine[64]{};
   // One wchar_t short of the buffer, so a value stored without its
@@ -152,6 +271,12 @@ std::wstring ConfiguredEngineId() {
   RegCloseKey(key);
   if (status != ERROR_SUCCESS || engine[0] == L'\0') return L"ddskk";
   return engine;
+}
+
+std::string NarrowEngineId(const std::wstring& id) {
+  std::string result;
+  for (wchar_t ch : id) result.push_back(static_cast<char>(ch));
+  return result;
 }
 
 // `ddskk' and `passthrough' are the two ids the DDSKK runner answers to
@@ -169,21 +294,18 @@ bool FileExists(const std::wstring& path) {
          (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// Returns the repository-relative runner script for the configured engine,
-// and exports NELISP_IME_ENGINE for the child when that is the framework
-// runner so it starts on the configured engine rather than its own
-// default. (The child inherits this process's environment: CreateProcessW
-// is called with lpEnvironment=nullptr, same as ApplyEngineEnvFromRegistry
-// relies on.)
+// Returns the runner for an explicit child selection. StartChild supplies
+// NELISP_IME_ENGINE in the child's own environment block.
 //
 // Falling back to DDSKK when the repository has no framework runner is
 // deliberate rather than defensive tidiness. Field incident: the settings
 // UI offered an engine the running stack could not serve, the user
 // selected it, and conversion stopped working entirely. A configured
 // engine that cannot be launched must degrade to the one that always can.
-std::wstring EngineRunnerScript(const std::wstring& repository) {
-  const std::wstring id = ConfiguredEngineId();
-  if (IsDdskkEngineId(id)) return kDdskkRunner;
+std::wstring EngineRunnerScript(const std::wstring& repository,
+                                const std::wstring& id) {
+  if (IsDdskkEngineId(id) &&
+      !FileExists(repository + L"\\framework\\nelisp-ime-unified")) return kDdskkRunner;
   if (!FileExists(repository + L"\\framework\\nelisp-ime-stdio.el")) {
     std::fwprintf(stderr,
                   L"ddskk-engine-host: engine \"%ls\" needs %ls, which this "
@@ -191,54 +313,13 @@ std::wstring EngineRunnerScript(const std::wstring& repository) {
                   id.c_str(), kFrameworkRunner);
     return kDdskkRunner;
   }
-  SetEnvironmentVariableW(L"NELISP_IME_ENGINE", id.c_str());
   return kFrameworkRunner;
 }
 
-struct Child {
-  HANDLE process = nullptr;
-  HANDLE input = nullptr;
-  HANDLE output = nullptr;
-};
+#include "native_adapter_transport.h"
 
-void Close(HANDLE& handle) {
-  if (handle != nullptr && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-  handle = nullptr;
-}
-
-void StopChild(Child& child) {
-  Close(child.input);
-  Close(child.output);
-  if (child.process != nullptr) {
-    if (WaitForSingleObject(child.process, 500) == WAIT_TIMEOUT)
-      TerminateProcess(child.process, 1);
-    Close(child.process);
-  }
-}
-
-bool WriteAll(HANDLE handle, const std::string& text) {
-  size_t offset = 0;
-  while (offset < text.size()) {
-    DWORD written = 0;
-    if (!WriteFile(handle, text.data() + offset,
-                   static_cast<DWORD>(text.size() - offset), &written, nullptr) ||
-        written == 0) return false;
-    offset += written;
-  }
-  return true;
-}
-
-bool ReadLine(HANDLE handle, std::string* line) {
-  line->clear();
-  for (;;) {
-    char value = 0;
-    DWORD read = 0;
-    if (!ReadFile(handle, &value, 1, &read, nullptr) || read != 1) return false;
-    if (value == '\n') return true;
-    if (value != '\r') line->push_back(value);
-    if (line->size() > 65536) return false;
-  }
-}
+#include "policy_bundle.h"
+#include "native_adapter.h"
 
 // The settings UI (docs/design/sumi-indicator-settings.md, the 辞書 and
 // behavior-flag tabs) stores the user dictionary path/save-batch size and
@@ -258,8 +339,17 @@ bool ReadLine(HANDLE handle, std::string* line) {
 // flags under test, etc.), and leaving an already-set value alone keeps
 // every one of them working unchanged.
 void ApplyEngineEnvFromRegistry() {
+  // Only explicit inherited overrides stay pinned. Values imported on a
+  // previous spawn must be refreshed (or removed) for ENGINE RELOAD.
+  static std::vector<const wchar_t*> imported;
+  for (const wchar_t* name : imported) SetEnvironmentVariableW(name, nullptr);
+  imported.clear();
+  const auto set_imported = [&](const wchar_t* name, const wchar_t* value) {
+    SetEnvironmentVariableW(name, value);
+    imported.push_back(name);
+  };
   HKEY key = nullptr;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\NativeIME", 0, KEY_READ,
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0, KEY_READ,
                     &key) != ERROR_SUCCESS) return;
 
   // GetEnvironmentVariableW(name, nullptr, 0) returns 0 only when the
@@ -282,9 +372,9 @@ void ApplyEngineEnvFromRegistry() {
       std::vector<wchar_t> expanded(expanded_size > 0 ? expanded_size : 1);
       if (expanded_size > 0 &&
           ExpandEnvironmentStringsW(path, expanded.data(), expanded_size) > 0) {
-        SetEnvironmentVariableW(L"DDSKK_USER_JISYO", expanded.data());
+        set_imported(L"DDSKK_USER_JISYO", expanded.data());
       } else {
-        SetEnvironmentVariableW(L"DDSKK_USER_JISYO", path);
+        set_imported(L"DDSKK_USER_JISYO", path);
       }
     }
   }
@@ -310,7 +400,7 @@ void ApplyEngineEnvFromRegistry() {
     if (RegQueryValueExW(key, bridge.registry_name, nullptr, nullptr,
                          reinterpret_cast<BYTE*>(&value), &value_bytes) ==
         ERROR_SUCCESS) {
-      SetEnvironmentVariableW(bridge.env_name,
+      set_imported(bridge.env_name,
                               std::to_wstring(value).c_str());
     }
   }
@@ -318,13 +408,51 @@ void ApplyEngineEnvFromRegistry() {
   RegCloseKey(key);
 }
 
-bool StartChild(const std::wstring& engine, const std::wstring& repository,
-                Child* child) {
+std::string WideToUtf8(const std::wstring& value);
+bool ValidEngineId(const std::string& id);
+
+bool EngineLaunchPaths(const std::wstring& id, std::wstring* engine, std::wstring* repository) {
+  HKEY key = nullptr;
+  if (!ValidEngineId(WideToUtf8(id))) return false;
+  const auto path = NativeImeRegistryKey() + L"\\Engines\\" + id;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS)
+    return true;  // Existing source-tree and private-stage launches use their arguments.
+  bool overridden = false;
+  const auto read_path = [key, &overridden](const wchar_t* name, std::wstring* target) {
+    wchar_t value[32768]{};
+    DWORD bytes = sizeof(value), type = 0;
+    const auto status = RegQueryValueExW(key, name, nullptr, &type,
+                                        reinterpret_cast<BYTE*>(value), &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) return true;
+    if (status != ERROR_SUCCESS || type != REG_SZ || bytes < sizeof(wchar_t) ||
+        bytes > sizeof(value) || value[bytes / sizeof(wchar_t) - 1] != L'\0' || value[0] == L'\0')
+      return false;
+    *target = value;
+    overridden = true;
+    return true;
+  };
+  const bool valid = read_path(L"EngineExecutable", engine) && read_path(L"Repository", repository);
+  RegCloseKey(key);
+  return valid && (!overridden || (FileExists(*engine) &&
+         FileExists(*repository + L"\\" + EngineRunnerScript(*repository, id))));
+}
+
+bool StartChild(const std::wstring& default_engine, const std::wstring& default_repository,
+                Child* child, const std::wstring& id, bool warming = false) {
+  // Each engine may select a verified package without replacing shared defaults.
+  std::wstring engine = default_engine, repository = default_repository;
+  if (!EngineLaunchPaths(id, &engine, &repository)) {
+    LogEvent("engine-launch-paths-invalid engine=" + WideToUtf8(id));
+    return false;
+  }
   SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
   HANDLE stdout_read = nullptr, stdout_write = nullptr;
   HANDLE stdin_read = nullptr, stdin_write = nullptr;
   if (!CreatePipe(&stdout_read, &stdout_write, &security, 0) ||
-      !CreatePipe(&stdin_read, &stdin_write, &security, 0)) return false;
+      !CreatePipe(&stdin_read, &stdin_write, &security, 0)) {
+    Close(stdout_read); Close(stdout_write); Close(stdin_read); Close(stdin_write);
+    return false;
+  }
   SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
 
@@ -337,7 +465,7 @@ bool StartChild(const std::wstring& engine, const std::wstring& repository,
   PROCESS_INFORMATION process{};
   std::wstring command = L"\"" + engine + L"\"";
   if (!repository.empty()) {
-    const std::wstring runner = EngineRunnerScript(repository);
+    const std::wstring runner = EngineRunnerScript(repository, id);
     // The AOT-backed native entry exists for the DDSKK runner only, so an
     // engine served by the framework runner always takes the --load path.
     command += (UseNativeEntry() && runner == kDdskkRunner)
@@ -347,8 +475,46 @@ bool StartChild(const std::wstring& engine, const std::wstring& repository,
   const wchar_t* working_directory =
       repository.empty() ? nullptr : repository.c_str();
   ApplyEngineEnvFromRegistry();
+  // Each child receives its own engine selection. Do not mutate the host's
+  // environment: registry notifications must not see a previous spawn's id.
+  std::vector<std::wstring> entries;
+  wchar_t* inherited = GetEnvironmentStringsW();
+  if (!inherited) { Close(stdin_read); Close(stdin_write); Close(stdout_read); Close(stdout_write); return false; }
+  for (const wchar_t* entry = inherited; *entry; entry += wcslen(entry) + 1) {
+    if (_wcsnicmp(entry, L"NELISP_IME_ENGINE=", 18) == 0) continue;
+    entries.emplace_back(entry);
+  }
+  FreeEnvironmentStringsW(inherited);
+  const std::wstring selection = L"NELISP_IME_ENGINE=" + id;
+  entries.push_back(selection);
+  if (GenericInputTransport()) {
+    // Keep provider identity separate from the fixed client ABI.  Replacement
+    // children take a fresh snapshot; existing application DLLs stay loaded.
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto& entry) {
+      return _wcsnicmp(entry.c_str(), L"NELISP_IME_METHOD=", 18) == 0 ||
+             _wcsnicmp(entry.c_str(), L"NELISP_IME_GENERIC_TRANSPORT=", 29) == 0;
+    }), entries.end());
+    auto method = child->method.empty() ? InputMethodSetting(L"InputMethod") :
+        std::wstring(child->method.begin(), child->method.end());
+    if (method.empty()) method = L"ddskk";
+    entries.push_back(L"NELISP_IME_METHOD=" + method);
+    entries.push_back(L"NELISP_IME_GENERIC_TRANSPORT=1");
+    child->method = NarrowEngineId(method);
+  }
+  std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+    return _wcsicmp(a.c_str(), b.c_str()) < 0;
+  });
+  std::vector<wchar_t> environment;
+  for (const auto& entry : entries)
+    environment.insert(environment.end(), entry.c_str(), entry.c_str() + entry.size() + 1);
+  environment.push_back(L'\0');
+  // Interactive package experiments need bounded startup even when another
+  // normal-priority build is busy. Keep the legacy background policy intact.
+  const bool background_priority = warming && !GenericInputTransport();
   const BOOL started = CreateProcessW(
-      nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr,
+      nullptr, command.data(), nullptr, nullptr, TRUE,
+      CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED |
+          (background_priority ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS), environment.data(),
       working_directory, &startup, &process);
   Close(stdin_read);
   Close(stdout_write);
@@ -357,10 +523,29 @@ bool StartChild(const std::wstring& engine, const std::wstring& repository,
     Close(stdin_write);
     return false;
   }
+  if (g_child_job && !AssignProcessToJobObject(g_child_job, process.hProcess)) {
+    TerminateProcess(process.hProcess, 1);
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
+    Close(stdout_read);
+    Close(stdin_write);
+    return false;
+  }
+  ResumeThread(process.hThread);
   CloseHandle(process.hThread);
+  child->epoch = ++native_adapter::next_engine_epoch;
+  native_adapter::Observe(native_adapter::PolicyKind::Config, IsDdskkEngineId(id) ? 0 : 1,
+      FileExists(repository + L"\\framework\\nelisp-ime-stdio.el") ? 1 : 0, 0,
+      EngineRunnerScript(repository, id) == kDdskkRunner ? 0 : 1, NarrowEngineId(id), child->epoch);
   child->process = process.hProcess;
   child->input = stdin_write;
   child->output = stdout_read;
+  child->engine = NarrowEngineId(id);
+  child->started = GetTickCount64();
+  LogEvent("child-start pid=" + std::to_string(process.dwProcessId) +
+      " engine=" + child->engine + " runner=" +
+      NarrowEngineId(EngineRunnerScript(repository, id)) +
+      " priority=" + (background_priority ? "below-normal" : "normal"));
   return true;
 }
 
@@ -399,11 +584,8 @@ struct DictionaryServerConfig {
   // twice, and the engine's own NeLisp heap cannot hold a multi-MB
   // dictionary (its semispace GC copies all live data; pauses would reach
   // seconds), so the dictionary belongs here, in the host. When set,
-  // LookupDictionary() merges candidates from every configured file
-  // (SKK semantics: union across files, not first-file-wins) and only
-  // ever falls through to the external server for words none of them
-  // have -- see LoadBuiltinDictionariesThread()/MergeBuiltinCandidates()
-  // below. Env DDSKK_DICTIONARY_FILES takes precedence over
+  // LookupDictionary() merges all files, then the external server, using
+  // stock candidate union order. Network work belongs to ServerCache. Env DDSKK_DICTIONARY_FILES takes precedence over
   // HKCU\Software\NativeIME\DictionaryFiles, same env-first pattern as
   // start_command above.
   std::wstring dictionary_files;
@@ -435,7 +617,7 @@ void LoadDictionaryServerConfig(DictionaryServerConfig* config) {
   DWORD start_command_bytes = sizeof(start_command);
   wchar_t dictionary_files[32768]{};
   DWORD dictionary_files_bytes = sizeof(dictionary_files);
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\NativeIME", 0,
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0,
                     KEY_READ, &key) == ERROR_SUCCESS) {
     RegQueryValueExW(key, L"SkkServHost", nullptr, nullptr,
                      reinterpret_cast<BYTE*>(host), &host_bytes);
@@ -530,14 +712,19 @@ BuiltinDictionaryState g_builtin_dictionary;
 // lines (no space, or no '/' after it) are silently skipped, not fatal --
 // one bad line must not lose the rest of a multi-hundred-thousand-line
 // file.
+void StripDictionaryLineBreaks(std::string* text) {
+  text->erase(std::remove_if(text->begin(), text->end(),
+      [](char ch) { return ch == '\r' || ch == '\n'; }), text->end());
+}
+
 void ParseSkkJisyo(std::string_view contents,
                    std::unordered_map<std::string, std::string>* map) {
   size_t line_start = 0;
   while (line_start <= contents.size()) {
     size_t line_end = contents.find('\n', line_start);
     if (line_end == std::string_view::npos) line_end = contents.size();
-    std::string_view line = contents.substr(line_start, line_end - line_start);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    std::string line(contents.substr(line_start, line_end - line_start));
+    StripDictionaryLineBreaks(&line);
     line_start = line_end + 1;
 
     if (line.empty() || line.substr(0, 2) == ";;") continue;
@@ -780,43 +967,129 @@ void CloseDictionarySocket() {
   }
 }
 
+// Observation only: enabled exclusively for an explicitly private OS1 probe.
+bool Os1DnsTraceEnabled() {
+  wchar_t trace[2]{}, diagnostics[2]{}, registry[256]{}, pipe[256]{};
+  return GetEnvironmentVariableW(L"NATIVEIME_TEST_OS1_DNS_TRACE", trace, 2) == 1 && trace[0] == L'1' &&
+      GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", diagnostics, 2) == 1 && diagnostics[0] == L'1' &&
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", registry, 256) < 256 &&
+      std::wstring(registry).starts_with(L"Software\\NativeIME-test-") &&
+      GetEnvironmentVariableW(L"DDSKK_PIPE_NAME", pipe, 256) < 256 &&
+      std::wstring(pipe).starts_with(L"\\\\.\\pipe\\EH");
+}
 // Resolves and connects to the configured dictionary server. Returns
 // INVALID_SOCKET on any failure (bad hostname, connection refused, etc.).
-// Note: connect() itself is not bounded by the SO_RCVTIMEO/SO_SNDTIMEO set
-// below (those only cover send()/recv() after the connection is up), so a
-// server whose TCP stack accepts SYNs but never completes the handshake
-// could still stall for the OS-level connect timeout; the intended target
-// is a local/LAN skkserv, where that is not expected to happen in practice.
-SOCKET ConnectDictionaryServer(const DictionaryServerConfig& config) {
+// DNS has a cancellable 150ms phase; TCP connect retains 150ms per address.
+// Name resolution belongs to the background worker, never an input callback.
+SOCKET ConnectDictionaryServer(const DictionaryServerConfig& config,
+                               const std::atomic<bool>* stopping = nullptr) {
   const std::string host_utf8 = WideToUtf8(config.host);
-  const std::string port_text = std::to_string(config.port);
+  const std::wstring port_text = std::to_wstring(config.port);
 
-  ADDRINFOA hints{};
+  ADDRINFOEX6 hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_protocol = IPPROTO_TCP;
-  ADDRINFOA* result = nullptr;
-  if (getaddrinfo(host_utf8.c_str(), port_text.c_str(), &hints, &result) != 0)
+  ADDRINFOEXW* result = nullptr;
+  const bool trace_dns = Os1DnsTraceEnabled();
+  const double dns_started = trace_dns ? ProfileMilliseconds() : 0;
+  // A per-query DNS server is permitted only by the private diagnostic gate.
+  // No adapter, registry, hosts-file or system DNS settings are changed. The
+  // probe binds this loopback address itself and withholds real DNS replies.
+  SOCKADDR_IN test_address{};
+  ADDRINFO_DNS_SERVER test_server{};
+  wchar_t test_dns[64]{};
+  if (trace_dns && GetEnvironmentVariableW(L"NATIVEIME_TEST_OS1_DNS_SERVER", test_dns, 64) &&
+      std::wstring(test_dns) == L"127.0.0.2") {
+    test_address.sin_family = AF_INET;
+    InetPtonW(AF_INET, test_dns, &test_address.sin_addr);
+    test_server.ai_servertype = AI_DNS_SERVER_TYPE_UDP;
+    test_server.ai_addrlen = sizeof(test_address);
+    test_server.ai_addr = reinterpret_cast<sockaddr*>(&test_address);
+    hints.ai_flags = AI_EXTENDED | AI_EXCLUSIVE_CUSTOM_SERVERS | AI_DNS_ONLY | AI_BYPASS_DNS_CACHE;
+    hints.ai_version = 6;
+    hints.ai_numservers = 1;
+    hints.ai_servers = &test_server;
+  }
+  OVERLAPPED overlapped{};
+  overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!overlapped.hEvent) return INVALID_SOCKET;
+  HANDLE cancellation = nullptr;
+  // Resolution gets the same 150 ms external-I/O phase ceiling as TCP I/O;
+  // provider cache waits remain 200 ms and callbacks never await this worker.
+  const auto deadline = GetTickCount64() + 150;
+  const auto stopped = [&] { return g_stopping.load() || (stopping && stopping->load()); };
+  if (stopped()) { CloseHandle(overlapped.hEvent); return INVALID_SOCKET; }
+  bool interrupted = false;
+  if (trace_dns) LogEvent("os1-dns-enter tid=" + std::to_string(GetCurrentThreadId()) + " host=" + host_utf8);
+  int resolved = GetAddrInfoExW(config.host.c_str(), port_text.c_str(), NS_ALL, nullptr,
+      reinterpret_cast<const ADDRINFOEXW*>(&hints), &result, nullptr, &overlapped, nullptr, &cancellation);
+  if (resolved == WSA_IO_PENDING) {
+    if (trace_dns) LogEvent("os1-dns-pending");
+    for (;;) {
+      if (WaitForSingleObject(overlapped.hEvent, 0) == WAIT_OBJECT_0) break;
+      const auto now = GetTickCount64();
+      if (stopped() || now >= deadline) {
+        interrupted = true;
+        const bool shutdown = stopped();
+        const auto cancel_started = ProfileMilliseconds();
+        const int cancelled = GetAddrInfoExCancel(&cancellation);
+        if (trace_dns) LogEvent(std::string("os1-dns-cancel reason=") +
+            (shutdown ? "shutdown" : "deadline") + " status=" + std::to_string(cancelled));
+        // Cancel signals completion immediately, but is not a completion drain.
+        // Keep OVERLAPPED, hints, name, event and result alive until signalled;
+        // never call WSACleanup or free operation storage while it is pending.
+        WaitForSingleObject(overlapped.hEvent, INFINITE);
+        if (trace_dns) LogEvent("os1-dns-drained ms=" +
+            std::to_string(ProfileMilliseconds()-cancel_started));
+        break;
+      }
+      const DWORD remaining = static_cast<DWORD>(deadline - now);
+      const DWORD waited = WaitForSingleObject(overlapped.hEvent, std::min<DWORD>(remaining, 5));
+      if (waited == WAIT_OBJECT_0) break;
+      if (waited == WAIT_FAILED) {
+        interrupted = true;
+        GetAddrInfoExCancel(&cancellation);
+        WaitForSingleObject(overlapped.hEvent, INFINITE);
+        break;
+      }
+    }
+    resolved = GetAddrInfoExOverlappedResult(&overlapped);
+  }
+  CloseHandle(overlapped.hEvent);
+  if (trace_dns) LogEvent("os1-dns-exit status=" + std::to_string(resolved) +
+      " ms=" + std::to_string(ProfileMilliseconds()-dns_started));
+  if (resolved != 0 || stopped() || interrupted) {
+    if (result) FreeAddrInfoExW(result);
     return INVALID_SOCKET;
+  }
 
   SOCKET socket_handle = INVALID_SOCKET;
-  for (const ADDRINFOA* candidate = result; candidate != nullptr;
+  for (const ADDRINFOEXW* candidate = result; candidate != nullptr && !stopped();
        candidate = candidate->ai_next) {
     socket_handle = socket(candidate->ai_family, candidate->ai_socktype,
                            candidate->ai_protocol);
     if (socket_handle == INVALID_SOCKET) continue;
-    if (connect(socket_handle, candidate->ai_addr,
-               static_cast<int>(candidate->ai_addrlen)) == 0) {
-      break;
+    u_long nonblocking = 1; ioctlsocket(socket_handle, FIONBIO, &nonblocking);
+    int connected = connect(socket_handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen));
+    if (connected != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+      // Winsock reports a refused nonblocking connect in exceptfds, rather
+      // than writefds. Observe both so a refused server fails immediately.
+      fd_set writes, errors; FD_ZERO(&writes); FD_SET(socket_handle, &writes);
+      FD_ZERO(&errors); FD_SET(socket_handle, &errors); timeval timeout{0, 150000};
+      if (select(0, nullptr, &writes, &errors, &timeout) > 0) {
+        int error = 0, bytes = sizeof(error);
+        if (getsockopt(socket_handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &bytes) == 0 && !error) connected = 0;
+      }
     }
+    if (connected == 0) { nonblocking = 0; ioctlsocket(socket_handle, FIONBIO, &nonblocking); break; }
     closesocket(socket_handle);
     socket_handle = INVALID_SOCKET;
   }
-  freeaddrinfo(result);
+  FreeAddrInfoExW(result);
   if (socket_handle == INVALID_SOCKET) return INVALID_SOCKET;
 
-  // This runs while the single engine mutex is held.  A dead skkserv must
-  // never freeze every application's conversion path for a full second.
+  // Worker-owned socket: dead servers cannot block input callbacks.
   // Local/LAN skkserv replies are normally sub-millisecond; a slower reply
   // degrades to the already-loaded local dictionaries for this conversion.
   const DWORD timeout_ms = 150;
@@ -893,12 +1166,18 @@ bool TrySpawnSkkServ(const std::wstring& command) {
 // Sends `request` in full and reads a single line (up to '\n', which is
 // consumed but not included in *raw_response; a trailing '\r' is stripped
 // too). Returns false on any send/recv error, timeout, graceful close, or
-// if the line exceeds the 64 KiB cap -- the caller treats all of those as
-// "retry with a fresh connection, then give up".
+// if the line exceeds 64 KiB or the total exchange exceeds 150ms.
 bool SendAndReceive(SOCKET socket_handle, const std::string& request,
                     std::string* raw_response) {
+  const auto deadline = GetTickCount64() + 150;
+  const auto budget = [&](int option) {
+    const auto now = GetTickCount64(); if (now >= deadline) return false;
+    const DWORD remaining = static_cast<DWORD>(deadline - now);
+    return setsockopt(socket_handle, SOL_SOCKET, option, reinterpret_cast<const char*>(&remaining), sizeof(remaining)) == 0;
+  };
   size_t offset = 0;
   while (offset < request.size()) {
+    if (!budget(SO_SNDTIMEO)) return false;
     const int sent = send(socket_handle, request.data() + offset,
                           static_cast<int>(request.size() - offset), 0);
     if (sent <= 0) return false;
@@ -908,6 +1187,7 @@ bool SendAndReceive(SOCKET socket_handle, const std::string& request,
   raw_response->clear();
   char buffer[4096];
   for (;;) {
+    if (!budget(SO_RCVTIMEO)) return false;
     const int received = recv(socket_handle, buffer, sizeof(buffer), 0);
     if (received <= 0) return false;  // 0 = peer closed, <0 = error/timeout
     raw_response->append(buffer, static_cast<size_t>(received));
@@ -918,82 +1198,223 @@ bool SendAndReceive(SOCKET socket_handle, const std::string& request,
     }
     if (raw_response->size() > 65536) return false;
   }
-  while (!raw_response->empty() && raw_response->back() == '\r')
-    raw_response->pop_back();
+  StripDictionaryLineBreaks(raw_response);
   return true;
 }
 
-// Looks up `midasi` (already UTF-8 encoded by the engine; not transcoded
-// here), first against the built-in dictionaries (if configured and
-// loaded -- see BuiltinDictionaryState/MergeBuiltinCandidates() above),
-// then, only if that comes up empty, against the external dictionary
-// server. Returns the single line to hand back to the engine, matching
-// the skkserv wire protocol's own reply forms byte-for-byte either way:
-// "1/cand/cand/.../" on a hit (built-in or external), or "4" for
-// not-found / disabled / any failure. Never throws and never blocks
-// longer than the configured send/recv timeouts (plus, in the worst case,
-// one OS-level connect timeout on the retry -- see
-// ConnectDictionaryServer()).
-std::string LookupDictionary(const std::string& midasi) {
-  try {
-    if (GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0) > 0) {
-      std::fprintf(stderr, "ddskk-engine-host: lookup [%s]\n", midasi.c_str());
-    }
-    if (!g_dictionary_server.config_loaded) {
-      LoadDictionaryServerConfig(&g_dictionary_server.config);
-      g_dictionary_server.config_loaded = true;
-    }
-
-    // Built-in dictionaries take priority over the external server, and
-    // are consulted even if the external server is disabled or
-    // unreachable -- this is what makes conversion work with no
-    // dictionary server running at all. A lookup that arrives before the
-    // loader thread has published its maps just falls through to the
-    // external-server logic below unchanged, exactly as if
-    // dictionary_files were never configured.
-    if (g_builtin_dictionary.ready.load(std::memory_order_acquire)) {
-      const std::string merged = MergeBuiltinCandidates(midasi);
-      if (GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0) > 0) {
-        std::fprintf(stderr, "ddskk-engine-host: builtin [%s]\n",
-                     merged.c_str());
+// External I/O runs independently of provider transactions. Pending work and
+// replies are bounded. Config generations discard obsolete in-flight replies.
+class ServerCache {
+ public:
+  ~ServerCache() { Stop(); }
+  void Start() { worker_ = std::thread([this] { Run(); }); }
+  void CancelWaits() {
+    stopping_.store(true);
+    { std::lock_guard lock(mutex_); stop_ = true; }
+    changed_.notify_all();
+  }
+  void Stop() {
+    if (Os1DnsTraceEnabled()) LogEvent("os1-dns-worker-stop-request");
+    CancelWaits(); if (worker_.joinable()) worker_.join();
+    if (Os1DnsTraceEnabled()) LogEvent("os1-dns-worker-stopped");
+  }
+  std::optional<std::string> Query(const std::string& reading, const std::string& okuri = {}, DWORD wait_ms = 0) {
+    // Profile every cache exit, including LOCAL SERVER polls, disabled
+    // sources, hits and the provider's bounded wait. Log after unlocking.
+    struct CacheProfile {
+      bool enabled; double started;
+      ~CacheProfile() {
+        if (enabled)
+          std::fprintf(stderr, "dictionary-source name=skkserv-cache ms=%.6f\n",
+                       ProfileMilliseconds()-started);
       }
-      if (!merged.empty()) return "1" + merged;
+    };
+    const bool debug = GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0) > 0;
+    const CacheProfile profile{debug, debug ? ProfileMilliseconds() : 0};
+    DictionaryServerConfig config; LoadDictionaryServerConfig(&config);
+    const auto identity = WideToUtf8(config.host) + ":" + std::to_string(config.port) + ":" +
+        std::to_string(config.enabled) + ":" + WideToUtf8(config.dictionary_files) + ":" + WideToUtf8(config.start_command);
+    const auto key = reading + '\x1f' + okuri;
+    std::unique_lock lock(mutex_);
+    if (stop_) return "4";
+    if (identity != identity_) { identity_ = identity; ++generation_; cache_.clear(); jobs_.clear(); }
+    const auto source = native_adapter::Decide(native_adapter::PolicyKind::Sources, config.enabled != 0,
+        !config.dictionary_files.empty(), generation_,
+        !config.enabled ? 0 : (config.dictionary_files.empty() ? 2 : 1), identity);
+    if (source == 0) return "4";
+    auto found = cache_.find(key);
+    if (found != cache_.end() && found->second.reply) {
+      const auto age = GetTickCount64() - found->second.completed;
+      const bool hit = found->second.reply->starts_with("1");
+      // The managed policy selects the duration; elapsed-time measurement and
+      // cache mutation stay native. S3 expiry observation remains independent.
+      const auto native_ttl = hit ? 60000 : 2000;
+      const auto ttl = native_adapter::Decide(native_adapter::PolicyKind::CacheTtl,
+          hit, 0, 0, native_ttl, identity);
+      const bool expired = age >= ttl;
+      native_adapter::Observe(native_adapter::PolicyKind::Cache, hit, age, generation_, age >= native_ttl);
+      if (expired) { cache_.erase(found); found = cache_.end(); }
     }
-
-    if (g_dictionary_server.config.enabled == 0) return "4";
-    if (!EnsureWinsock()) return "4";
-
-    const std::string request = "1" + midasi + " ";
-    std::string raw_response;
-
-    // Up to two attempts total: reuse (or make) the cached connection, and
-    // on any failure drop it and retry exactly once with a fresh one.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      if (g_dictionary_server.socket == INVALID_SOCKET) {
-        g_dictionary_server.socket = ConnectDictionaryServer(g_dictionary_server.config);
-        if (g_dictionary_server.socket == INVALID_SOCKET) {
-          // Self-heal the field incident this connect failure might be:
-          // the dictionary server may simply not be running. Spawn it
-          // (rate-limited by TrySpawnSkkServ's cooldown) and give it
-          // let it become ready in the background.  Waiting 1.5 seconds
-          // here held g_engine_mutex and froze all active editors.  This
-          // lookup returns not-found; the next conversion uses the server.
-          if (TrySpawnSkkServ(g_dictionary_server.config.start_command)) {
-            continue;
-          }
+    if (found == cache_.end()) {
+      auto victim = std::find_if(cache_.begin(), cache_.end(), [](const auto& x) { return x.second.reply.has_value(); });
+      if (!native_adapter::Decide(native_adapter::PolicyKind::Capacity,
+          cache_.size() >= 256 ? 256 : 0, victim != cache_.end(), generation_,
+          cache_.size() < 256 || victim != cache_.end(), identity)) return "4";
+      if (cache_.size() >= 256) {
+        if (victim == cache_.end()) return "4";
+        cache_.erase(victim);
+      }
+      cache_[key] = {};
+      jobs_.push_back({key, reading, config, generation_}); changed_.notify_all();
+    }
+    const auto generation = generation_;
+    // Reserve at most eight sleeping pipe workers. Excess clients receive
+    // PENDING immediately, keeping ordinary command connections available.
+    // Cache/queue capacity remains separately bounded by 256 entries.
+    if (wait_ms && waiters_ < 8) {
+      ++waiters_;
+      changed_.wait_for(lock, std::chrono::milliseconds(wait_ms), [&] {
+        auto item = cache_.find(key);
+        return stop_ || generation != generation_ || (item != cache_.end() && item->second.reply.has_value());
+      });
+      --waiters_;
+    }
+    if (stop_) return "4";
+    found = cache_.find(key);
+    if (generation != generation_ || found == cache_.end()) return "4";
+    return found->second.reply;
+  }
+ private:
+  struct Entry { std::optional<std::string> reply; ULONGLONG completed = 0; };
+  struct Job { std::string key, reading; DictionaryServerConfig config; uint64_t generation; };
+  std::mutex mutex_; std::condition_variable changed_;
+  std::map<std::string, Entry> cache_; std::deque<Job> jobs_;
+  std::string identity_; uint64_t generation_ = 0; bool stop_ = false;
+  unsigned waiters_ = 0;
+  std::atomic<bool> stopping_{false};
+  std::thread worker_;
+  void Run() {
+    WSADATA data{}; const bool winsock = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    for (;;) {
+      Job job;
+      { std::unique_lock lock(mutex_); changed_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+        if (stop_) break; job = std::move(jobs_.front()); jobs_.pop_front(); }
+      std::string reply = "4";
+      if (winsock) {
+        const bool debug = GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0) > 0;
+        const double connect_started = debug ? ProfileMilliseconds() : 0;
+        SOCKET socket = ConnectDictionaryServer(job.config, &stopping_);
+        if (debug)
+          std::fprintf(stderr, "dictionary-source name=skkserv-connect ms=%.6f\n",
+                       ProfileMilliseconds()-connect_started);
+        if (socket != INVALID_SOCKET) {
+          std::string response;
+          const double server_started = debug ? ProfileMilliseconds() : 0;
+          const bool found = SendAndReceive(socket, "1" + job.reading + " ", &response);
+          if (debug)
+            std::fprintf(stderr, "dictionary-source name=skkserv-query ms=%.6f\n",
+                         ProfileMilliseconds()-server_started);
+          if (found &&
+              !response.empty() && (response[0] == '1' || response[0] == '4')) reply = std::move(response);
+          closesocket(socket);
+        } else if (!stopping_.load() && !g_stopping.load() && !job.config.start_command.empty()) TrySpawnSkkServ(job.config.start_command);
+      }
+      { std::lock_guard lock(mutex_);
+        if (job.generation == generation_) {
+          auto item = cache_.find(job.key); if (item != cache_.end()) { item->second.reply = std::move(reply); item->second.completed = GetTickCount64(); }
         }
       }
-      if (g_dictionary_server.socket == INVALID_SOCKET) continue;
-      if (SendAndReceive(g_dictionary_server.socket, request, &raw_response) &&
-          !raw_response.empty()) {
-        return raw_response;
-      }
-      CloseDictionarySocket();
+      changed_.notify_all();
     }
-    return "4";
-  } catch (...) {
-    return "4";
+    if (winsock) WSACleanup();
   }
+};
+// ServeClient workers are detached and may finish a cancelled wait during
+// process teardown. Keep the stopped cache/mutex alive until ExitProcess;
+// wmain explicitly stops and joins its owned external-I/O worker.
+ServerCache& g_server_cache = *new ServerCache;
+// Keep provider data opaque: expressions and okuri blocks belong to DDSKK,
+// and must not be truncated by the local literal-candidate certification cap.
+std::string MergeServerReply(std::string_view files, std::string_view server) {
+  std::vector<std::string> words;
+  for (auto raw : {files, server}) {
+    size_t start = 0;
+    for (;;) {
+      const auto slash = raw.find('/', start); if (slash == raw.npos) break;
+      if (slash > start) {
+        const std::string word(raw.substr(start, slash - start));
+        const bool found = std::any_of(words.begin(), words.end(), [&](const auto& existing) {
+          const auto note = existing.find(';');
+          return existing == word || (note != existing.npos && existing.substr(0, note) == word.substr(0, word.find(';')));
+        });
+        if (!found) words.push_back(word);
+      }
+      start = slash + 1;
+    }
+  }
+  std::string result = "1/"; for (const auto& word : words) result += word + '/';
+  return result;
+}
+// Serialize interpreter request/reply state separately from its metadata
+// mutex. The cache/socket relay may wait while metadata/publication stays free;
+// another transaction must not write to an interpreter awaiting SERVER input.
+std::mutex g_interpreter_mutex;
+std::mutex g_engine_mutex;
+thread_local std::unique_lock<std::mutex>* g_relay_engine_lock = nullptr;
+// Scoped to one accepted preflight envelope, never a pipe/session cache.
+thread_local std::string g_prepared_dictionary_reading;
+struct PreparedDictionaryScope {
+  explicit PreparedDictionaryScope(const std::string& reading) {
+    g_prepared_dictionary_reading = reading;
+  }
+  ~PreparedDictionaryScope() { g_prepared_dictionary_reading.clear(); }
+};
+class EngineTransaction {
+ public:
+  EngineTransaction() : transaction_(g_interpreter_mutex), engine_(g_engine_mutex) {
+    g_relay_engine_lock = &engine_;
+  }
+  explicit EngineTransaction(std::try_to_lock_t)
+      : transaction_(g_interpreter_mutex, std::try_to_lock), engine_(g_engine_mutex, std::defer_lock) {
+    if (transaction_.owns_lock() && engine_.try_lock()) g_relay_engine_lock = &engine_;
+  }
+  ~EngineTransaction() { if (g_relay_engine_lock == &engine_) g_relay_engine_lock = nullptr; }
+  bool owns_lock() const { return engine_.owns_lock(); }
+ private:
+  std::unique_lock<std::mutex> transaction_, engine_;
+};
+struct RelayMetadataRelease {
+  std::unique_lock<std::mutex>* lock = g_relay_engine_lock;
+  RelayMetadataRelease() { if (lock) lock->unlock(); }
+  ~RelayMetadataRelease() { if (lock) lock->lock(); }
+};
+std::string LookupDictionary(const std::string& midasi) {
+  const bool debug = GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0) > 0;
+  const double lookup_started = debug ? ProfileMilliseconds() : 0;
+  const std::string files = g_builtin_dictionary.ready.load(std::memory_order_acquire) ? MergeBuiltinCandidates(midasi) : "";
+  if (debug) {
+    std::fprintf(stderr, "dictionary-source name=builtin-index ms=%.6f\n",
+                 ProfileMilliseconds()-lookup_started);
+    std::fprintf(stderr, "ddskk-engine-host: lookup [%s]\n", midasi.c_str());
+    std::fprintf(stderr, "ddskk-engine-host: builtin [%s]\n", files.c_str());
+  }
+  // Provider keys already run off the input thread. Give a miss at most 200ms
+  // before registration; local hits do not use this waiting path.
+  std::optional<std::string> server;
+  {
+    RelayMetadataRelease release;
+    // This exact key already spent its bounded wait outside the interpreter.
+    // Re-query with the current config generation, but never wait a second
+    // time. A mismatched provider-derived key retains its original behavior.
+    server = g_server_cache.Query(midasi, {}, !g_prepared_dictionary_reading.empty() &&
+        midasi == g_prepared_dictionary_reading ? 0 : 200);
+  }
+  if (!server || server->empty() || (*server)[0] != '1') return files.empty() ? "4" : "1" + files;
+  const auto order = native_adapter::Decide(native_adapter::PolicyKind::Order,
+      !files.empty(), 1, 0, files.empty() ? 2 : 1);
+  if (order == 2) return *server;
+  if (order == 0) return files.empty() ? "4" : "1" + files;
+  return MergeServerReply(files, std::string_view(*server).substr(1));
 }
 
 void ShutdownDictionaryServer() {
@@ -1005,25 +1426,409 @@ void ShutdownDictionaryServer() {
 }
 // ---------------------------------------------------------------------------
 
+// Independent of provider transactions so a cache read never queues behind
+// conversion. A replacement child publishes its own effective rule table.
+std::string g_romaji_rules;
+std::mutex g_romaji_mutex;
+std::string QuoteEngineString(std::string_view value) {
+  std::string result = "\"";
+  for (unsigned char ch : value) {
+    if (ch == '"' || ch == '\\') { result += '\\'; result += static_cast<char>(ch); }
+    else if (ch < 32 || ch == 127) {
+      result += '\\';
+      result += static_cast<char>('0' + ((ch >> 6) & 7));
+      result += static_cast<char>('0' + ((ch >> 3) & 7));
+      result += static_cast<char>('0' + (ch & 7));
+    } else result += static_cast<char>(ch);
+  }
+  return result + '"';
+}
+
+std::string EngineDictionaryReply(const std::string& reply) {
+  // Match the legacy Lisp slash scanner exactly: skip empty fields and
+  // ignore any unterminated trailing field. The reader receives data only.
+  if (reply.empty() || reply[0] != '1') return "LIST nil";
+  std::string result = "LIST (";
+  size_t start = 1;
+  for (;;) {
+    const size_t slash = reply.find('/', start);
+    if (slash == std::string::npos) break;
+    if (slash > start) result += QuoteEngineString(std::string_view(reply).substr(start, slash - start)) + ' ';
+    start = slash + 1;
+  }
+  return result + ')';
+}
+
+// STATE2 is private to the host/engine link. Each body field is a decimal
+// scalar count, ':', then UTF-8. Delimiters (including newlines) are data.
+// Translate here so every DLL and state-mirror consumer retains STATE v1.
+template <class ReadByte>
+bool DecodeState2(const std::string& header, ReadByte read_byte,
+                  std::string* response) {
+  std::istringstream input(header);
+  std::string tag, mode, extra;
+  int cursor = 0, start = 0, index = 0, count = 0, registration = 0;
+  if (!(input >> tag >> mode >> cursor >> start >> index >> count >> registration) ||
+      (input >> extra) || tag != "STATE2" || cursor < 0 || start < -1 || index < -1 ||
+      count < 0 || count > 4096 || (registration != 0 && registration != 1)) return false;
+  size_t bytes = 0;
+  const auto next = [&](unsigned char* ch) {
+    return ++bytes <= 1048576 && read_byte(ch);
+  };
+  const auto field = [&](std::string* encoded) {
+    unsigned char ch = 0;
+    size_t scalars = 0, digits = 0;
+    do {
+      if (!next(&ch)) return false;
+      if (ch == ':') break;
+      if (ch < '0' || ch > '9' || ++digits > 6) return false;
+      scalars = scalars * 10 + (ch - '0');
+    } while (true);
+    if (!digits || scalars > 65536) return false;
+    encoded->clear();
+    for (size_t i = 0; i < scalars; ++i) {
+      if (!next(&ch)) return false;
+      unsigned int code = ch, minimum = 0;
+      int continuation = 0;
+      if (ch < 0x80) {}
+      else if (ch >= 0xc2 && ch <= 0xdf) { code = ch & 31; continuation = 1; minimum = 0x80; }
+      else if (ch >= 0xe0 && ch <= 0xef) { code = ch & 15; continuation = 2; minimum = 0x800; }
+      else if (ch >= 0xf0 && ch <= 0xf4) { code = ch & 7; continuation = 3; minimum = 0x10000; }
+      else return false;
+      for (int j = 0; j < continuation; ++j) {
+        if (!next(&ch) || (ch & 0xc0) != 0x80) return false;
+        code = (code << 6) | (ch & 63);
+      }
+      if (code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return false;
+      constexpr char hex[] = "0123456789abcdef";
+      for (int shift = 20; shift >= 0; shift -= 4) encoded->push_back(hex[(code >> shift) & 15]);
+    }
+    if (encoded->empty()) *encoded = "-";
+    return true;
+  };
+  std::string text, pending, candidates, reading;
+  if (!field(&text) || !field(&pending)) return false;
+  for (int i = 0; i < count; ++i) {
+    std::string candidate;
+    if (!field(&candidate)) return false;
+    if (i) candidates += ',';
+    candidates += candidate;
+  }
+  if (registration && !field(&reading)) return false;
+  unsigned char end = 0;
+  if (!next(&end) || end != '\n') return false;
+  *response = "STATE " + mode + " " + std::to_string(cursor) + " " +
+      std::to_string(start) + " " + text + " " + pending + " " +
+      std::to_string(index) + " " + (count ? candidates : "-") +
+      (registration ? " " + reading : "");
+  return true;
+}
+
+// Raw UTF-8 checkpoint framing avoids interpreted per-character hex encoding.
+template <class ReadByte>
+bool DecodeLearning2(const std::string& header, ReadByte read_byte, std::string* response) {
+  std::istringstream input(header);
+  std::string tag, extra, content;
+  size_t count = 0;
+  if (!(input >> tag >> count) || (input >> extra) || tag != "LEARNING2" ||
+      count > 1048576) return false;
+  for (size_t i = 0; i < count; ++i) {
+    unsigned char ch = 0;
+    if (!read_byte(&ch)) return false;
+    content.push_back(static_cast<char>(ch));
+    int following = ch < 0x80 ? 0 : ch >= 0xc2 && ch <= 0xdf ? 1 :
+        ch >= 0xe0 && ch <= 0xef ? 2 : ch >= 0xf0 && ch <= 0xf4 ? 3 : -1;
+    if (following < 0) return false;
+    for (int j = 0; j < following; ++j) {
+      if (!read_byte(&ch) || (ch & 0xc0) != 0x80) return false;
+      content.push_back(static_cast<char>(ch));
+    }
+  }
+  unsigned char end = 0;
+  if (!read_byte(&end) || end != '\n' || content.empty() ||
+      !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, content.data(),
+                          static_cast<int>(content.size()), nullptr, 0)) return false;
+  *response = "LEARNING2 " + content;
+  return true;
+}
+
+bool ReadEngineResponse(HANDLE pipe, std::string* response) {
+  std::string header;
+  if (!ReadLine(pipe, &header)) return false;
+  if (!header.starts_with("STATE2 ") && !header.starts_with("LEARNING2 ")) { *response = std::move(header); return true; }
+  const ULONGLONG deadline = GetTickCount64() + 90000;
+  const auto read_byte = [&](unsigned char* ch) {
+    for (;;) {
+      DWORD available = 0, read = 0;
+      if (g_stopping.load() || GetTickCount64() >= deadline ||
+          !PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return false;
+      if (!available) { WaitForEngineData(); continue; }
+      return ReadFile(pipe, ch, 1, &read, nullptr) && read == 1;
+    }
+  };
+  return header.starts_with("LEARNING2 ")
+      ? DecodeLearning2(header, read_byte, response)
+      : DecodeState2(header, read_byte, response);
+}
+
+std::string Utf8KeyRequest(const std::string& request) {
+  size_t command = 0;
+  if (request.starts_with("SESSION ")) {
+    command = request.find(' ', 8);
+    if (command == std::string::npos) return request;
+    ++command;
+  }
+  for (const auto& name : {"CONVERT", "SYNC", "FEED", "REGISTER"}) {
+    const std::string prefix = std::string("CONTROL ") + name + "-KEYS ";
+    if (request.compare(command, prefix.size(), prefix)) continue;
+    size_t pos = command + prefix.size();
+    if (pos == request.size()) return request;
+    std::string text;
+    while (pos < request.size()) {
+      unsigned int code = 0;
+      size_t digits = 0;
+      while (pos < request.size() && request[pos] != ',') {
+        const char ch = request[pos++];
+        if (ch < '0' || ch > '9' || ++digits > 7) return request;
+        code = code * 10 + static_cast<unsigned int>(ch - '0');
+        if (code > 0x10ffff) return request;
+      }
+      if (!digits || (code >= 0xd800 && code <= 0xdfff) || code == 10 || code == 13)
+        return request; // These keys retain the original line-safe decimal path.
+      if (code < 0x80) text.push_back(static_cast<char>(code));
+      else {
+        if (code < 0x800) text.push_back(static_cast<char>(0xc0 | (code >> 6)));
+        else {
+          if (code < 0x10000) text.push_back(static_cast<char>(0xe0 | (code >> 12)));
+          else {
+            text.push_back(static_cast<char>(0xf0 | (code >> 18)));
+            text.push_back(static_cast<char>(0x80 | ((code >> 12) & 63)));
+          }
+          text.push_back(static_cast<char>(0x80 | ((code >> 6) & 63)));
+        }
+        text.push_back(static_cast<char>(0x80 | (code & 63)));
+      }
+      if (pos < request.size() && ++pos == request.size()) return request;
+    }
+    return request.substr(0, command) + "CONTROL " + name + "-UTF8 " + text;
+  }
+  return request;
+}
+
+// In-memory learning revisions wake the overlay publisher. Idle
+// capability/recovery probes retain the previous one-second cadence.
+std::atomic<uint64_t> g_local_ack_activity{0};
+bool LearningSchedule(bool ready, bool draining) {
+  return native_adapter::Decide(native_adapter::PolicyKind::Learning, ready, 1, draining, ready) != 0;
+}
+std::unique_ptr<ddskk::LearningQueue> g_learning_queue;
+thread_local std::shared_future<bool> g_learning_barrier;
+thread_local std::vector<std::shared_ptr<ddskk::LearningQueue::ProducerOperation>> g_learning_producers;
+thread_local bool g_learning_producer_capture = false;
+
+std::string LearningReply(std::string response, const std::shared_future<bool>& barrier) {
+  bool appended = true;
+  for (const auto& operation : g_learning_producers)
+    if (!g_learning_queue->SealProducer(operation)) appended = false;
+  g_learning_producers.clear();
+  if (!appended) return "ERR LOCAL STORAGE";
+  // LOCAL ACK retires an existing durable client spool; STATE is volatile session state.
+  if (response.starts_with("ACK ") && barrier.valid() && !barrier.get())
+    return "ERR LOCAL STORAGE";
+  return response;
+}
+
+std::wstring LearningTarget() {
+  wchar_t value[32768]{};
+  DWORD size = GetEnvironmentVariableW(L"DDSKK_USER_JISYO", value, _countof(value));
+  if (size && size < _countof(value)) return std::wstring(value, size);
+  size = GetEnvironmentVariableW(L"LOCALAPPDATA", value, _countof(value));
+  return size && size < _countof(value)
+      ? std::wstring(value, size) + L"/DDSKK/user-jisyo.utf8" : L"";
+}
+
+const char* ScopedProtocolFamily(const std::string& request) {
+  if (!request.starts_with("SESSION ")) return "other";
+  const auto end = request.find(' ', 8);
+  if (end == std::string::npos) return "other";
+  const std::string_view command(request.data() + end + 1, request.size() - end - 1);
+  return command == "OPEN 2" ? "open2" : command == "RESET" ? "reset" : "other";
+}
+
+const char* ProtocolReplyFamily(const std::string& response) {
+  if (response == "OK OPEN 2") return "open2";
+  if (response == "ERR" || response.starts_with("ERR ")) return "err";
+  if (response.starts_with("STATE "))
+    return ddskk::ParseStateResponse(response) ? "state" : "malformed-state";
+  if (response.starts_with("OK ") || response.starts_with("ACK ")) return "ack";
+  return "other";
+}
+
 bool Dispatch(Child& child, const std::string& request, std::string* response) {
-  if (!WriteAll(child.input, request + "\n")) return false;
+  if (!child.input || !child.output) return false;
+  const char* request_family = ScopedProtocolFamily(request);
+  const auto retire = [&](const char* reason, const char* reply_family = "none") {
+    // The caller owns EngineTransaction. Never reuse unread child stdout;
+    // replacement loads the existing durable learning fence outside this lock.
+    LogEvent(std::string("engine-protocol-retire request=") + request_family +
+        " reply=" + reply_family + " reason=" + reason);
+    StopChild(child);
+    return false;
+  };
+  if (!child.wire_checked) {
+    child.wire_checked = true;
+    if (child.engine == "ddskk" || !child.method.empty()) {
+      std::string reply;
+      if (child.engine == "ddskk") {
+        if (!WriteAll(child.input, "WIRE UTF8 1\n")) return retire("write");
+        do {
+          if (!ReadLine(child.output, &reply)) return retire("read");
+        } while (reply.starts_with("PHASE "));
+        child.utf8_wire = reply == "OK WIRE UTF8 1";
+      }
+      if (!WriteAll(child.input, "WIRE LEARNING 2\n")) return retire("write");
+      do {
+        if (!ReadLine(child.output, &reply)) return retire("read");
+      } while (reply.starts_with("PHASE "));
+      child.learning_worker = reply == "OK WIRE LEARNING 2";
+      if (child.learning_worker) {
+        if (!g_learning_queue)
+          g_learning_queue = std::make_unique<ddskk::LearningQueue>(LearningTarget(),
+              std::function<bool(const std::string&)>{}, LearningSchedule);
+        if (!WriteAll(child.input, "LOCAL STATUS\n")) return retire("write");
+        do { if (!ReadLine(child.output, &reply)) return retire("read"); } while (reply.starts_with("PHASE "));
+        child.local_status = reply;
+      }
+      // Old engines answer ERR REQUEST and retain their original writer.
+      // New engines publish immutable checkpoints to the native worker.
+
+    }
+  }
+  const ULONGLONG started = GetTickCount64();
+  const double profile_started = ProfileMilliseconds();
+  const bool debug = GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0) > 0;
+  PROCESS_MEMORY_COUNTERS memory{};
+  const auto cpu_time = [&child]() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(child.process, &created, &exited, &kernel, &user)) return ULONGLONG{0};
+    return (static_cast<ULONGLONG>(kernel.dwHighDateTime) << 32) + kernel.dwLowDateTime +
+        (static_cast<ULONGLONG>(user.dwHighDateTime) << 32) + user.dwLowDateTime;
+  };
+  const ULONGLONG cpu_started = debug ? cpu_time() : 0;
+  if (debug) {
+    K32GetProcessMemoryInfo(child.process, &memory, sizeof(memory));
+    std::fprintf(stderr, "dispatch tick=%llu pid=%lu ws_mb=%llu faults=%lu request=%s\n",
+        started, GetProcessId(child.process), memory.WorkingSetSize/1048576,
+        memory.PageFaultCount, request.c_str());
+  }
+  if (!WriteAll(child.input, (child.utf8_wire ? Utf8KeyRequest(request) : request) + "\n")) return retire("write");
   // Bounded guard: a buggy/adversarial engine that keeps emitting
   // "SERVER " lines instead of ever producing a real response must not be
   // able to wedge this loop (and thus the whole host) forever.
   constexpr int kMaxServerExchangesPerRequest = 64;
   int server_exchanges = 0;
+  double phase_started = profile_started;
+  ULONGLONG legacy_phase_started = started;
+  ULONGLONG phase_cpu_started = cpu_started;
+  std::string phase = "dispatch";
   for (;;) {
     std::string line;
-    if (!ReadLine(child.output, &line)) return false;
+    if (!ReadEngineResponse(child.output, &line)) return retire("frame");
+    if (line.starts_with("PHASE ")) {
+      const double now = ProfileMilliseconds();
+      if (debug) {
+        const ULONGLONG tick = GetTickCount64();
+        std::fprintf(stderr, "engine-phase name=%s ms=%llu next=%s\n",
+            phase.c_str(), tick - legacy_phase_started, line.c_str() + 6);
+        legacy_phase_started = tick;
+        std::fprintf(stderr, "engine-phase-qpc name=%s ms=%.6f next=%s\n",
+            phase.c_str(), now - phase_started, line.c_str() + 6);
+      }
+      if (debug) {
+        const ULONGLONG now_cpu = cpu_time();
+        std::fprintf(stderr, "engine-phase-cpu name=%s ms=%llu next=%s\n",
+            phase.c_str(), (now_cpu - phase_cpu_started) / 10000, line.c_str() + 6);
+        phase_cpu_started = now_cpu;
+      }
+      phase = line.substr(6);
+      phase_started = now;
+      continue;
+    }
+    if (line == "LOCAL-PUBLISH") {
+      // Learning and later engine compaction publish the same checkpoint.
+      // Neither its target nor its temporary name comes from wire input.
+      if (++server_exchanges > kMaxServerExchangesPerRequest)
+        return retire("relay-limit");
+      wchar_t value[32768]{};
+      DWORD length = GetEnvironmentVariableW(L"DDSKK_USER_JISYO", value, _countof(value));
+      std::wstring target;
+      if (length && length < _countof(value)) target.assign(value, length);
+      else if (!length) {
+        length = GetEnvironmentVariableW(L"LOCALAPPDATA", value, _countof(value));
+        if (length && length < _countof(value)) target = std::wstring(value, length) + L"/DDSKK/user-jisyo.utf8";
+      }
+      const std::wstring temporary = target + L".local-checkpoint";
+      HANDLE checkpoint = target.empty() ? INVALID_HANDLE_VALUE :
+          CreateFileW(temporary.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      bool published = checkpoint != INVALID_HANDLE_VALUE && FlushFileBuffers(checkpoint);
+      if (checkpoint != INVALID_HANDLE_VALUE) CloseHandle(checkpoint);
+      if (published) published = MoveFileExW(temporary.c_str(), target.c_str(),
+                                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+      if (!WriteAll(child.input, published ? "LOCAL-PUBLISHED\n" : "ERR LOCAL STORAGE\n")) return retire("write");
+      continue;
+    }
+    if (line.starts_with("LEARNING2 ")) {
+      if (!g_learning_queue)
+        g_learning_queue = std::make_unique<ddskk::LearningQueue>(LearningTarget(),
+              std::function<bool(const std::string&)>{}, LearningSchedule);
+      const auto content = line.substr(10);
+      if (content.empty()) return retire("learning-frame");
+      if (request.starts_with("LOCAL LEARN ") || !g_learning_producer_capture) {
+        g_learning_barrier = g_learning_queue->Submit(content);
+      } else {
+        auto operation = g_learning_queue->ReserveProducer(content);
+        if (!operation) return retire("learning-reservation");
+        g_learning_barrier = operation->done;
+        g_learning_producers.push_back(std::move(operation));
+      }
+      g_local_ack_activity.fetch_add(1, std::memory_order_release);
+      continue;
+    }
     if (line.rfind("SERVER ", 0) == 0) {
       // Out-of-band dictionary lookup: answer it and keep reading for the
       // real response. The engine blocks on its stdin until this arrives.
-      if (++server_exchanges > kMaxServerExchangesPerRequest) return false;
-      const std::string reply = LookupDictionary(line.substr(7));
-      if (!WriteAll(child.input, reply + "\n")) return false;
+      if (++server_exchanges > kMaxServerExchangesPerRequest) return retire("relay-limit");
+      const double relay_started = ProfileMilliseconds();
+      const ULONGLONG legacy_relay_started = GetTickCount64();
+      const std::string found = LookupDictionary(line.substr(7));
+      const std::string reply = child.utf8_wire ? EngineDictionaryReply(found) : found;
+      if (debug) {
+        std::fprintf(stderr, "dictionary-relay ms=%llu\n", GetTickCount64()-legacy_relay_started);
+        std::fprintf(stderr, "dictionary-relay-qpc ms=%.6f\n", ProfileMilliseconds()-relay_started);
+      }
+      if (!WriteAll(child.input, reply + "\n")) return retire("write");
       continue;
     }
+    if (std::strcmp(request_family, "other") != 0) {
+      const char* reply_family = ProtocolReplyFamily(line);
+      const bool allowed = std::strcmp(reply_family, "err") == 0 ||
+          (std::strcmp(request_family, "open2") == 0 && std::strcmp(reply_family, "open2") == 0) ||
+          (std::strcmp(request_family, "reset") == 0 && std::strcmp(reply_family, "state") == 0);
+      if (!allowed) return retire("family", reply_family);
+    }
     *response = line;
+    if (request.starts_with("LOCAL LEARN ") && line.starts_with("ACK "))
+      g_local_ack_activity.fetch_add(1, std::memory_order_release);
+    if (debug) {
+      PROCESS_MEMORY_COUNTERS after{};
+      K32GetProcessMemoryInfo(child.process, &after, sizeof(after));
+      std::fprintf(stderr, "dispatch done pid=%lu ms=%llu cpu_ms=%llu ws_mb=%llu faults_delta=%lu relay_count=%d qpc_ms=%.6f\n",
+          GetProcessId(child.process), GetTickCount64()-started,
+          (cpu_time()-cpu_started)/10000, after.WorkingSetSize/1048576,
+          after.PageFaultCount-memory.PageFaultCount, server_exchanges,
+          ProfileMilliseconds()-profile_started);
+    }
     return true;
   }
 }
@@ -1089,19 +1894,26 @@ bool DispatchConvertKeys(Child& child, const std::string& request,
 //
 // All connections share exactly one `g_child` NeLisp process.  Each native
 // client prefixes requests with a stable SESSION id, and the engine swaps a
-// complete SKK checkpoint when that id changes. `g_engine_mutex` makes each
-// request/response transaction atomic with respect to the others: it is held
-// for the entire Dispatch() call, which already
-// contains the nested "SERVER " dictionary-lookup sub-exchange loop (and
-// therefore LookupDictionary()'s cached socket in g_dictionary_server), so
-// a dictionary round trip can never be interleaved with another client's
-// request either. The same mutex is held while tearing the child down on
-// shutdown (see wmain), so its pipes are never closed out from under a
-// worker thread that is still mid-transaction.
+// complete SKK checkpoint when that id changes. EngineTransaction serializes
+// active interpreter access and child replacement/teardown. Its engine metadata
+// mutex is released during the bounded SERVER cache wait; its interpreter gate
+// prevents another client's bytes from interleaving with that sub-exchange.
+// External sockets and native overlay encoding never hold the engine mutex.
 // ---------------------------------------------------------------------------
 Child g_child;
-std::mutex g_engine_mutex;
-std::atomic<bool> g_stopping{false};
+std::atomic<uint64_t> g_pending_requests{0};
+struct PendingRequest {
+  PendingRequest() { g_pending_requests.fetch_add(1, std::memory_order_acq_rel); }
+  ~PendingRequest() { g_pending_requests.fetch_sub(1, std::memory_order_acq_rel); }
+};
+std::wstring g_executable, g_repository;
+std::string g_current_engine;
+std::mutex g_switch_mutex;
+std::string g_requested_engine;
+std::string g_published_engine; // guarded by g_switch_mutex
+std::string g_published_method; // Guarded by g_switch_mutex; empty until ready.
+uint64_t g_switch_generation = 0;
+uint64_t g_completed_generation = 0;
 std::wstring g_pipe_name;  // Set once in wmain before any thread starts.
 std::atomic<uint64_t> g_next_client_id{1};
 // Guarded by g_engine_mutex.  Retained for pre-SESSION clients only; scoped
@@ -1113,6 +1925,9 @@ uint64_t g_active_input_client = 0;
 // session id to the new pipe worker. The old worker therefore cannot close a
 // session that has already resumed on a replacement connection.
 std::unordered_map<std::string, uint64_t> g_session_owners;
+// Metadata and learning clients also own sessions. Only editing clients
+// participate in the per-process mode-publication ambiguity check.
+std::unordered_map<std::string, DWORD> g_input_session_pids;
 std::unordered_set<std::string> g_composing_sessions;
 
 // Forward declaration: defined below (just above ServeClient()), used by
@@ -1218,6 +2033,251 @@ void NoteActivity() {
   g_engine_active.store(true, std::memory_order_release);
 }
 
+bool ValidEngineId(const std::string& id) {
+  return id == "ddskk" || id == "passthrough" || id == "lattice" ||
+         id == "dictionary" || id == "quail" || id == "karukan" ||
+         id == "meltype";
+}
+
+void QueueReplacement(const std::string& id, bool force = false) {
+  std::lock_guard<std::mutex> lock(g_switch_mutex);
+  if (!force && g_switch_generation != g_completed_generation &&
+      g_requested_engine == id) return;
+  g_requested_engine = id;
+  ++g_switch_generation;
+  LogEvent(std::string(force ? "reload" : "switch") + " engine=" + id +
+      " generation=" + std::to_string(g_switch_generation));
+}
+
+// One worker owns all replacement children. Startup/readiness never holds
+// the engine mutex; the old child continues to serve complete transactions.
+// A killed application cannot run TextService::Deactivate. Sweep only dead
+// process IDs, conservatively retaining entries we cannot inspect.
+void RemoveDeadClients() {
+  const std::wstring path = NativeImeRegistryKey() + L"\\Clients";
+  HKEY clients = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0,
+      KEY_ENUMERATE_SUB_KEYS | KEY_WRITE, &clients) != ERROR_SUCCESS) return;
+  DWORD index = 0;
+  wchar_t name[64]{};
+  DWORD length = _countof(name);
+  while (RegEnumKeyExW(clients, index, name, &length, nullptr, nullptr,
+                       nullptr, nullptr) == ERROR_SUCCESS) {
+    wchar_t* end = nullptr;
+    const unsigned long pid = wcstoul(name, &end, 10);
+    bool dead = false;
+    if (pid != 0 && end != name && *end == 0) {
+      HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+      if (process != nullptr) {
+        dead = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        CloseHandle(process);
+      } else {
+        dead = GetLastError() == ERROR_INVALID_PARAMETER;
+      }
+    }
+    if (!dead || RegDeleteTreeW(clients, name) != ERROR_SUCCESS) ++index;
+    length = _countof(name);
+  }
+  RegCloseKey(clients);
+}
+
+void ReplacementLoop() {
+  DWORD backoff = 1000;
+  ULONGLONG retry_at = 0;
+  ULONGLONG next_client_sweep = 0;
+  while (!g_stopping.load()) {
+    Sleep(100);
+    if (GetTickCount64() >= next_client_sweep) {
+      RemoveDeadClients();
+      next_client_sweep = GetTickCount64() + 1000;
+    }
+    std::string id;
+    uint64_t generation;
+    {
+      std::lock_guard<std::mutex> lock(g_switch_mutex);
+      generation = g_switch_generation;
+      if (generation != g_completed_generation) id = g_requested_engine;
+    }
+    if (id.empty()) {
+      EngineTransaction lock;
+      if (g_child.process && WaitForSingleObject(g_child.process, 0) == WAIT_TIMEOUT) continue;
+      LogChildExit(g_child, false);
+      id = g_current_engine;
+      LogEvent("respawn engine=" + id);
+    }
+    if (GetTickCount64() < retry_at) continue;
+    std::pair<uint64_t, std::shared_future<bool>> learning_fence;
+    {
+      EngineTransaction lock;
+      if (g_learning_queue) learning_fence = g_learning_queue->Fence();
+    }
+    // A replacement must load a durable dictionary. Waiting for storage here
+    // never holds the active engine's transaction mutex.
+    if (learning_fence.second.valid() && !learning_fence.second.get()) {
+      // The failed operation was never acknowledged. Respawn from the last
+      // durable checkpoint so its existing operation-id spool can retry.
+      LogEvent("replacement-learning-storage-failed engine=" + id);
+    }
+    Child next;
+    std::string reply;
+    const std::wstring wide_id(id.begin(), id.end());
+    bool ready = StartChild(g_executable, g_repository, &next, wide_id, true) &&
+        WriteAll(next.input, "ENGINE CURRENT\n") && ReadLine(next.output, &reply);
+    LogEvent("replacement-current engine=" + id + " ready=" + (ready ? "true" : "false") + " reply=" + reply);
+    std::string next_rules;
+      if (ready && (id == "ddskk" ||
+          (GenericInputTransport() && InputMethodSetting(L"InputMethod") == L"ddskk")))
+      ready = WriteAll(next.input, "ROMAJI RULES 1\n") &&
+          ReadLine(next.output, &next_rules) && next_rules.starts_with("RULES 1 ");
+    // DDSKK's runner defaults to ddskk; select passthrough before publication.
+    if (ready && reply != "ENGINE " + id) {
+      ready = WriteAll(next.input, "ENGINE SET " + id + "\n") &&
+          ReadLine(next.output, &reply) && reply == "OK ENGINE " + id;
+    }
+    std::string replacement_state;
+    const std::string warmup = "SESSION host-warmup-" +
+        std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(GetProcessId(next.process));
+    if (ready) {
+      const bool sent = WriteAll(next.input, warmup + " RESET\n");
+      LogEvent("replacement-warm-sent pid=" + std::to_string(GetProcessId(next.process)) +
+               " sent=" + (sent ? "true" : "false"));
+      ready = sent && ReadLine(next.output, &replacement_state) && replacement_state.starts_with("STATE ");
+    }
+    LogEvent("replacement-warm-reset engine=" + id + " ready=" + (ready ? "true" : "false"));
+    if (ready) ready = WriteAll(next.input, warmup + " CLOSE\n") &&
+        ReadLine(next.output, &reply) && reply == "OK CLOSED";
+    LogEvent("replacement-warm-close engine=" + id + " ready=" + (ready ? "true" : "false"));
+    // DDSKK wraps even management commands in its legacy checkpoint.
+    // Readiness must not leave an unowned session in the published child.
+    if (ready) ready = WriteAll(next.input, "SESSION legacy CLOSE\n") &&
+        ReadLine(next.output, &reply) && reply == "OK CLOSED";
+    LogEvent("replacement-reset engine=" + id + " ready=" + (ready ? "true" : "false"));
+    std::vector<std::string> prepared_sessions;
+    if (ready) {
+      {
+        EngineTransaction lock;
+        for (const auto& owner : g_session_owners) prepared_sessions.push_back(owner.first);
+      }
+      // Session creation/reset can itself be cold. Pay it on the unpublished
+      // child, never inside the active engine's transaction mutex.
+      for (const auto& session : prepared_sessions) {
+        ready = WriteAll(next.input, "SESSION " + session + " RESET\n") &&
+            ReadLine(next.output, &reply) && reply.starts_with("STATE ");
+        if (!ready) break;
+      }
+    }
+    if (!ready || g_stopping.load()) {
+      LogEvent("replacement-abandoned engine=" + id);
+      StopChild(next);
+      retry_at = GetTickCount64() + backoff;
+      backoff = static_cast<DWORD>(native_adapter::Decide(native_adapter::PolicyKind::Restart,
+          backoff, 0, generation, (std::min)(backoff * 2, DWORD{30000})));
+      continue;
+    }
+    Child old;
+    bool swapped = false;
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    while (!g_stopping.load()) {
+      {
+        EngineTransaction engine_lock;
+        std::unique_lock<std::mutex> switch_lock(g_switch_mutex);
+        if (generation != g_switch_generation || g_private_handover.load()) break; // superseded/quiescing
+        if (id == "ddskk" && g_learning_queue &&
+            g_learning_queue->Fence().first != learning_fence.first) {
+          // A confirmation arrived during cold loading. Retry from the next
+          // durable checkpoint, including for an old engine without v2.
+          LogEvent("replacement-learning-raced engine=" + id);
+          break;
+        }
+        const bool swap_due = g_composing_sessions.empty() || GetTickCount64() >= deadline;
+        const bool policy_swap = native_adapter::Decide(native_adapter::PolicyKind::Replacement,
+            1, !g_composing_sessions.empty(), GetTickCount64() >= deadline, swap_due,
+            id) != 0;
+        // Native readiness/generation/fence checks remain mandatory barriers.
+        if (swap_due && policy_swap) {
+          old = g_child;
+          g_child = next;
+          native_adapter::engine_epoch = g_child.epoch;
+          if (g_learning_queue) g_learning_queue->Submit("");
+          { std::lock_guard<std::mutex> rules_lock(g_romaji_mutex);
+            g_romaji_rules = std::move(next_rules); }
+          SetPriorityClass(g_child.process, NORMAL_PRIORITY_CLASS);
+          next = {};
+          g_current_engine = id;
+          g_published_engine = id;
+          g_published_method = g_child.method;
+          g_completed_generation = generation;
+          switch_lock.unlock();
+          // Prepared sessions are reset already. Sessions opened during
+          // preparation have no checkpoint in the fresh process and start
+          // empty on first use. Preserve the host's connection ownership.
+          g_composing_sessions.clear();
+          g_session_composing.store(false);
+          g_active_input_client = 0;
+          PublishStateMirror(replacement_state);
+          swapped = true;
+          LogEvent("replacement-published engine=" + id + " pid=" +
+              std::to_string(GetProcessId(g_child.process)));
+        }
+      }
+      if (swapped) break;
+      Sleep(50);
+    }
+    StopChild(old);
+    StopChild(next);
+    if (swapped && !g_stopping.load()) {
+      EngineTransaction lock;
+      for (const auto& session : prepared_sessions) {
+        if (!g_session_owners.contains(session)) {
+          std::string ignored;
+          Dispatch(g_child, "SESSION " + session + " CLOSE", &ignored);
+        }
+      }
+    }
+    backoff = static_cast<DWORD>(native_adapter::Decide(native_adapter::PolicyKind::Restart,
+        backoff, 1, generation, 1000));
+    retry_at = 0;
+  }
+}
+
+void WatchEngineRegistry(std::wstring previous) {
+  auto method = InputMethodSetting(L"InputMethod");
+  auto generation = InputMethodSetting(L"InputMethodGeneration");
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0,
+                    KEY_NOTIFY, &key) != ERROR_SUCCESS) return;
+  HANDLE changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  while (!g_stopping.load()) {
+    if (RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET,
+                                changed, TRUE) != ERROR_SUCCESS) break;
+    const std::wstring id = ConfiguredEngineId(false);
+    const std::string narrow = NarrowEngineId(id);
+      if (GenericInputTransport() && InputMethodSetting(L"Engine") != L"quail") {
+        // Legacy client menus can still write their compiled-in engine ids.
+        // Restore the transport field; actual selection belongs to InputMethod.
+        constexpr wchar_t transport[] = L"quail";
+        RegSetKeyValueW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), L"Engine", REG_SZ,
+                        transport, sizeof(transport));
+      }
+    const auto next_method = InputMethodSetting(L"InputMethod");
+    const auto next_generation = InputMethodSetting(L"InputMethodGeneration");
+    if (GenericInputTransport() &&
+        (method != next_method || generation != next_generation))
+      QueueReplacement("quail", true);
+    else if (id != previous && ValidEngineId(narrow)) QueueReplacement(narrow);
+    method = next_method;
+    generation = next_generation;
+    previous = id;
+    DWORD result;
+    do { result = WaitForSingleObject(changed, 100); }
+    while (result == WAIT_TIMEOUT && !g_stopping.load());
+    if (result != WAIT_OBJECT_0) break;
+  }
+  CloseHandle(changed);
+  RegCloseKey(key);
+}
+
 // Mirrors LoadDictionaryServerConfig()'s idiom exactly: env var checked
 // first (lets a benchmarking harness override the interval per-run
 // without touching the registry, matching PipeName()/UseNativeEntry()'s
@@ -1241,7 +2301,7 @@ DWORD IdleGcIntervalMs() {
 
   HKEY key = nullptr;
   DWORD interval = kDefaultIdleGcMs, interval_bytes = sizeof(interval);
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\NativeIME", 0, KEY_READ,
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0, KEY_READ,
                     &key) == ERROR_SUCCESS) {
     RegQueryValueExW(key, L"IdleGcMs", nullptr, nullptr,
                      reinterpret_cast<BYTE*>(&interval), &interval_bytes);
@@ -1267,9 +2327,11 @@ void IdleGcLoop() {
     if (GetTickCount64() - last < idle_ms) continue;
     if (!g_gc_pending.load(std::memory_order_acquire)) continue;
     if (g_session_composing.load(std::memory_order_acquire)) continue;
+    if (g_pending_requests.load(std::memory_order_acquire)) continue;
 
     {
-      std::lock_guard<std::mutex> lock(g_engine_mutex);
+      EngineTransaction lock(std::try_to_lock);
+      if (!lock.owns_lock() || g_pending_requests.load(std::memory_order_acquire)) continue;
       // Re-validate now that the lock is held: a real request may have
       // been dispatched -- and thus called NoteActivity() -- while this
       // thread was waiting to acquire g_engine_mutex.
@@ -1284,14 +2346,10 @@ void IdleGcLoop() {
       if (!g_gc_pending.exchange(false, std::memory_order_acq_rel)) continue;
 
       std::string response;
+      LogEvent("collection reason=idle");
       if (!Dispatch(g_child, "GC", &response)) {
-        // Mirrors ServeClient()'s own "child appears to have exited"
-        // check below: whichever thread notices first is the one that
-        // requests the full shutdown.
-        if (g_child.process == nullptr ||
-            WaitForSingleObject(g_child.process, 0) != WAIT_TIMEOUT) {
-          RequestStop();
-        }
+        // Recovery belongs to ReplacementLoop, including death at idle.
+        continue;
       }
       // response is intentionally discarded: the host does not need the
       // engine's "OK GC" / "ERR GC ..." payload, only that the request/
@@ -1310,10 +2368,7 @@ void IdleGcLoop() {
       // no special handling is needed beyond the same child-exit check.
       std::string response2;
       if (!Dispatch(g_child, "COMPACT", &response2)) {
-        if (g_child.process == nullptr ||
-            WaitForSingleObject(g_child.process, 0) != WAIT_TIMEOUT) {
-          RequestStop();
-        }
+        continue;
       }
     }
   }
@@ -1354,6 +2409,7 @@ HANDLE CreatePipeInstance(bool first_instance) {
 // before it would block again -- see the loop in wmain.
 void RequestStop() {
   g_stopping.store(true, std::memory_order_relaxed);
+  if (g_learning_queue) g_learning_queue->BeginDrain();
   HANDLE wake = CreateFileW(g_pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE,
                             0, nullptr, OPEN_EXISTING, 0, nullptr);
   if (wake != INVALID_HANDLE_VALUE) CloseHandle(wake);
@@ -1365,8 +2421,279 @@ void RequestStop() {
 // alone. Everything else it touches (g_child, g_engine_mutex, g_stopping,
 // g_pipe_name) is shared with other worker threads and the main thread,
 // and is only ever touched through the synchronization documented above.
+bool LocalConversionRequested() {
+  wchar_t registry[256]{}, test_enabled[2]{};
+  if (GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0) &&
+      GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", registry, 256) &&
+      std::wstring(registry).starts_with(L"Software\\NativeIME-test-") &&
+      GetEnvironmentVariableW(L"NATIVEIME_TEST_LOCAL_CONVERSION", test_enabled, 2)) return test_enabled[0] == L'1';
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS)
+    return false;
+  DWORD value = 0, bytes = sizeof(value), type = 0;
+  bool enabled = RegQueryValueExW(key, L"LocalConversion", nullptr, &type,
+      reinterpret_cast<BYTE*>(&value), &bytes) == ERROR_SUCCESS && type == REG_DWORD && value == 1;
+  HKEY apps = nullptr;
+  if (!enabled && RegOpenKeyExW(key, L"Apps", 0, KEY_READ, &apps) == ERROR_SUCCESS) {
+    for (DWORD n = 0; !enabled; ++n) {
+      wchar_t name[256]{}; DWORD size = _countof(name);
+      if (RegEnumKeyExW(apps, n, name, &size, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+      HKEY app = nullptr;
+      if (RegOpenKeyExW(apps, name, 0, KEY_READ, &app) == ERROR_SUCCESS) {
+        bytes = sizeof(value); value = 0;
+        enabled = RegQueryValueExW(app, L"LocalConversion", nullptr, &type,
+            reinterpret_cast<BYTE*>(&value), &bytes) == ERROR_SUCCESS && type == REG_DWORD && value == 1;
+        RegCloseKey(app);
+      }
+    }
+    RegCloseKey(apps);
+  }
+  RegCloseKey(key);
+  return enabled;
+}
+
+// Snapshot discovery includes file metadata, while publication hashes source
+// contents only when that metadata changes. Learning never scans a base file.
+std::string LocalSourceIdentity(const DictionaryServerConfig& config) {
+  std::string identity = ddskk::local::Utf8(config.dictionary_files) + std::to_string(config.enabled) + ":" +
+      ddskk::local::Utf8(config.host) + ":" + std::to_string(config.port);
+  size_t start = 0;
+  while (start < config.dictionary_files.size()) {
+    auto end = config.dictionary_files.find(L';', start);
+    if (end == config.dictionary_files.npos) end = config.dictionary_files.size();
+    if (end > start) {
+      const std::filesystem::path file(config.dictionary_files.substr(start, end - start));
+      identity += ":" + std::to_string(std::filesystem::file_size(file)) + ":" +
+          std::to_string(std::filesystem::last_write_time(file).time_since_epoch().count());
+    }
+    start = end + 1;
+  }
+  return identity;
+}
+
+// The checkpoint ACK makes replay safe even if the host crashes between
+// replay and deletion. Never claim a live process's queue or lease.
+void RecoverLocalSpools(const std::filesystem::path& directory) {
+  if (!std::filesystem::exists(directory)) return;
+  for (const auto& item : std::filesystem::directory_iterator(directory)) {
+    const auto name = item.path().filename().string();
+    if (!name.starts_with("pending-")) continue;
+    const auto end = name.find('-', 8);
+    if (end == name.npos) continue;
+    const auto digits = name.substr(8, end - 8);
+    if (digits.empty() || digits.find_first_not_of("0123456789") != digits.npos) continue;
+    const auto pid = static_cast<DWORD>(std::stoull(digits));
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    const bool exited = process ? WaitForSingleObject(process, 0) == WAIT_OBJECT_0 : GetLastError() == ERROR_INVALID_PARAMETER;
+    if (process) CloseHandle(process);
+    if (!exited) continue;
+    if (name.ends_with(".queue.lock") && !std::filesystem::exists(item.path().wstring().substr(0, item.path().wstring().size() - 5))) {
+      HANDLE lease = CreateFileW(item.path().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+      if (lease != INVALID_HANDLE_VALUE) { CloseHandle(lease); DeleteFileW(item.path().c_str()); }
+      continue;
+    }
+    if (!name.ends_with(".queue")) continue;
+    const auto lease_path = item.path().wstring() + L".lock";
+    HANDLE lease = CreateFileW(lease_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (lease == INVALID_HANDLE_VALUE) continue;
+    bool acknowledged = true;
+    {
+      std::ifstream input(item.path());
+      if (!input) acknowledged = false;
+      std::string line;
+      while (acknowledged && std::getline(input, line)) {
+        std::istringstream row(line);
+        std::string id, key, word, okuri; uint64_t sequence = 0;
+        if (!(row >> id >> key >> word >> sequence) || id.size() > 96 || key.size() > 1536 || word.size() > 8192) {
+          acknowledged = false; break;
+        }
+        row >> okuri;
+        std::string response;
+        const auto request = "LOCAL LEARN " + id + " " + key + " " + word + (okuri.empty() || okuri == "-" ? "" : " " + okuri);
+        g_learning_barrier = {};
+        {
+          PendingRequest pending_request;
+          NoteActivity();
+          EngineTransaction lock;
+          acknowledged = g_current_engine == "ddskk" && Dispatch(g_child, request, &response) && response.starts_with("ACK " + id + " ");
+        }
+        if (acknowledged && g_learning_barrier.valid())
+          acknowledged = g_learning_barrier.get();
+      }
+    }
+    if (acknowledged) DeleteFileW(item.path().c_str());
+    CloseHandle(lease);
+    if (acknowledged) DeleteFileW(lease_path.c_str());
+  }
+}
+
+void LocalSpoolRecoveryLoop() {
+  ULONGLONG next = 0;
+  while (!g_stopping.load()) {
+    if (GetTickCount64() >= next) {
+      try {
+        if (LocalConversionRequested()) RecoverLocalSpools(ddskk::local::Directory());
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "LOCAL spool recovery unavailable: %s\n", error.what());
+      }
+      next = GetTickCount64() + 1000;
+    }
+    Sleep(50);
+  }
+}
+
+void LocalPublicationLoop() {
+  std::string previous;
+  ddskk::local::PublicationWindow window;
+  std::string published_base;
+  bool test_stalled = false;
+  std::shared_ptr<const ddskk::local::Index> mapped;
+  ULONGLONG next_cleanup = 0, next_probe = 0;
+  uint64_t observed_acks = 0;
+  while (!g_stopping.load()) {
+    try {
+      // Generic clients send raw keys to the provider, so they never consume
+      // the native DDSKK conversion index. Still retire its learning mirror.
+      // Otherwise LocalConversion=1 strands every queued checkpoint forever.
+      if (!LocalConversionRequested() || GenericInputTransport()) {
+        // Keep pending mirror fragments bounded even while local conversion
+        // is disabled. No full-table serialization or interpreter request.
+        if (GetTickCount64() >= next_probe) {
+          ddskk::LearningQueue* native = nullptr;
+          { std::unique_lock lock(g_engine_mutex, std::try_to_lock);
+            if (lock.owns_lock() && g_child.learning_worker) native = g_learning_queue.get(); }
+          if (native) native->UpdateOverlay();
+          next_probe = GetTickCount64() + 1000;
+        }
+        Sleep(50); continue;
+      }
+      {
+        const auto directory = ddskk::local::Directory();
+        if (GetTickCount64() >= next_cleanup) {
+          try {
+            auto current = ddskk::local::OpenPublished(directory, mapped);
+            ddskk::local::Cleanup(directory, current);
+            // The host pins only the reusable base. Current overlays belong
+            // to clients; retaining one here would delay collection after exit.
+            mapped = current->Base();
+          } catch (...) { }
+          next_cleanup = GetTickCount64() + 1000;
+        }
+        const auto now = GetTickCount64();
+        const auto acks = g_local_ack_activity.load(std::memory_order_acquire) +
+            (g_learning_queue ? g_learning_queue->OverlayGeneration() : 0);
+        if (acks != observed_acks) { observed_acks = acks; window.Changed(now); }
+        if (now < next_probe && !window.Ready(now)) {
+          Sleep(50); continue;
+        }
+        next_probe = now + 1000;
+        DictionaryServerConfig config;
+        std::string status, snapshot, rules, source_identity, base_identity;
+        ddskk::LearningQueue* native = nullptr;
+        uint64_t policy_engine_epoch = 0;
+        {
+          // Metadata copy only for v2. Never scan, serialize or read dictionary
+          // files with interpreter ownership. Legacy engines retain SNAPSHOT.
+          std::unique_lock<std::mutex> lock(g_engine_mutex, std::try_to_lock);
+          if (!lock.owns_lock() || (g_pending_requests.load() && !g_child.learning_worker)) {
+            if (lock.owns_lock()) lock.unlock(); Sleep(1); continue;
+          }
+          // A legacy snapshot talks to the interpreter. Its queue check is
+          // insufficient for an idle/internal transaction awaiting SERVER.
+          // Try the gate while holding metadata; never wait in reverse order.
+          std::unique_lock<std::mutex> legacy_transaction(g_interpreter_mutex, std::defer_lock);
+          if (!g_child.learning_worker && !legacy_transaction.try_lock()) {
+            lock.unlock(); Sleep(1); continue;
+          }
+          config = g_dictionary_server.config;
+          policy_engine_epoch = g_child.epoch;
+          if (g_current_engine == "ddskk") {
+            { std::lock_guard<std::mutex> rules_lock(g_romaji_mutex); rules = g_romaji_rules; }
+            if (g_child.learning_worker) { native = g_learning_queue.get(); status = g_child.local_status; }
+            else { Dispatch(g_child, "LOCAL STATUS", &status); }
+          }
+          if (!native && !rules.empty() && status.starts_with("LOCAL "))
+            Dispatch(g_child, "LOCAL SNAPSHOT", &snapshot);
+        }
+        source_identity = LocalSourceIdentity(config);
+        std::string native_overlay;
+        if (native && status.starts_with("LOCAL ")) {
+          native_overlay = native->OverlaySnapshot();
+          status = status.substr(0, status.rfind(' ') + 1) + std::to_string(native->OverlayRevision());
+          snapshot = "NATIVE";
+        }
+        const auto overlay_generation = native ? std::to_string(native->SnapshotGeneration()) : "";
+        const auto identity = status + rules + source_identity + overlay_generation;
+        base_identity = status.substr(0, status.rfind(' ')) + rules + source_identity;
+        const bool have_rules = !rules.empty(), have_status = status.starts_with("LOCAL ");
+        // Preserve the original short circuit: Due mutates the native window.
+        const bool due = have_rules && have_status && window.Due(identity, base_identity, GetTickCount64());
+        const auto intent_at = GetTickCount64();
+        const bool immediate = previous.empty() || base_identity != published_base;
+        const bool publish = native_adapter::Decide(native_adapter::PolicyKind::Intent,
+            have_rules && have_status, identity != previous,
+            immediate ? 1 : (window.Ready(intent_at) ? 2 : 0), due,
+            status + ":" + source_identity, policy_engine_epoch) != 0;
+        const auto payload = native_adapter::Decide(native_adapter::PolicyKind::Payload,
+            have_rules && have_status, immediate, identity != previous,
+            !have_rules || !have_status ? 0 : (immediate ? 2 : (identity != previous ? 1 : 0)),
+            status + ":" + source_identity, policy_engine_epoch);
+        if (!publish || !payload) snapshot.clear();
+        if (!snapshot.empty()) {
+          std::vector<std::filesystem::path> files;
+          size_t start = 0;
+          while (start < config.dictionary_files.size()) {
+            auto end = config.dictionary_files.find(L';', start);
+            if (end == config.dictionary_files.npos) end = config.dictionary_files.size();
+            if (end > start) files.emplace_back(config.dictionary_files.substr(start, end - start));
+            start = end + 1;
+          }
+          const auto overlay = native
+              ? native_overlay + (status.starts_with("LOCAL 0 ") ? "" :
+                  ";; local-literal-profile 1 879b04a00ff3ffa629025a330ece9b65488fc9494e9b883d4dda104f0751edc8\n")
+              : ddskk::local::Utf8(ddskk::local::Unhex(snapshot.substr(8)));
+          std::istringstream metadata(status);
+          std::string label; uint64_t flags = 0, revision = 0;
+          if (!(metadata >> label >> flags >> revision) || label != "LOCAL" || flags > 3)
+            throw std::runtime_error("local capability metadata");
+          const uint64_t capabilities = flags;
+          wchar_t registry[128]{}, delay[16]{};
+          if (!test_stalled && !previous.empty() &&
+              GetEnvironmentVariableW(L"DDSKK_HARNESS_DIAGNOSTICS", nullptr, 0) &&
+              GetEnvironmentVariableW(L"NATIVEIME_REGISTRY_KEY", registry, 128) &&
+              std::wstring(registry).starts_with(L"Software\\NativeIME-test-") &&
+              GetEnvironmentVariableW(L"NATIVEIME_TEST_LOCAL_PUBLICATION_STALL_MS", delay, 16)) {
+            test_stalled = true;
+            const DWORD ms = std::min<DWORD>(10000, wcstoul(delay, nullptr, 10));
+            std::fprintf(stderr, "LOCAL_PUBLICATION stalled_ms=%lu\n", ms);
+            Sleep(ms); // Snapshot obtained above; engine mutex is released.
+          }
+          ddskk::local::Publish(ddskk::local::Directory(), files, overlay, rules, capabilities, revision);
+          ++native_adapter::publication_generation;
+          LogEvent("adapter-publication generation=" + std::to_string(native_adapter::publication_generation.load()));
+          LogEvent("policy-intent-publication ms=" + std::to_string(GetTickCount64() - intent_at) +
+              " payload=" + (payload == 2 ? "base+overlay" : "overlay"));
+          previous = identity; published_base = base_identity;
+          window.Published(previous, base_identity);
+          std::fprintf(stderr, "LOCAL publication status=%s capabilities=%llu\n", status.c_str(), capabilities);
+        }
+      }
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "LOCAL publication unavailable: %s\n", error.what());
+    }
+    // A 200 ms window coalesces learning bursts. Durable ACKs are
+    // returned by the engine independently; clients fold pending deltas until
+    // the matching immutable overlay is verified.
+    if (!g_stopping.load()) Sleep(50);
+  }
+}
+
 void ServeClient(HANDLE pipe, uint64_t client_id) {
   bool connected = true;
+  ULONG client_pid = 0;
+  GetNamedPipeClientProcessId(pipe, &client_pid);
+  bool publication_enabled = false;
+  std::unordered_map<std::string, ddskk::host::ClientWorkerMode> client_modes;
   std::unordered_set<std::string> client_sessions;
   while (connected) {
     std::array<char, 8192> request_buffer{};
@@ -1378,31 +2705,208 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
     // what lets IdleGcLoop() always see fresh activity ahead of trying to
     // acquire that same mutex itself; see the ordering argument in the
     // block comment above IdleGcLoop().
+    PendingRequest pending_request;
     NoteActivity();
+    g_learning_barrier = {};
+    g_learning_producer_capture = true;
+    const ULONGLONG received = GetTickCount64();
+    const double profile_received = ProfileMilliseconds();
     std::string request(request_buffer.data(), read);
     while (!request.empty() && (request.back() == '\n' || request.back() == '\r'))
       request.pop_back();
     std::string response;
+    bool dictionary_envelope = request.starts_with("DICTIONARY-PREPARE ");
+    std::string prepared_reading;
+    if (dictionary_envelope) {
+      // The whole envelope is bounded by the existing 8192-byte pipe request.
+      // Decode/validate before scheduling I/O or touching an editing session.
+      const auto split = request.find(' ', 19);
+      try {
+        if (split == std::string::npos || split - 19 > 256 * 6) throw std::runtime_error("reading");
+        const auto reading = ddskk::local::Unhex(std::string_view(request).substr(19, split - 19));
+        if (!ddskk::local::LocalReading(reading)) throw std::runtime_error("reading");
+        const auto inner = request.substr(split + 1);
+        const auto session = SessionIdFromRequest(inner);
+        const auto operation = session.empty() ? inner : inner.substr(9 + session.size());
+        if (!(operation.starts_with("V2 CONVERT-LIVE 2 ") || operation == "V2 SPACE 2" ||
+              operation.starts_with("CONTROL CONVERT-KEYS ")))
+          throw std::runtime_error("conversion");
+        prepared_reading = ddskk::local::Utf8(reading);
+        g_server_cache.Query(prepared_reading, {}, 200);
+        // A cancelled preflight must not subsequently mutate an interpreter.
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
+        request = inner;
+      } catch (...) { response = "ERR DICTIONARY PREPARE"; }
+    }
+#ifdef NATIVEIME_POLICY_SYNCHRONOUS_CONTROL
+    native_adapter::shadow.SynchronousControl();
+#endif
+    std::string engine_request = request;
+    const auto scoped_id = SessionIdFromRequest(request);
+    if (!scoped_id.empty()) engine_request = request.substr(9 + scoped_id.size());
+    std::string_view editing_request(engine_request);
+    if (editing_request.starts_with("V2 ")) editing_request.remove_prefix(3);
+    const bool mode_key = editing_request.starts_with("KEY ");
+    const bool mode_bridge = client_pid && !scoped_id.empty() &&
+        std::strtoul(scoped_id.c_str(), nullptr, 10) == client_pid &&
+        GenericInputTransport() && InputMethodSetting(L"InputMethod") == L"ddskk";
+    if (mode_bridge && !publication_enabled)
+      publication_enabled = ddskk::host::EnableClientModePublication(client_pid);
     bool publish_response = true;
-    const bool is_shutdown = request == "SHUTDOWN";
+    bool is_shutdown = request == "SHUTDOWN";
     const bool is_preview = request.rfind("PREVIEW ", 0) == 0;
-    if (is_shutdown) {
+    const bool private_bundle = !policy_bundle::SelectedPath(L"DDSKK_HOST_BUNDLE_MANIFEST", L"HostPolicyBundleManifest").empty() &&
+        NativeImeRegistryKey().starts_with(L"Software\\NativeIME-test-") &&
+        g_pipe_name != L"\\\\.\\pipe\\ddskk-ime-v1";
+    if (!response.empty()) {
+      // Invalid envelopes receive an unambiguous accepted-wrapper reply.
+    } else if (request == "PRIVATE OWNER 1") {
+      response = private_bundle ? "OWNER " + std::to_string(GetCurrentProcessId()) : "ERR PRIVATE";
+    } else if (request == "PRIVATE HANDOVER 1") {
+      // Only a private, manifest-selected host exposes this additive control.
+      // Freeze editing under the same transaction gate that tracks composition,
+      // then wait for the native durable fence without holding that gate.
+      std::pair<uint64_t, std::shared_future<bool>> fence;
+      {
+        EngineTransaction lock;
+        if (!private_bundle)
+          response = "ERR PRIVATE";
+        else {
+          bool composing = !g_composing_sessions.empty();
+          if (g_state_owner && g_state_owner->local_owner && g_state_view) {
+            LONG sequence = 0;
+            if (!TryOwnStateMirror(g_state_view, &sequence, g_state_writer)) composing = true;
+            else {
+              std::istringstream state(g_state_view->line);
+              std::string tag, mode, text, pending; int cursor = 0, start = -1;
+              if (!(state >> tag >> mode >> cursor >> start >> text >> pending)) composing = true;
+              else composing = composing || mode == "preedit" || mode == "candidate" ||
+                  mode == "registration" || start >= 0 || pending != "-";
+              ReleaseStateMirror(g_state_view, sequence, g_state_writer);
+            }
+          }
+          if (composing) response = "DEFER COMPOSITION";
+          else {
+            g_private_handover = true;
+            if (g_learning_queue) fence = g_learning_queue->Fence();
+          }
+        }
+      }
+      if (response.empty()) {
+        const bool durable = !fence.second.valid() ||
+            (fence.second.wait_for(std::chrono::seconds(30)) == std::future_status::ready &&
+             fence.second.get());
+        EngineTransaction lock;
+        if (!durable || (g_learning_queue && g_learning_queue->Fence().first != fence.first)) {
+          g_private_handover = false;
+          response = "DEFER STORAGE";
+        } else {
+          response = "OK HANDOVER RECONNECT"; is_shutdown = true;
+          LogEvent("private-handover fence=" + std::to_string(fence.first) +
+              " engine_epoch=" + std::to_string(native_adapter::engine_epoch.load()) +
+              " sessions=reconnect");
+        }
+      }
+    } else if (g_private_handover.load()) {
+      connected = false; break;
+    } else if (is_shutdown) {
       response = "OK";
+    } else if (engine_request.starts_with("LOCAL SERVER ") ||
+               engine_request.starts_with("LOCAL SERVER-WAIT ")) {
+      try {
+        // The wait belongs to this pipe worker, never the interpreter
+        // transaction. Cache completion wakes it without repeated UI polls.
+        // Closing a client discards its reply; the fixed deadline bounds the
+        // detached worker even when the remote server never answers.
+        const bool wait = engine_request.starts_with("LOCAL SERVER-WAIT ");
+        std::istringstream fields(engine_request.substr(wait ? 18 : 13));
+        std::string key, okuri, extra; fields >> key >> okuri;
+        const auto reading = ddskk::local::Unhex(key);
+        const auto suffix = okuri == "-" ? std::wstring{} : ddskk::local::Unhex(okuri);
+        if ((fields >> extra) || !ddskk::local::LocalReading(reading) || suffix.size() > 32) response = "SERVER 4";
+        else {
+          const auto reply = g_server_cache.Query(ddskk::local::Utf8(reading),
+              ddskk::local::Utf8(suffix), wait ? 1500 : 0);
+          response = reply ? "SERVER " + *reply : "SERVER PENDING";
+        }
+      } catch (...) { response = "SERVER 4"; }
+    } else if (engine_request == "ROMAJI RULES 1") {
+      std::lock_guard<std::mutex> lock(g_romaji_mutex);
+      response = g_romaji_rules.empty()
+          ? "ERR RULES NOT-READY" : g_romaji_rules;
+    } else if (engine_request == "ENGINE CURRENT") {
+      // This is host publication state. Relaying an unscoped poll to the
+      // runner switches DDSKK to its legacy session, forcing a full
+      // checkpoint save/restore on the next application's key. Frequent
+      // polls then increase allocation and latency on that key.
+      std::lock_guard<std::mutex> lock(g_switch_mutex);
+      response = "ENGINE " + g_published_engine;
+      } else if (engine_request == "METHOD CURRENT" && GenericInputTransport()) {
+        {
+          std::lock_guard<std::mutex> lock(g_switch_mutex);
+          if (!g_published_method.empty()) response = "METHOD " + g_published_method;
+        }
+        if (response.empty()) {
+          // Bootstrap once; later queries do not wait for a conversion.
+          EngineTransaction lock;
+          if (!Dispatch(g_child, "METHOD CURRENT", &response)) response = "ERR ENGINE";
+          if (response.starts_with("METHOD ")) {
+            std::lock_guard<std::mutex> published(g_switch_mutex);
+            g_published_method = response.substr(7);
+          }
+        }
+    } else if (engine_request == "ENGINE RELOAD") {
+      std::string id;
+      { std::lock_guard<std::mutex> lock(g_switch_mutex); id = g_published_engine; }
+      QueueReplacement(id, true);
+      response = "OK RELOADING";
+    } else if (engine_request.starts_with("ENGINE SWITCH ") ||
+               engine_request.starts_with("ENGINE SET ")) {
+      const bool switching = engine_request.starts_with("ENGINE SWITCH ");
+        const std::string id = GenericInputTransport() ? "quail" :
+            engine_request.substr(switching ? 14 : 11);
+      if (!ValidEngineId(id)) response = "ERR ENGINE";
+      else {
+        bool different;
+        { std::lock_guard<std::mutex> lock(g_switch_mutex); different = id != g_published_engine; }
+        if (switching || different) QueueReplacement(id);
+        response = switching || different ? "OK SWITCHING " + id : "OK ENGINE " + id;
+      }
+      } else if (engine_request == "DIAG LEARNING-OVERLAY") {
+        const auto pending = g_learning_queue ? g_learning_queue->PendingOverlay() : std::pair<size_t, size_t>{};
+        response = "OVERLAY " + std::to_string(pending.first) + " " + std::to_string(pending.second);
+      } else if (engine_request == "DIAG CHILD-CAPABILITIES") {
+        std::lock_guard<std::mutex> lock(g_engine_mutex);
+        response = std::string("CAPABILITIES learning=") + (g_child.learning_worker ? "1" : "0") +
+            " utf8=" + (g_child.utf8_wire ? "1" : "0");
+      } else if (engine_request == "DIAG CHILD-PID") {
+      std::lock_guard<std::mutex> lock(g_engine_mutex);
+      response = "PID " + std::to_string(g_child.process ? GetProcessId(g_child.process) : 0);
     } else if (is_preview) {
       // Immutable built-in dictionary maps are safe to read without the
       // NeLisp transaction mutex. This path is a display preview only: it
       // never mutates or claims authority over the provider session.
       response = PreviewBuiltinDictionary(request);
     } else {
-      // Locked for the whole transaction, including any nested "SERVER "
-      // dictionary exchanges inside Dispatch() -- see the block comment
-      // above.
-      std::lock_guard<std::mutex> lock(g_engine_mutex);
+      // Reserve the interpreter for this whole transaction. SERVER cache
+      // waits release metadata ownership, preserving publication access.
+      EngineTransaction lock;
+      const PreparedDictionaryScope prepared_dictionary(prepared_reading);
+      if (dictionary_envelope && !PeekNamedPipe(pipe, nullptr, 0, nullptr, nullptr, nullptr)) break;
+      if (g_private_handover.load()) { connected = false; break; }
+      if (GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0))
+        std::fprintf(stderr, "request-lock tick=%llu wait_ms=%llu qpc_wait_ms=%.6f request=%s\n",
+            received, GetTickCount64()-received,
+            ProfileMilliseconds()-profile_received, request.c_str());
       const std::string session_id = SessionIdFromRequest(request);
       const bool scoped_session = !session_id.empty();
       if (scoped_session) {
         client_sessions.insert(session_id);
         g_session_owners[session_id] = client_id;
+        if (client_pid && std::strtoul(session_id.c_str(), nullptr, 10) == client_pid &&
+            (mode_key || editing_request.starts_with("CONTROL ")))
+          g_input_session_pids[session_id] = client_pid;
       }
       const bool input_request = !scoped_session &&
                                  (request.rfind("KEY ", 0) == 0 ||
@@ -1432,6 +2936,39 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
         }
         const bool convert_keys =
             request.rfind("CONTROL CONVERT-KEYS ", 0) == 0;
+        if (mode_bridge && publication_enabled && mode_key) {
+          auto& previous = client_modes[session_id];
+          const DWORD worker_pid = GetProcessId(g_child.process);
+          if (previous.worker_pid != worker_pid) {
+            previous = {};
+            previous.worker_pid = worker_pid;
+          }
+          ddskk::host::ClientModePublication publication;
+          if (ddskk::host::ReadClientModePublication(client_pid, &publication)) {
+            const bool to_hiragana = previous.Consume(publication);
+            bool exclusive = true;
+            for (const auto& [other_session, pid] : g_input_session_pids) {
+              if (other_session != session_id && pid == client_pid &&
+                  g_composing_sessions.contains(other_session)) {
+                exclusive = false;
+                break;
+              }
+            }
+            // The frozen client can handle Ctrl+J locally without notifying
+            // DDSKK. Honor its fresh idle mode edge in this same session.
+            // Idle TIP sessions can outlive their document focus. Only a
+            // competing composition makes the per-process snapshot ambiguous.
+            if (to_hiragana && exclusive) {
+              std::string ignored;
+              if (!Dispatch(g_child, "SESSION " + session_id + " CONTROL CANCEL", &ignored)) {
+                connected = false;
+                break;
+              }
+              LogEvent("client-mode-sync pid=" + std::to_string(client_pid) +
+                  " sequence=" + std::to_string(publication.sequence));
+            }
+          }
+        }
         const bool dispatched = convert_keys
             ? DispatchConvertKeys(g_child, request, &response)
             : Dispatch(g_child, request, &response);
@@ -1446,14 +2983,26 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
       // This lives only on the ServeClient() request path -- IdleGcLoop's
       // own "GC" request always gets back "OK GC", never "STATE ...", so
       // it can never affect this flag.
+      if (mode_bridge) response = ddskk::host::NormalizePendingComposition(response);
       if (publish_response && response.compare(0, 6, "STATE ") == 0) {
         const size_t mode_start = 6;
         const size_t mode_end = response.find(' ', mode_start);
         const std::string mode = mode_end == std::string::npos
             ? response.substr(mode_start)
             : response.substr(mode_start, mode_end - mode_start);
+        std::istringstream fields(response);
+        std::string tag, state_mode, text, pending;
+        int cursor = 0, start = -1;
+        fields >> tag >> state_mode >> cursor >> start >> text >> pending;
         const bool composing = mode == "preedit" || mode == "candidate" ||
-                               mode == "registration";
+                               mode == "registration" || start >= 0 ||
+                               (!pending.empty() && pending != "-");
+        if (auto found = client_modes.find(session_id); found != client_modes.end()) {
+          auto& previous = found->second;
+          previous.worker_pid = GetProcessId(g_child.process);
+          previous.mode = mode;
+          previous.composing = composing;
+        }
         const std::string state_owner = scoped_session
             ? session_id
             : "legacy:" + std::to_string(client_id);
@@ -1463,34 +3012,55 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
           g_composing_sessions.erase(state_owner);
         g_session_composing.store(!g_composing_sessions.empty(),
                                   std::memory_order_release);
-        PublishStateMirror(response);
+        PublishStateMirror(response, scoped_id.empty() ? 0 : static_cast<DWORD>(std::strtoul(scoped_id.c_str(), nullptr, 10)),
+            engine_request.starts_with("KEY ") || engine_request.starts_with("CONTROL "));
       }
       if (scoped_session && request == "SESSION " + session_id + " CLOSE") {
+        client_modes.erase(session_id);
         const auto owner = g_session_owners.find(session_id);
         if (owner != g_session_owners.end() && owner->second == client_id) {
           g_session_owners.erase(owner);
+          g_input_session_pids.erase(session_id);
           g_composing_sessions.erase(session_id);
           g_session_composing.store(!g_composing_sessions.empty(),
                                     std::memory_order_release);
         }
       }
     }
+    // Session STATE waits only for its small durable producer append. LOCAL ACK remains
+    // durable so the existing asynchronous client outbox is safe to retire.
+    // Its wait is outside the engine mutex.
+    response = LearningReply(std::move(response), g_learning_barrier);
+    if (dictionary_envelope) response = "DICTIONARY-REPLY " + response;
+    g_learning_producer_capture = false;
     DWORD written = 0;
+    const double profile_write = ProfileMilliseconds();
+    if (response.starts_with("ACK ")) ddskk::host_fault::Point(L"ack-before");
     connected = WriteFile(pipe, response.data(), static_cast<DWORD>(response.size()),
                           &written, nullptr) && written == response.size();
+    if (connected && response.starts_with("ACK ")) ddskk::host_fault::Point(L"ack-written");
+    if (GetEnvironmentVariableW(L"DDSKK_HOST_DEBUG", nullptr, 0))
+      std::fprintf(stderr, "request-done tick=%llu total_ms=%llu qpc_total_ms=%.6f qpc_write_ms=%.6f request=%s\n",
+          received, GetTickCount64()-received, ProfileMilliseconds()-profile_received,
+          ProfileMilliseconds()-profile_write, request.c_str());
     if (is_shutdown) {
       connected = false;
+      g_stop_reason.store("SHUTDOWN");
       RequestStop();
     }
   }
+  // A malformed terminal may follow a complete LEARNING2 reservation. Seal
+  // that producer once, outside EngineTransaction, without acknowledging the
+  // failed request; otherwise replacement's durable fence could never finish.
+  if (!g_learning_producers.empty()) LearningReply("", g_learning_barrier);
+  g_learning_producer_capture = false;
   FlushFileBuffers(pipe);
   DisconnectNamedPipe(pipe);
   CloseHandle(pipe);
-  // Mirrors the pre-multithreading behaviour: once the underlying NeLisp
-  // child has exited, the whole host stops (it has nothing left to relay
-  // to). Any client's worker thread may be the one to notice this first.
+  // Release this connection's sessions. Process death belongs to the
+  // replacement worker; disconnecting a client never stops the host.
   // Locked so this never races StopChild()'s handle teardown in wmain.
-  std::lock_guard<std::mutex> lock(g_engine_mutex);
+  EngineTransaction lock;
   if (g_active_input_client == client_id) g_active_input_client = 0;
   g_composing_sessions.erase("legacy:" + std::to_string(client_id));
   for (const std::string& session_id : client_sessions) {
@@ -1502,19 +3072,22 @@ void ServeClient(HANDLE pipe, uint64_t client_id) {
       Dispatch(g_child, "SESSION " + session_id + " CLOSE", &ignored);
     }
     g_session_owners.erase(owner);
+    g_input_session_pids.erase(session_id);
     g_composing_sessions.erase(session_id);
   }
   g_session_composing.store(!g_composing_sessions.empty(),
                             std::memory_order_release);
-  if (g_child.process == nullptr ||
-      WaitForSingleObject(g_child.process, 0) != WAIT_TIMEOUT) {
-    RequestStop();
-  }
+  // ReplacementLoop observes process death and recovers with back-off.
 }
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  InitializeLog();
+  struct StopLog {
+    ~StopLog() { LogEvent(std::string("host-stop reason=") + g_stop_reason.load()); }
+  } stop_log;
   if (argc != 2 && argc != 3) {
+    g_stop_reason.store("invalid-arguments");
     std::fwprintf(stderr,
                   L"usage: ddskk-engine-host ENGINE_EXE [REPOSITORY]\n");
     return 2;
@@ -1540,14 +3113,16 @@ int wmain(int argc, wchar_t** argv) {
   const std::wstring mutex_name = SingletonMutexName(g_pipe_name);
   HANDLE singleton_mutex = CreateMutexW(nullptr, TRUE, mutex_name.c_str());
   if (singleton_mutex == nullptr) {
-    // Extremely unlikely (e.g. object-manager exhaustion). Fail open --
-    // log and keep going -- rather than silently refuse to start the
-    // IME's only engine host over a guard that could not even be set up.
+    // Bundled private replacement fails closed. Preserve the unbundled host's
+    // existing failure behaviour until a separately approved live rollout.
+    const bool bundled = !policy_bundle::SelectedPath(L"DDSKK_HOST_BUNDLE_MANIFEST", L"HostPolicyBundleManifest").empty();
     std::fwprintf(stderr,
-                  L"ddskk-engine-host: CreateMutexW failed (%lu); continuing "
-                  L"without the singleton guard\n",
-                  static_cast<unsigned long>(GetLastError()));
+                  L"ddskk-engine-host: CreateMutexW failed (%lu); %ls\n",
+                  static_cast<unsigned long>(GetLastError()),
+                  bundled ? L"refusing bundled startup" : L"continuing without the singleton guard");
+    if (bundled) return 4;
   } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    g_stop_reason.store("singleton-already-owned");
     // Lost the race: another host already owns this pipe name's session.
     // Exit 0 on purpose: EnsureEngineHost()'s CreateProcessW callers (see
     // src/text_service.cpp) treat "a host is already running" as success,
@@ -1562,11 +3137,54 @@ int wmain(int argc, wchar_t** argv) {
   // on process exit either way, so leaking the handle here is fine.
 
   const std::wstring repository = argc == 3 ? argv[2] : L"";
-  if (!StartChild(argv[1], repository, &g_child)) {
+  // All children, including warming replacements, die if their host is
+  // killed. This also gives private crash tests deterministic tree cleanup.
+  g_child_job = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!g_child_job || !SetInformationJobObject(g_child_job,
+      JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+    g_stop_reason.store("child-job-setup-failed");
+    return 3;
+  }
+  g_executable = argv[1];
+  g_repository = repository;
+  native_adapter::shadow.Start(argv[1], repository, g_child_job);
+  struct PolicyLifetime {
+    ~PolicyLifetime() { native_adapter::shadow.Stop(); }
+  } policy_lifetime;
+  const std::wstring configured = ConfiguredEngineId();
+  const std::wstring initial_registry_engine = ConfiguredEngineId(false);
+  g_current_engine = NarrowEngineId(configured);
+  g_published_engine = g_current_engine;
+  ApplyEngineEnvFromRegistry();
+  if (!ddskk::LearningQueue::RecoverPending(LearningTarget()))
+    LogEvent("learning-pending-recovery-failed");
+  if (!ddskk::LearningQueue::RecoverOutbox(LearningTarget())) {
+    LogEvent("learning-outbox-recovery-failed");
+    return 1; // fail closed rather than discard acknowledged learning
+  }
+  g_learning_queue = std::make_unique<ddskk::LearningQueue>(LearningTarget(),
+              std::function<bool(const std::string&)>{}, LearningSchedule);
+  if (!StartChild(argv[1], repository, &g_child, configured)) {
+    g_stop_reason.store("initial-child-start-failed");
     StopChild(g_child);
     return 3;
   }
+  native_adapter::engine_epoch = g_child.epoch;
   InitializeStateMirror(g_pipe_name);
+  // Populate outside the keyboard path, including cold engine startup.
+  std::thread([] {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    std::string exported;
+    if ((g_current_engine == "ddskk" ||
+         (GenericInputTransport() && InputMethodSetting(L"InputMethod") == L"ddskk")) &&
+        Dispatch(g_child, "ROMAJI RULES 1", &exported) &&
+        exported.starts_with("RULES 1 ")) {
+      std::lock_guard<std::mutex> rules_lock(g_romaji_mutex);
+      g_romaji_rules = std::move(exported);
+    }
+  }).detach();
 
   if (!g_dictionary_server.config_loaded) {
     LoadDictionaryServerConfig(&g_dictionary_server.config);
@@ -1618,6 +3236,7 @@ int wmain(int argc, wchar_t** argv) {
   HANDLE pipe = CreatePipeInstance(true);
   if (pipe == INVALID_HANDLE_VALUE) {
     if (GetLastError() == ERROR_ACCESS_DENIED) {
+      g_stop_reason.store("pipe-already-owned");
       // Belt-and-braces for the same field incident as the mutex above:
       // this means a second process somehow raced past the mutex check
       // (the mutex already makes that effectively impossible, but the
@@ -1631,6 +3250,7 @@ int wmain(int argc, wchar_t** argv) {
       return 0;
     }
     StopChild(g_child);
+    g_stop_reason.store("initial-pipe-create-failed");
     return 4;
   }
   // Started once, detached, never joined -- same discipline as the
@@ -1638,6 +3258,11 @@ int wmain(int argc, wchar_t** argv) {
   // on shutdown this thread simply notices g_stopping within one 100 ms
   // poll tick and returns, and the process exiting reaps it regardless.
   std::thread(IdleGcLoop).detach();
+  std::thread replacement_worker(ReplacementLoop);
+  std::thread registry_worker(WatchEngineRegistry, initial_registry_engine);
+  g_server_cache.Start();
+  std::thread local_worker(LocalPublicationLoop);
+  std::thread spool_worker(LocalSpoolRecoveryLoop);
   // Accept loop: each iteration blocks in ConnectNamedPipe() on `pipe` (the
   // one spare, not-yet-connected instance), then immediately opens the next
   // spare instance before handing the newly connected one to its own
@@ -1652,10 +3277,21 @@ int wmain(int argc, wchar_t** argv) {
   // outside of a Dispatch() call, and Dispatch() calls always hold
   // g_engine_mutex, which StopChild() below also waits for.
   while (!g_stopping.load(std::memory_order_relaxed)) {
-    if (!ConnectNamedPipe(pipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
-      CloseHandle(pipe);
-      pipe = INVALID_HANDLE_VALUE;
-      break;
+    if (!ConnectNamedPipe(pipe, nullptr)) {
+      const DWORD error = GetLastError();
+      if (error != ERROR_PIPE_CONNECTED) {
+        LogEvent("pipe-accept-error code=" + std::to_string(error));
+        if (error == ERROR_NO_DATA || error == ERROR_PIPE_NOT_CONNECTED ||
+            error == ERROR_BROKEN_PIPE) {
+          // A client can open and vanish before this spare is accepted.
+          DisconnectNamedPipe(pipe);
+          continue;
+        }
+        CloseHandle(pipe);
+        pipe = INVALID_HANDLE_VALUE;
+        g_stop_reason.store("pipe-accept-failed");
+        break;
+      }
     }
     if (g_stopping.load(std::memory_order_relaxed)) {
       // Almost certainly RequestStop()'s own throwaway wakeup connection
@@ -1676,6 +3312,7 @@ int wmain(int argc, wchar_t** argv) {
         g_next_client_id.fetch_add(1, std::memory_order_relaxed);
     std::thread(ServeClient, connected_pipe, client_id).detach();
     if (pipe == INVALID_HANDLE_VALUE) {
+      g_stop_reason.store("spare-pipe-create-failed");
       // Out of resources for further instances: the client just accepted
       // above is still served (thread already started); just stop taking
       // new ones.
@@ -1683,15 +3320,25 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
   if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+  g_stopping.store(true);
+  // Wake long-poll clients before waiting for maintenance/child shutdown.
+  g_server_cache.CancelWaits();
+  replacement_worker.join();
+  registry_worker.join();
+  local_worker.join();
+  spool_worker.join();
   // Holding g_engine_mutex here waits for any worker thread currently
   // mid-transaction to finish first, so the child's pipes are never closed
   // out from under an in-flight read/write. A worker that acquires the
   // mutex afterward simply finds the now-closed handles and fails its
   // Dispatch() call, which it already treats as an ordinary disconnect.
   {
-    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    EngineTransaction lock;
     StopChild(g_child);
   }
+  if (g_learning_queue) g_learning_queue->Drain();
+  native_adapter::shadow.Stop();
+  g_server_cache.Stop();
   ShutdownDictionaryServer();
   return 0;
 }

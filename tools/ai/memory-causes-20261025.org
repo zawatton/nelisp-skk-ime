@@ -1,0 +1,117 @@
+#+TITLE: Why the installed NeLisp IME retains substantial memory
+#+DATE: 2026-10-25
+
+* Findings
+The main causes are fixed runtime allocations, loading the advice provider
+and DDSKK support code, and retaining partly occupied heap chunks. A large
+dictionary is not required to reproduce these costs. All probes used the
+installed 3f82929d3 executable, verified by SHA-256, with synthetic private
+dictionaries and isolated standard I/O. No live process was collected,
+trimmed, restarted or reconfigured.
+
+* Fixed allocations before SKK
+The minimal runtime had approximately 47 MiB resident and 232.5 MiB private
+commitment. Its three largest allocations explain 215.7 MiB of commitment:
+
+| Allocation | MiB committed | Attribution |
+|------------+---------------+-------------|
+| Symbol intern region | 64.000 | nl_intern_region_init calls VirtualAlloc with MEM_RESERVE and MEM_COMMIT |
+| Evaluator frame stack | 64.004 | nl_frame_stack_new allocates 67,108,992 bytes through nl_os_alloc_chunk |
+| Restored image and heap work budget | 87.688 | nl_cold_grow_chunk0 reserves and commits the calculated image startup domain |
+
+These are commitment figures, not resident-memory totals. The frame-stack
+allocation header reports capacity 1,048,576. The restored heap header points
+to the measured 64 MiB intern region. Computing the startup domain from the
+actual .cold header gives exactly 91,947,008 bytes, matching VirtualQueryEx:
+1,024 control bytes + image payload + relocation table + 64 MiB ordinary
+work budget + two 4 MiB read buffers + 1 MiB parse pool, rounded to 64 KiB.
+
+The Windows allocator uses allocation type 12,288 (reserve plus commit)
+for raw side allocations. Linux-oriented comments about pages being charged
+on use do not describe Windows commitment. This helps explain why a small
+policy process still pays approximately 235 MiB private commitment.
+
+Canonical source references: ../nelisp/scripts/nelisp-standalone-build.el,
+nl_intern_region_init near line 7067, nl_os_alloc_chunk near 7078,
+nl_cold_grow_chunk0 near 6985, cold domain sizing near 50191, and
+nl_frame_stack_new near 55677. Allocator-entry tracing verified callers in
+the installed executable rather than relying only on current source.
+
+* Loading costs and retained heap
+An uninstrumented engine load in a staged private process raised resident
+memory from approximately 57 MiB after policy definitions to 267 MiB after
+loading the engine. Explicit collection left approximately 267 MiB.
+The small synthetic dictionary contains one reading and two candidates.
+
+Provider-boundary instrumentation isolated the large advice-provider step:
+buffer support loaded at approximately 74.4 MiB; explicitly resolving the
+same advice-add autoload required by skk-nelisp-compat.el raised this to
+172.2 MiB. Loading the rest of that adapter then changed it only slightly.
+The autoload target is nelisp-nadvice-substrate. It supplies GNU class
+definitions and loads genuine gv, oclosure and nadvice support. Thus the
+original approximately 97 MiB adapter boundary is largely provider startup,
+not merely the size of the adapter source file.
+
+The allocator trace additionally records three 64 MiB heap growth requests
+from nl_alloc_bytes_uncheck while loading the engine. Windows can release
+completely empty eligible chunks. However, nl_os_discard_free_pages is a
+no-op on Windows, so free areas inside retained chunks are not individually
+returned through that hook. Collection frees Lisp objects for reuse without
+necessarily lowering process commitment or residence. This accounts for
+why a collection need not visibly reduce memory.
+
+Instrumented final resident sizes varied from approximately 203 to 259 MiB,
+while the simple staged loads were approximately 267 MiB. Checkpoint forms,
+load nesting and allocation layout affect collection and chunk reclamation.
+The provider deltas identify expensive boundaries; they are not additive,
+per-library retained-byte ownership measurements. No complete object or
+fragmentation census was obtained, and long-running leaks are not excluded.
+
+* Policy process and CorvusSKK comparison
+The unchanged policy server reached READY at approximately 55.9 MiB
+resident / 235.4 MiB private commitment. After 1,024 verified HP2 requests
+it used approximately 56.1 / 235.7 MiB. This narrow repeated-kind workload
+did not reproduce the live policy process's approximately 111 MiB resident
+usage; other kinds, lifetime and heap layout remain relevant. Its large
+fixed commitment is independently reproduced.
+
+CorvusSKK's native dictionary manager keeps line offsets for its general
+dictionary, performs binary search over those offsets, seeks the file and
+reads the selected lines. It does not need to turn the whole general
+dictionary into Lisp objects. Its manager also initializes Lua; describing
+it as having no scripting runtime would be incorrect. This comparison
+explains architectural opportunities, not a measured same-dictionary RAM
+ratio. No local CorvusSKK memory benchmark was performed.
+
+Primary source, pinned to commit 2de2d6ac5b5ab507de1e263e1287df622dacb874:
+- https://github.com/nathancorvussolis/corvusskk/blob/2de2d6ac5b5ab507de1e263e1287df622dacb874/imcrvmgr/SearchDictionary.cpp
+- https://github.com/nathancorvussolis/corvusskk/blob/2de2d6ac5b5ab507de1e263e1287df622dacb874/imcrvmgr/imcrvmgr.cpp
+
+* Improvement priorities
+1. Reserve large symbol/frame capacities while committing only safely used
+   pages; reduce eager commitment of cold-start work slack with allocation
+   and restoration correctness checks.
+2. Reduce advice-provider startup allocation and unnecessary eager loading,
+   preserving the genuine advice semantics needed by DDSKK.
+3. Measure and reduce heap fragmentation and return eligible free pages
+   while maintaining free-list, image and pointer correctness.
+4. Evaluate a smaller policy runtime image to avoid paying general-purpose
+   startup costs twice. Keep Anvil's separate runtime/version out of IME
+   memory claims.
+
+* Evidence and probe limits
+Evidence root: target/memory-causes-20261025/.
+- headers/receipt.json and headers/stages.stdout: simple staged measurements,
+  allocation headers, and actual collection results.
+- final/receipt.json: advice boundary measurements and genuine HP2 reply.
+- traffic/receipt.json: final private end-to-end run with 1,024 verified replies.
+- allocation-owners.log: completed allocator-entry trace and normal exit.
+- validation.json: header arithmetic and rejected corrupted receipt controls.
+
+The initial broad DLL allocation trace timed out because tracing all large
+Windows calls was expensive; narrower NeLisp allocator-entry tracing completed.
+A diagnostic HP2 reply oracle was corrected to preserve significant trailing
+spaces and expect the actual kind-1 decision. The final request/reply checks
+passed. These diagnostic failures were not classified as product regressions.
+The previously known CANCEL and first-STATUS failures remain in their own
+stall ledger. No memory optimization or production deployment is claimed.

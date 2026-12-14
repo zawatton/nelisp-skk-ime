@@ -1,0 +1,9 @@
+#+TITLE: Force lowercase l to SKK Latin during unconfirmed kana input
+
+* S1 Forced Latin command
+** S1.1 Reproduce old-path failure with a calibrated control
+evidence: target/force-latin-l-20261028/frontend-old.log sha256=1b7dd91b3be976d662f9867a6478a60b19887a288f846142da33b0b954620b6f
+** S1.2 Pass focused regressions and build reviewed native implementation
+evidence: target/force-latin-l-20261028/receipt.json sha256=ac6f18596bd918f8e8e4487dd65eacf703afbab2badc17f25b2cb5e8fc97be8d
+** S1.3 Verify live preedit/candidate cancellation and Latin typing
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/force-latin-l-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['preedit_latin'] and r['candidate_latin'] and r['latin_literal_l'] and r['user_confirmed'], 'Live forced Latin behavior remains unqualified'"

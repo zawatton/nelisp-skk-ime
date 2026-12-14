@@ -1,0 +1,11 @@
+#+TITLE: Capture bounded metadata for actual Emacs conversion delivery
+
+* S1 Metadata tracing qualification
+** S1.1 Calibrate privacy, process selection and expiry controls
+evidence: target/fukuyama-metadata-20261028/receipt.json sha256=7f9372f8c22c001067c90da8060104b82436e4eb50952f65b0e79effd3b379f4
+** S1.2 Pass focused native tracing tests without changing conversion behavior
+evidence: target/fukuyama-metadata-20261028/refresh-fix/receipt.json sha256=de864cef7c2270c4b7c62f294bfe3aff5f4dc8f4297192d67fae67d06a2f70c6
+** S1.3 Keep provider-window message identifiers unique
+cmd: python -c "import pathlib; lines=pathlib.Path('windows/src/text_service.cpp').read_text(encoding='utf-8').splitlines(); ids=[s.split('WM_APP + ')[1].strip() for s in lines if s.startswith('constexpr UINT ') and 'Message = WM_APP + ' in s]; assert len(ids)==len(set(ids)), 'Provider-window WM_APP collision'"
+** S1.4 Adopt the reviewed tracer and capture actual Emacs Space delivery
+evidence: target/fukuyama-metadata-20261028/ready-capture/boundary.json sha256=ce5510745c34a0b1fd6b3e3590ec22ceee4149e1bd262d455411ea808b400986

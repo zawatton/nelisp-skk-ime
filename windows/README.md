@@ -47,10 +47,18 @@ It starts the NeLisp relay hidden, waits up to 90 seconds for the engine pipe,
 prints the Notepad input sequence, and stops both host and child runtime when
 the test finishes.
 
-The initial input mode is ASCII. Press `Ctrl+J` to toggle DDSKK hiragana input;
-press it again to commit any active composition and return to ASCII. A Windows
+Press `Ctrl+J` to enter DDSKK hiragana input or commit an active composition
+and return to hiragana. Lowercase `l` selects ASCII input. A Windows
 input-method options entry is exposed through `ITfFnConfigure`; the initial
 dialog documents the active keys. Editable persisted options are not yet wired.
+
+With the generic Windows transport, the host also reconciles a local
+`Ctrl+J` mode change with the DDSKK worker before the next key. It enables
+the existing per-application `PublishState` option when absent; an explicit
+zero remains disabled. Only a fresh, revision-fenced, idle hiragana snapshot
+for the identified pipe client's sole known editing session can trigger
+the same-session DDSKK control. Ambiguous publications are discarded.
+This compatibility path requires no application DLL replacement.
 When DDSKK is the active input profile, an `ITfLangBarItemButton` named
 `DDSKK` is added with `TF_LBI_STYLE_SHOWNINTRAYONLY`, targeting the taskbar
 input-indicator area. Its left-click action opens the same settings/help dialog.
@@ -58,11 +66,21 @@ Windows may require reopening the target app or signing out once before showing
 a newly registered item. The Windows taskbar setting "Input Indicator" must be
 enabled; Windows 11 may still group the button inside its input flyout.
 
-The taskbar button now also selects the input engine. `DDSKK` runs the existing
-DDSKK/NeLisp path; `passthrough` is an experimental provider that returns all
-keys to the application. The IPC contract exposes `ENGINE LIST`,
-`ENGINE CURRENT`, and `ENGINE SET <id>` so additional engines can be added
-without changing TSF key/composition plumbing.
+The taskbar menu selects DDSKK, かな漢字変換 (lattice), or パススルー by
+writing the Engine setting. Open applications follow the change after their
+current composition ends. エンジン再起動 sends `ENGINE RELOAD`; the host
+warms a replacement child while the old engine continues serving requests.
+The IPC contract also exposes `ENGINE SWITCH <id>`, `ENGINE CURRENT`,
+`ENGINE LIST`, and the compatible `ENGINE SET <id>` selection command.
+
+For isolated verification, build into a private directory and pass explicit
+`-TsfHostExe`, `-EngineHostPath`, `-EngineExecutablePath`, and `-RepositoryPath`
+to `test-host/run-harness.ps1`. It creates a private pipe, registry key
+(`NATIVEIME_REGISTRY_KEY`) and user dictionary, then removes its key on exit.
+Harness scripts can use `ENGINE:lattice`, `KILLCHILD` and `KILLHOST` to
+exercise changes within one activation. `test-host/test-hot-swap.ps1` accepts
+the host/runtime paths and `-BuildDirectory` and verifies the host lifecycle
+with a persistent client connection.
 
 Windows can keep an in-process TSF DLL loaded in `ctfmon`, Explorer, or a text
 application after registration. If relinking reports `LNK1168`, build into a
@@ -91,6 +109,26 @@ continues to configure the development NeLisp runtime as a fallback.
 
 ## Engine session API
 
+The lattice runner (`framework/nelisp-ime-stdio.el`) replies with
+`STATE mode cursor composition-start hex-text hex-pending candidate-index hex-candidates`.
+Strings are six hex digits per Unicode scalar, `-` for empty, and candidates
+are comma separated. A converted composition may append one ninth field:
+`start:length,start:length,...;active`. Starts and lengths count code points
+in displayed text (including any settled prefix), and `active` is a zero-based
+segment index. For example `0:1,1:1;1` describes `僕達` with `達` active.
+The cursor is the active segment's displayed end; composition-start still
+marks the whole composition. Candidates and candidate-index belong only to
+the active segment. The Windows parser accepts eight-field replies and
+translates segment offsets to UTF-16 for TSF. The indicator can still read
+candidates from field 7. Registration's existing ninth hex-reading field
+keeps its original meaning.
+
+In candidate state, Space/previous cycle the active segment, Right/Left move
+focus (`SEGMENT-NEXT`/`SEGMENT-PREV`), and Shift+Right/Left move its reading
+boundary one kana (`SEGMENT-EXTEND`/`SEGMENT-SHRINK`). Enter commits exactly
+the displayed text. TSF marks the active segment as target converted and the
+other segments as converted.
+
 `skk-ime-session.el` wraps the existing DDSKK command path in an isolated hidden
 buffer. Native hosts use `skk-ime-session-create`, `skk-ime-session-feed-key`,
 `skk-ime-session-snapshot`, and `skk-ime-session-destroy`; no SKK conversion
@@ -107,5 +145,19 @@ Success prints `ddskk-nelisp-session-smoke-ok`.
 `ddskk-engine-host.exe NELISP_EXE REPOSITORY` is the Windows named-pipe relay.
 The host starts a persistent NeLisp REPL through inherited anonymous pipes,
 loads the DDSKK dispatcher, and serves `\\.\pipe\ddskk-ime-v1`. A manual E2E
-executable verifies a real `KEY` round trip. It is not registered in CTest yet
-because Windows process-tree cleanup still needs a deterministic control path.
+executable verifies a real `KEY` round trip, independent application sessions,
+conversion, child respawn and same-client recovery. Set the CMake cache variable
+`NELISP_EXECUTABLE` to the runtime path to register `ddskk-engine-e2e-test` in
+CTest. Cold readiness has a separate 90-second budget; warm transactions retain
+their ten-second budget. The test owns a kill-on-close job object, so assertion
+failures and CTest termination clean up its host and runtime children.
+
+The host appends lifecycle events to `%LOCALAPPDATA%\DDSKK\host.log`.
+`DDSKK_HOST_LOG` overrides the file path (its parent directory must exist).
+At 1 MiB, the host replaces `host.log.1` with the previous log and starts a
+new file. Events include child pid, engine, runner, exit code, uptime and
+expected-exit status, replacement requests/publication and host stop reason.
+Use a private `LOCALAPPDATA` or `DDSKK_HOST_LOG` for tests. Forced host termination
+cannot emit a final stop event; its last recorded lifecycle event remains useful.
+`DDSKK_HOST_DEBUG=1` adds per-request dispatch, mutex wait, CPU time, working set,
+page faults and dictionary relay timing to stderr.

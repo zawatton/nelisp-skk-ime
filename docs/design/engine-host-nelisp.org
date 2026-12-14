@@ -1,0 +1,926 @@
+#+TITLE: Moving the DDSKK engine host to NeLisp
+#+DATE: 2026-10-08
+#+STATUS: DESIGN ONLY; implementation and qualification pending
+
+* Decision and evidence boundary
+Recommend option C: a separate NeLisp host-policy process behind a native
+Windows adapter, continuing to supervise the existing engine as a separate
+child. Keep the public host executable entry point and protocols compatible.
+Move policy by responsibility, rather than replacing main.cpp in one step.
+The adapter initially retains the existing native publication and durable
+learning workers as well as transport and process ownership. This is a
+strangler architecture, not a claim that the first adapter will be tiny.
+
+Source baseline: main 96f1ecfdf25fc29b142df912f567f976c8155a4a. Source anchors
+below refer to this checkout. Runtime anchors refer to the read-only sibling
+../nelisp-ime; that tree and the specified runtime were not built or tested.
+Source availability is distinct from availability in the deployed image.
+No implementation, live deployment, registry update, or runtime experiment
+is part of EH1. All numeric acceptance budgets below are proposed unless
+explicitly identified as existing contracts or historical observations.
+
+build/NC1-report.org:180 records Debian stop-the-world GC evidence; its
+work-item table and ordered migration plan are the basis for this decision.
+Reported pauses around 0.5--2.3 seconds and raw AOT kernels around 5--30 us
+versus C around 0.3--6 us are not Windows measurements. Faster raw kernels
+do not remove allocation, rooting, IO, or GC from general Lisp policy.
+docs/design/local-first-conversion.org:1859 describes the durable provider
+outbox closure; :2100 describes the interpreter/metadata lock split.
+The historical provider plain SPACE <=40 ms target remains not met
+(:2095); this design does not relabel that path as local or accepted.
+
+* Responsibility inventory
+In this table H means windows/host/main.cpp. Other paths are repository
+relative. C = TSF core; E = Emacs integration; S = Sumi/settings/indicator;
+D = deployment/rollback and launchers; T = tests. Latency describes existing
+mechanisms, not an assertion of measured percentiles. Durability applies to
+acknowledged learning, not volatile composition/session state.
+
+| Responsibility and source anchor | Latency / ordering contract | Durability / failure contract | Dependents |
+|----------------------------------+-----------------------------+-------------------------------+------------|
+| Logging, rotation, QPC and child CPU/memory diagnostics, H:53, :69, :100, :304, :1538, :2629 | QPC measures phases; scheduling uses GetTickCount64; diagnostics must not become callback IO | Best effort log, not a learning journal | D,T |
+| Shared state and owner mirror, H:111, :122, :160 | Native writer mutex and versioned map; local owner must retain precedence; publish accepted state with input PID | Volatile named mappings; never recovery authority | C,E,S,T |
+| Pipe/env naming and per-pipe singleton, H:181, :206, :2700 | One public endpoint owner; loser exits success; first instance guards ownership | OS lifetime releases mutex; current mutex creation failure logs and continues, an explicit risk | C,E,S,D,T |
+| Engine choice, runner path and registry/environment bridge, H:210, :229, :278, :395 | Resolve selection and settings before child spawn; preserve env precedence and engine-specific entry | Configuration authority is registry/env, not heap snapshot | C,E,S,D,T |
+| Child stdio, UTF-8 command line/env, job and start/stop, H:291, :320, :334, :348, :361, :465, :2727 | Synchronous engine reader; waitable timer/2 ms polling; Job Object owns active and warming children | Kill-on-job-close prevents orphan engine; inherited handles must be bounded | D,C,E,T |
+| Dictionary config and source ordering, H:561, :608, :694, :718, :743, :800, :846 | Background built-in loading; built-in hits avoid TCP; preserve source/candidate order and annotations | Source files authoritative; failed/not-ready tier may fall through | C,E,S,T |
+| Dictionary preview and encoding, H:905, :925, :942, :1219, :1313 | PREVIEW uses immutable built-ins without interpreter lock; provider expressions stay opaque | Preview never mutates sessions or certifies provider expressions as local literals | S,C,E,T |
+| skkserv TCP connect/exchange and optional spawn, H:953, :970, :1041, :1087 | 150 ms connect per resolved address; 150 ms exchange, 64 KiB response bound; DNS not bounded by these timers | Socket failure is miss/retry; spawn command is configuration, never wire input | C,E,S,T |
+| SK1 cache/job generation, H:1124, :1264, :1286 | LOCAL SERVER Query wait=0 returns PENDING; provider miss waits <=200 ms; 256 entries; hit TTL 60 s, miss 2 s; stale config generations discarded | Cache ephemeral; source identity changes invalidate pending/completed jobs | C,E,T |
+| Interpreter transaction versus metadata ownership, H:1242, :1245, :1259 | One outstanding engine exchange; SERVER wait releases metadata, not interpreter ownership; no reply interleaving | Child failure disconnects transaction; no accidental retry of non-idempotent edits | C,E,T |
+| Protocol negotiation/framing/relay, H:1332, :1395, :1421, :1440, :1513 | WIRE UTF8 1 / LEARNING 2; STATE2 and LEARNING2 byte lengths; PHASE, SERVER, LOCAL-PUBLISH intermediates; <=64 exchanges | Old engine negotiation fallback retains legacy writer; malformed frames fail closed | C,E,D,T |
+| CONVERT-KEYS replay and keyless convert, H:1661 | Preserve existing preparation/replay semantics; do not advance candidate twice | State volatile; restart restores client state through existing session protocol | C,E,T |
+| Legacy input ownership, scoped sessions and client death, H:1743, :1751, :1844, :1875, :2535, :2648 | Suppress delayed RESET stealing another composition; track composing sessions and owner; close only owned sessions | Sessions not durable; persistent v2 lost/prepared state rules belong to engine | C,E,T |
+| Replacement, reload/switch, registry watch, H:1861, :1903, :2047 | Warm replacement outside active transaction; learning fence and generation recheck before swap; defer active composition; restart backoff 1--30 s | Replacement loads durable jisyo; failed warmup preserves old child; discard stale switch generation | C,E,S,D,T |
+| Idle engine GC and activity accounting, H:1729, :1829, :1851, :2106 | Pending requests/activity/composition inhibit idle GC; explicit GC still serializes engine | GC is not a readiness/ping guarantee; keep outside core callback | C,E,T |
+| Local enablement/source identity and LF5 publication, H:2211, :2244, :2332 | Metadata-only copy for v2, native mirror scan outside lock; 50 ms poll, 200 ms coalescing; legacy SNAPSHOT requires interpreter gate | Candidate revision and durable watermark separate; immutable base plus overlay; keep old mapping until new valid publication | C,E,T |
+| Local index format/security/publication/cleanup, windows/src/local_index.cpp:31, :47, :87, :187, :288, :329, :378, :387 | Bounded mapped views; publish current after index files; core retains base/overlay generation leases; cleanup off input path | Flush files, replace current with WRITE_THROUGH; enforce ACLs/validate mapping; do not remove leased generations | C,E,D,T |
+| LOCAL spool recovery/leases, H:2263, :2317 | Separate recovery thread; exclusive lease distinguishes dead producer from live owner; ACK wait cannot stall publication | Replay operation IDs idempotently; remove spool only after durable ACK; reject torn records | C,T |
+| FIFO learning mirror/checkpoint/stage recovery, windows/host/learning_queue.h:25, :45, :60, :100, :115, :121, :243, :292 | Reserve/seal producer; worker FIFO, overlay generation and fence; waits outside engine metadata lock; drain on stop | Flush staged/checkpoint data before replace; reflush recovered stages; durable metadata/cursor precedes retirement | C,E,T |
+| Provider durable outbox, windows/host/provider_outbox.h:16, :31, :58, :75, :105, :127, :157; H:1492, :1614 | STATE waits for small sealed producer append, not full checkpoint; local ACK still waits for worker barrier | Append+flush before STATE; ERR LOCAL STORAGE on failure; replay ordered IDs; durable cursor before truncation; torn append cannot be silently accepted | C,E,T |
+| Pipe server, host-local commands and reply barrier, H:2176, :2197, :2456, :2483, :2623 | Current server is blocking message-mode IO, one detached thread/client; cached rules/current/preview bypass interpreter; shutdown wake connection | Disconnect/session cleanup; pipe flush is transport behavior, not disk durability; never ACK failed storage | C,E,S,D,T |
+| Startup recovery/readiness and shutdown lifetime, H:2670, :2743, :2814, :2836, :2890 | Recover outbox before accepting requests; start background workers; join maintenance, stop child under transaction gate, drain learning | Outbox recovery failure refuses startup; squatting clients must not hold process exit hostage | C,E,S,D,T |
+
+Important external boundaries: windows/src/engine_client.cpp:53, :226 uses
+overlapped client IO with caller timeouts and cancellation. The server is
+not currently overlapped (H:2176). windows/src/local_conversion.cpp:214
+runs skkserv pipe polls on a worker (100 ms transfer waits), not the key
+callback. windows/src/text_service.cpp:2365 launches the configured host.
+engine/ddskk-engine.el:1228, :1302, :1395 owns v2 session dispatch, negotiation
+and learning emission; engine/skk-local-conversion.el:110, :131 owns save
+and idempotent LOCAL LEARN semantics. Preserve these ownership boundaries.
+windows/scripts/deploy-live.ps1:361, :465 and rollback-live.ps1:39 expect
+EngineHost/Repository selection and the host CLI. They were read, not run.
+
+* Architecture options and GC isolation
+| Option | Advantages | Costs and reason for disposition |
+|--------+------------+----------------------------------|
+| A: host logic inside existing engine | One managed heap/process; internal calls can avoid host-to-engine IPC | GC stops policy and engine together; engine replacement also replaces transport; storage/network failures share DDSKK state. Reject as first move. |
+| B: separate all-NeLisp host | Isolates engine from policy GC; simplest ownership in Lisp | Still needs qualified named-pipe/security/durability/job bindings; cached host commands and publication pause with host GC. Useful eventual target, not established today. |
+| C: separate NeLisp policy plus native adapter | Isolates both managed heaps; preserves proven external OS boundaries and unchanged clients; permits per-responsibility rollback | Extra IPC, two managed startup/heap costs, initially substantial adapter. Recommended until OS1 and VAL1 qualify replacements. |
+
+Topology (proposed): TSF core -> mapped base/overlay on local SPACE; TSF
+provider worker or Emacs -> native public pipe adapter -> NeLisp policy ->
+existing NeLisp DDSKK engine. Adapter owns both children in its Job Object.
+Policy selects sources, cache/restart decisions and publication intents;
+adapter owns handles, verified immutable bytes, stable generation/epoch
+numbers, journal IDs, flush/replace barriers, cached public replies and
+bounded queues. Initially the adapter also owns the SK1 worker and learning
+FIFO; moving those algorithms requires independent qualification.
+
+No native IO callback enters Lisp. Exchange copied, bounded messages with
+explicit request ID, child epoch and publication generation over a private
+channel. Never share moving Lisp pointers or Lisp-owned mutexes with native
+IO/publication workers. Retain one interpreter transaction at a time; a
+policy event loop is sufficient, and concurrent Lisp execution is unnecessary.
+Cap queue bytes and requests; isolate maintenance from relay scheduling.
+On policy pause, the adapter serves immutable cached replies and keeps old
+mapping generations. It does not synchronously consult policy for local
+conversion, publication of an already validated intent, durable append or
+timeout/cancel. Uncomputed policy results can be stale, not magically fresh.
+After timeout, drain/discard the matching reply or replace that channel;
+never let a late response satisfy a later request. Reconcile durable IDs
+before replay. Non-idempotent session editing is not blindly retried.
+
+The local guarantee is conditional on an already published valid dictionary
+and supported/certified local feature. SPACE, candidate navigation, local
+commit/cancel and reading edits use core state and mapped bytes. Learning
+enters the core's background durable spool. Mapping refresh/publication and
+network enrichment are background work. No host/engine lock, pipe wait, TCP,
+flush, GC or policy allocation may occur in the TSF key callback. If a mapping
+is absent or a feature needs DDSKK (registration, expressions, complex edits),
+the provider worker handles it asynchronously; this is a different latency
+class. Ordinary keys must continue while that worker waits. Preserve callback
+ownership and stale-result guards, rather than invoking a synchronous fallback.
+Emacs provider conversion can wait for its worker/service; it does not inherit
+the core's local guarantee merely because the host was rewritten.
+
+** Request budgets and failure semantics
+Budgets cover adapter receipt through reply, with queue wait included; measure
+cold/warm separately and publish sample count, p50/p99/max, not averages alone.
+These are stage acceptance targets, not edits to existing client deadlines.
+Inventory every actual caller timeout in S2 before wiring a new implementation.
+
+| Request/path class | Proposed target and deadline | Behavior during pause / durable boundary |
+|--------------------+------------------------------+-------------------------------------------|
+| Local core SPACE/navigation/cancel/edit | Existing local Space-to-candidate p50 <=30 ms; retain existing total callback watchdog <=20 ms | Zero synchronous host requests; pinned generation works throughout 3 s GC injection |
+| ENGINE CURRENT, ROMAJI RULES 1, PREVIEW, DIAG CHILD-PID | Warm adapter p99 <=10 ms, max <=50 ms on specified unloaded fixture | Serve cached/native state; not-ready rules retain existing ERR; preview need not wait for engine |
+| LOCAL SERVER | Cache reply/PENDING p99 <=10 ms, max <=50 ms | No TCP wait in request; worker retry retains 100 ms client transfer limit; never block local SPACE |
+| ENGINE SET/SWITCH/RELOAD, SHUTDOWN acknowledgement | p99 <=10 ms, max <=50 ms to accept, completion separate | Existing OK SWITCHING/RELOADING is intent, not readiness; shutdown durability drain is separately observed |
+| SESSION OPEN/CLOSE/RESET, HELLO/STATUS, WIRE, KEY/CONTROL, CONVERT/SYNC/FEED/REGISTER, PREPARE/SPACE v2 and legacy CONVERT-KEYS | Warm host overhead p99 <=10 ms above native reference; end-to-end distributions must meet each existing gate; overall worker deadline <=30 s or smaller caller limit | Serialized engine/policy can pause; callback never waits. Cancel/disconnect on expiry with existing client recovery; no invented success or automatic edit replay |
+| Provider SERVER relay | Preserve <=200 ms cache wait and <=64 intermediate exchanges | Metadata released while waiting; interpreter remains reserved; TCP/DNS on independent worker |
+| LOCAL LEARN / LOCAL ACK | Worker deadline <=30 s or smaller caller limit; never a callback budget | ACK only after existing checkpoint/barrier; timeout retains producer spool and idempotent ID |
+| Provider STATE carrying LEARNING2 | Producer append p99 <=10 ms on defined storage fixture, measure full STATE separately | Durable outbox append precedes STATE; failure returns ERR LOCAL STORAGE. No claim of durable checkpoint at STATE |
+| GC / legacy snapshot / maintenance requests | Worker-only <=30 s deadline; no key-path latency promise | Explicit GC may delay engine sessions; retain existing idle rules; adapter caches/publication stay independent |
+| Initial ready / replacement complete | Cold 45 s allowance plus warmup; proposed 60 s readiness deadline, then backoff | Keep old ready engine; cold time never charged to core local callback; no ready signal before replay/fence |
+| Overlay publication | p99 <=500 ms after a validated native intent, max <=1 s on fixed local fixture | Existing 200 ms coalescing/50 ms poll retained. Intent acquisition during GC may be delayed by pause; report both intent-to-publish and learn-to-publish |
+| Durable watermark publication | <=1 s after successful durable checkpoint on fixture | Never advance beyond durable storage; same learning revision can republish watermark |
+
+DNS resolution, slow disks, hostile clients and queue saturation are explicitly
+outside the unloaded percentile fixture but inside cancellation/recovery tests.
+Native supervision must enforce finite work deadlines despite Lisp pause. Under
+saturation use existing PENDING/miss/error semantics where defined; otherwise
+close a failed transport and let existing recovery handle it. Any new BUSY or
+capability reply requires explicit version negotiation, not a silent wire edit.
+
+* Windows runtime capability assessment and NC1 mapping
+These are source findings, not Windows execution receipts. The supplied engine
+runtime must be passed as Runtime/EngineExecutablePath or an environment
+variable, never embedded as an absolute repository path. Loading a helper in
+GNU Emacs is not proof that it is linked into the Windows NeLisp image.
+
+| Contract | Existing source in ../nelisp-ime | Still needs / initial adapter ownership | NC1 |
+|----------+---------------------------------+----------------------------------------+-----|
+| File IO and anonymous child pipes | lisp/nelisp-stdlib-os.el:1550, :1589, :1615, :2165 implement CreateFile/ReadFile/WriteFile/CreatePipe; scripts/nelisp-standalone-build.el:13286 discusses reader file IO | Qualify exact image, partial reads/writes, inheritance, UTF-16 paths, handle exhaustion; keep child stdio adapter | OS1,VAL1 |
+| Named-pipe server, overlapped cancel, security | OS layer has overlapped directory watches (:4778, :4824), not a found CreateNamedPipe server API; current host uses default security and blocking IO | Add typed message-mode accept/read/write/cancel, ERROR_MORE_DATA handling, first-instance guard, explicit security descriptor including intended low-IL clients; adapter retains public endpoint | OS1,CW2,VAL1 |
+| File mmap/view lifetime | OS layer :2071, :2104, :2140 uses CreateFileMapping/MapViewOfFile/unmap | Qualify offsets/alignment, bounds, read-only lifetime, leases, invalid files and Unicode; keep local_index builder/current swap/cleanup native | OS1,RW2,VAL1 |
+| Atomic replace and durable storage | Generic rename exists in runtime; lisp/nelisp-cc-bi-nl-write-file.el:135 explicitly says no fsync | No qualified fsync/FlushFileBuffers plus WRITE_THROUGH replace contract found in OS layer. Preserve flush, append rollback, stage reflush, cursor ordering and storage refusal in adapter; generic close/rename insufficient | OS1,VAL1 |
+| TCP client/state machine | OS layer :3224, :3239, :3284, :3638, :4127 implements Winsock/nonblock/socket/options/poll | Qualify fragmented SKK response, EUC/UTF8 conversion, timeout and cancellation including DNS; cache identity and bounded job state may move to Lisp later, blocking network remains native initially | OS1,VAL1 |
+| Spawn, wait, kill and restart | OS layer :1487 CreateProcess, :3032 wait, :3097 kill, :4629 pidfd-like handles | Job Object tree ownership, suspended-child assignment, inherited handles and warming replacement/fence semantics not established by generic spawn; adapter enforces cleanup/deadlines | OS1,RW4,VAL1 |
+| Threads/event loop | OS layer :1375 accepts native entry/parameter pointers for CreateThread; :1397 joins; :4200 polls sockets/synthetic process/event/timer/watch descriptors | Native thread handles do not prove concurrent Lisp/foreign-thread rooting. Poll excludes ordinary file/anonymous-pipe fds (EBADF). Use single Lisp event loop with adapter wake messages, not unqualified shared-heap worker threads | OS1,RW1,CW2,VAL1 |
+| Timers/watchers/config | OS layer :5609, :5645 waitable timerfd; :4778 directory watch | Qualify cancellation/clock domains and registry change watcher; keep registry/log/QPC/state mirror native first | OS1; OS2 only for future UI migration |
+| Deployment image/AOT | NC1 Debian raw kernels/COFF experiment, not qualified Windows host application | First use existing runtime VM/image. Closed Windows native graph and smaller relocatable policy image are later optimizations, not first-stage blockers or substitutes for OS tests | CW1,RW4,VAL1 |
+
+CW1 builds the offline Win64 application closure; CW2 qualifies typed adapter
+entries without unrooted pointers. RW1 matters only if embedding/reentrant
+foreign Lisp callbacks are introduced; avoid that in C. RW2 applies to future
+raw index kernels; mapped dictionary bytes must remain outside the Lisp heap.
+RW3 bounded managed GC is not a prerequisite for core isolation, but is a
+prerequisite for promising tighter managed service tails. RW4 reduces the two
+managed processes' startup/memory cost. OS1 is the migration's blocking work.
+OS2 concerns Sumi/Win32 hooks and COM and is deliberately not pulled into this
+host project. PK1 DLL admission/hot-unload is not solved by an out-of-process
+host; preserve native core/shim ABI and existing generation leases. VAL1
+qualifies real Windows latency, lifetime, Unicode and deployment artifacts.
+Retiring a native adapter component requires OS1/VAL1 evidence for that exact
+contract, not just fboundp, successful import, or a raw kernel benchmark.
+
+* Protocol and storage freeze
+Freeze public message-mode pipe semantics, CLI ENGINE_EXE [REPOSITORY], env and
+private-registry overrides, error tokens, UTF-8/codepoint conversion, STATE/STATE2,
+WIRE UTF8 1, WIRE LEARNING 2, LEARNING2 byte framing, LOCAL commands, scoped
+SESSION OPEN 2 / V2 / PREPARE / SPACE / LOST recovery, legacy negotiation and
+CONVERT-KEYS. Freeze local-index versions, capability refusal rules, base/overlay
+layout, current manifest, lease cleanup and producer spool/outbox/checkpoint/
+watermark formats. Unknown capabilities keep legacy behavior. An internal
+adapter-policy protocol gets its own version and size bounds; it must not leak
+onto the public pipe. Build a fixture manifest with bytes and hashes in S2.
+
+Preserve three distinct orders: durable producer intent before provider STATE;
+FIFO checkpoint plus durable operation metadata before LOCAL ACK/retirement;
+immutable index bytes before current manifest publication. A candidate revision
+may publish before the checkpoint, but its durable watermark must not. Do not
+confuse volatile session checkpoints with durable dictionary checkpoints.
+One storage writer/ID authority survives policy restart. Validate incoming
+intent content but choose paths only from trusted configured roots. Do not let
+wire input choose a temporary file, spawn command or privileged mapping name.
+
+* Migration and end-to-end acceptance
+Every stage below ends with a real end-to-end criterion. EH1 only completes
+the written specification checks; even S1's end-to-end baseline gate remains
+pending. Existing tests are reused without lowering thresholds. A later
+implementation lane must first reproduce any newly identified failing gate
+on its unchanged tree. Here no failing behavioral check was supplied.
+
+** S1: design and unchanged-native baseline
+Inventory caller deadlines/config/ACL consumers and pin source/runtime hashes.
+Run native baseline in private registry/pipe/data roots, with the exact supplied
+runtime parameter, cold wait 45 s and first lattice warmup
+=a i SPACE WAIT3000 ENTER=. Compare phase traces and counts to recorded source
+contracts. End-to-end: unchanged native host passes local TSF and Emacs inline
+matrix with durability recovery, and has a measured host request distribution.
+This baseline is not demonstrated by the design inventory alone.
+
+** S2: freeze interchangeable external contracts
+Capture byte fixtures and semantic oracles for every request class, old/new
+engine negotiation, malformed/truncated UTF-8 and partial transport. Audit
+caller total versus per-transfer deadlines and client cancel behavior. Add
+private pipe soak: 32 clients, 100,000 completed requests, fragmentation,
+squatting clients, abrupt disconnect, queue saturation and endpoint collision;
+zero cross-session replies, lost accepted durable IDs or leaked children.
+End-to-end: unchanged native binary runs the frozen corpus through both TSF
+and Emacs paths plus private SK1 and session-v2 tests. Adapter cannot advance
+until it passes the same corpus, not merely a new parser unit test.
+
+EH2 S2 implementation note (2026-10-08): the versioned contract and actual
+native/old-engine/disk goldens are in docs/contracts/. The replay and soak
+entry points are windows/test-host/run-engine-host-s2.ps1 (Contracts/Soak).
+The old-engine fixture uses framework/lattice, whose actual WIRE replies
+are ERR REQUEST. STATE2/LEARNING2 count Unicode scalars, not UTF8 bytes;
+the outbox length instead counts bytes. Existing decoder payload wait is
+90s, TSF interactive wait is 350ms, and operation waits are per IO, not
+whole-transaction deadlines. These facts supersede any reading of the S1
+proposed <=30s budget as an existing native caller deadline.
+
+Soak qualifies 100000 cached ENGINE CURRENT requests with 32 clients and
+20 controls; it does not establish a global queue bound or all engine-relay
+tails. No native production code changed. Registry/TSF/Emacs qualification
+and a core-produced spool golden remain in the coordinator lane. Commands,
+executed counts/tails, resource bounds and limitations are recorded in
+docs/contracts/CLAUDE-S2.org and EH2-validation.org. S3 cannot infer a full
+end-to-end S2 pass from pipe-only results.
+
+** S3: adapter and shadow NeLisp policy
+Factor native contracts without changing public behavior. Shadow policy consumes
+copied events and proposes cache/source/restart/publication decisions; native
+remains authoritative and the shadow cannot write a second learning journal.
+Fault inject policy crash, malformed intent, 3 s GC pauses and channel overflow.
+Measure native/managed private memory and warm/cold startup. End-to-end: adapter
+with shadow policy passes baseline TSF + Emacs + durability + soak while local
+keys continue during repeated policy pauses. Reject on callback wait or stale
+result adoption. Shadow parity is semantic, not identical wall-clock order.
+
+*** S3 implementation (EH3, 2026-10-08)
+The existing executable, arguments and public endpoint/protocol remain the
+native adapter. =windows/host/native_adapter_transport.h= factors its engine
+process handles and bounded stdio reader/writer out of main.cpp. Native IO,
+cached responses, local publication, durable files, learning FIFO/outbox, SK1,
+interpreter ownership and the kill-on-close Job Object remain native. No core,
+shim, settings or dictionary file is changed by this stage.
+
+=windows/host/native_adapter.h= adds a separate native supervision thread and
+value queue. =DDSKK_HOST_POLICY_SHADOW=1= enables it; absent/other values leave
+it disabled. The same runtime argument launches =engine/host-policy.el= with
+=--load= in the supplied repository. The child is started suspended, assigned
+to the adapter job, then resumed at below-normal priority. Its inherited
+handle list contains only private stdin/stdout (stderr shares stdout); public
+pipes, engine handles and storage handles are not policy IPC capabilities.
+Startup/exit/ready/comparison/timeout/drop diagnostics stay on native workers.
+
+HP1 is documented additively in =docs/contracts/policy-ipc-v1.json=. It has a
+4096-byte frame cap, 1024-byte copied context cap, 64 queued value objects and
+a 128 KiB queue byte cap, plus one outstanding request. Requests carry a
+monotonic request ID, policy epoch, actual engine child epoch and diagnostic
+publication generation. Active-child epoch changes at the native swap, not
+when a warming child starts; publication snapshots copy their epoch while
+holding native metadata ownership. All identifiers and kind must match the
+reply envelope. No Lisp pointers, evaluator input or shared Lisp locks cross
+this boundary. Queue contention/full/oversized context drops observations,
+never native requests or acknowledged operations.
+
+The ready deadline is 60 s, the reply deadline 200 ms. A timed-out request
+keeps sole ownership of its channel for a bounded 5 s late drain; its matching
+late reply is discarded. Bad version/envelope/type, child death or drain
+expiry retires the channel before another request. Policy launch failures
+back off from 1 s to 30 s; a ready child resets supervision backoff. Host
+shutdown interrupts polling and joins supervision, including early returns.
+Detached native clients retain a process-lifetime observation queue/mutex.
+
+The policy independently computes runner fallback, ordered source-tier choice,
+native replacement backoff, hit/miss TTL expiry and publication readiness
+from copied inputs. Engine/source identity strings are copied as bounded UTF-8
+hex context. Native cache admission/eviction, source reading, publication
+coalescing, durable barriers and engine transactions are retained; HP1's
+publication =c= field is the native window's due input, not a port of that
+window algorithm. Responses only produce match/mismatch diagnostics. They
+cannot answer public clients, publish mappings or emit learning. This is S3
+shadow observation, not S4 authority or full policy-algorithm migration.
+
+*** S3 qualification and coordinator commands
+=run-engine-host-s3.ps1= supplies Boundary, Isolation, Contracts and EndToEnd
+stages. Boundary builds a separate test control executable and tests queue
+caps/copies/contention, stale IDs/epochs/generations and malformed envelopes.
+It runs policy ERT and the exact Windows image's HP1 probe (split/batched
+frames, six decisions, five malformed inputs and a Lisp-side 3 s pause).
+The supplied image has =float-time= but lacks =sleep-for=; the private Lisp
+injection blocks only the policy event loop using its clock. That limitation
+was reproduced rather than inferred from GNU Emacs.
+
+Isolation suspends only a verified job-owned policy child for 3 s, forces a
+real source observation, checks 801 cached requests with unchanged unloaded
+p99 <=10 ms/max <=50 ms limits, and requires a real durable LOCAL LEARN overlay
+publication during the pause (<=1 s). It verifies late discard, kills policy,
+checks cached service and restart, and records host/engine/policy private
+bytes, handles, policy startup times and owned PIDs. The unchanged S2
+32-client/100000-request/20-control soak runs during a policy pause and kill.
+Every spawned child is job-owned and cleanup waits for observed child PIDs.
+The separately compiled synchronous control waits on the real policy channel
+inside ServeClient. The identical isolation gate must reject it with observed
+cached latency >50 ms and confirm no leftover child, not just exit nonzero.
+
+EndToEnd enables =DDSKK_HOST_POLICY_TEST_PAUSE_KIND=5= for repeated Lisp-side
+3 s pauses on publication observations. Injection requires diagnostics and a
+private =Software\NativeIME-test-= key. Existing local callback/watchdog,
+publication/learning, real SKK-JISYO.L stress and Emacs/inline tests retain
+their original thresholds. It removes that injection before the independent
+OS-suspension/kill gates. TSF/registry/real Emacs acceptance is a coordinator
+gate, not inferred from ERT or pipe-only results.
+
+Run from repository root, supplying runtime and real large dictionary paths
+as variables (never using live registry/pipe/data defaults):
+#+begin_src powershell
+$Runtime=$env:EH3_RUNTIME
+$LargeDictionary=$env:EH3_LARGE_DICTIONARY
+cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64
+cmake --build build/w --config Release
+pwsh -NoProfile -File windows/test-host/run-engine-host-s3.ps1 -Runtime $Runtime -BuildDir build/w -Stage Boundary
+pwsh -NoProfile -File windows/test-host/run-engine-host-s3.ps1 -Runtime $Runtime -BuildDir build/w -Stage Isolation
+pwsh -NoProfile -File windows/test-host/run-engine-host-s3.ps1 -Runtime $Runtime -BuildDir build/w -Stage Contracts
+$env:HOME=[Environment]::GetFolderPath('UserProfile'); pwsh -NoProfile -File windows/test-host/run-engine-host-s3.ps1 -Runtime $Runtime -BuildDir build/w -Stage EndToEnd -LargeDictionary $LargeDictionary
+#+end_src
+
+Boundary and Isolation are worker-verifiable; EndToEnd must run with private
+HKCU creation permitted. The initial fixture/hash discrepancy was repaired by
+the coordinator's byte-exact contracts merge. The subsequent checkout-dependent
+disk digest failure is addressed by the replay normalization described below.
+For individually collecting legacy replay:
+#+begin_src powershell
+foreach($shadow in @('0','1')) {
+  $env:DDSKK_HOST_POLICY_SHADOW=$shadow
+  pwsh -NoProfile -File windows/test-host/test-host-contracts.ps1 -Runtime $Runtime -BuildDir build/w -ColdLoadSleepSec 45 -Engine lattice -Fixture docs/contracts/native-legacy-v1.json
+}
+#+end_src
+
+Worker receipts are in =build/w/S3-validation.md= with commands, verbatim log
+tails, counts, changes and cleanup; coordinator evidence should retain whole
+stage logs and =policy.json=/=soak.json= resources, binary/runtime hashes,
+KEYLAT/ENGINE_RELEASE traces and actual callback distributions. Worker results:
+native host protocol 128 checks; direct local conversion 178 checks; ERT
+31 stateline +14 lattice +6 policy tests; HP1 malformed controls 5. Pipe-only
+session/learning/crash/outbox/SK1-provider checks passed with counts
+17/16/15/18/20. Full native replay matched 121 wire replies with shadow off
+and on before =AssertionError: disk fixture hash=; legacy replay passed 19
+replies in both modes. CTest's wrapper failed before all 10 bodies because
+private HKCU creation was denied, as did the TSF part of test-sk1-skkserv.
+These are historical worker failures from before the coordinator's merge and
+qualification; they do not describe the later Contracts normalization rerun.
+The additional =test-host-policy-disk.py --off-run $OffRun --on-run $OnRun=
+diagnostic compared all eight off/on disk files using unchanged S2 PID/generation
+normalizers and passed. At that point it did not replace the failing golden-hash
+gate; the later correction below preserves golden fixture integrity.
+
+*** S3 disk replay portability correction (EH3, 2026-10-08)
+The unchanged tree reproduced =AssertionError: disk mismatch: overlay= after
+121 native wire replies. After the existing PID/generation normalization, only
+index bytes 80--111 (configuration digest) and 112--143 (derived checksum)
+differed in base and overlay. Native Publish hashes decimal capabilities, raw
+RULES metadata, ordered absolute dictionary paths and binary dictionary content
+SHA256s. Reconstructing that input matched the actual digest; substituting the
+original EH2 checkout name reproduced the frozen digest exactly. This is a
+checkout namespace dependency, not a timestamp or learning-order race.
+
+=native-disk-inputs-v1.json= pins ordered repository-relative source names,
+raw source SHA256s and the original captured configuration digest. Replay
+validates each native checksum and the actual configuration digest against
+the absolute paths and pinned source contents before substituting a portable
+digest with relative source names. It verifies the frozen digest against its
+pinned capture provenance. Only that verified namespace identity and the
+existing PID/generation identities are normalized. Capabilities, rules,
+revision, candidate bytes, source order/content, watermark, outbox and journal
+remain byte-exact. The original disk fixture and its SHA256 are unchanged.
+This correction extends S2's originally PID/generation-only replay allowance
+for the verified absolute source namespace; it leaves the on-disk native
+configuration contract unchanged.
+Explicit future capture preserves existing LF/CRLF style instead of letting
+Windows text-mode writes rewrite contract line endings.
+
+=test-host-disk-normalization.py= checks two checkout roots and rejects forged
+configuration digests with valid checksums, changed source comments, source
+order/names and stable payload/metadata changes; it also checks capture EOLs.
+Offline integrity validates the new input plan and both frozen index digests.
+The source inventory refresh changes only the two edited replay-helper hashes.
+Qualification commands (runtime supplied by the caller):
+#+begin_src powershell
+python windows/test-host/test-host-disk-normalization.py
+python windows/test-host/verify-host-contracts.py
+foreach($attempt in 1..3) {
+  pwsh -NoProfile -File windows/test-host/run-engine-host-s3.ps1 -Runtime $Runtime -BuildDir build/w -Stage Contracts
+  if($LASTEXITCODE -ne 0) { throw "Contracts attempt $attempt failed" }
+}
+#+end_src
+EH3 ran seven normalization tests and offline integrity (140 responses,
+eight disk files, 238 source hashes), all passing. Three consecutive full
+Contracts stages passed four gates each: native 121 and legacy 19 replies in
+both shadow modes, totaling 840 wire replies and 48 disk-file comparisons.
+All 14 pre-existing contract files preserve EOLs; only the inventory's two
+helper hashes changed, with every golden fixture byte unchanged. Cleanup
+verified 32 owned PIDs across 13 runs, six actual shadow-policy launches and
+no leftovers. Receipts: =build/w/EH3-disk-normalization-validation.md= and
+=build/w/contracts-normalized-{1,2,3}.log=. This correction reran replay and
+offline checks; coordinator Boundary/Isolation/EndToEnd/CTest results remain
+separately attributed and were not rerun by this worker.
+
+** S4: incremental authoritative policy
+Switch one responsibility at a time: config/source policy, SK1 cache decisions,
+replacement scheduling, publication planning, then learning scheduling. Keep
+native IO, storage barriers, validation and publication commits authoritative;
+compare each with native reference, preserving source order and session state.
+Inject pause separately in policy and engine, and both together for 3 s;
+concurrently exercise local SPACE/edit/cancel, provider registration, Emacs
+inline, Sumi cached reads and learning bursts. Publication latency starts at
+validated intent and is reported also from original learn acceptance.
+End-to-end: all existing suites and new host gates pass with NeLisp policy
+selected, with no host wait on key callbacks and no loss of acknowledged
+learning through crash/restart. Failed policy reverts to native policy only
+after epoch/cursor reconciliation; never two writers or parallel engine relay.
+
+*** S4 implementation and switches (EH4, 2026-10-08)
+The five startup switches are independent and OFF when unset. Environment
+values take precedence over DWORDs in the selected NativeImeRegistryKey:
+
+| Environment | Registry DWORD | Numeric policy decisions |
+|-------------+----------------+--------------------------|
+| DDSKK_HOST_POLICY_SOURCES | HostPolicySOURCES | enabled file/server tier (2), file-first candidate union (10) |
+| DDSKK_HOST_POLICY_CACHE | HostPolicyCACHE | hit/miss duration (12), 256-entry admission/eviction eligibility (8) |
+| DDSKK_HOST_POLICY_RESTART | HostPolicyRESTART | 1--30 s backoff/reset (3), composition/deadline replacement eligibility (7) |
+| DDSKK_HOST_POLICY_PUBLICATION | HostPolicyPUBLICATION | changed/ready intent (9), base+overlay versus overlay payload (11) |
+| DDSKK_HOST_POLICY_LEARNING | HostPolicyLEARNING | ready FIFO head scheduling (6) |
+
+Only the literal environment value 1 or DWORD 1 enables a responsibility.
+Explicit environment 0 disables a registry-enabled responsibility. These
+settings are read at host startup; changing them requires private host restart.
+S3 DDSKK_HOST_POLICY_SHADOW remains independently available for comparisons.
+No live settings or personal dictionary are modified by these runners.
+
+host-policy.el computes pure numeric answers on a separate managed heap.
+HP1 preserves request ID, policy epoch, engine epoch, publication generation,
+and bounded framing. S4 sends a fixed 16-hex audit fingerprint of context,
+which the numeric algorithms never inspect; the adapter keeps the bounded
+source label. Fingerprint collisions cannot alter a semantic decision. Kinds 6--12 extend the private numeric vocabulary;
+there is no additional public protocol, engine exchange, or storage writer.
+The native worker validates the complete reply envelope and decision range.
+The adapter consumes a managed answer, including an answer differing from the
+native branch, when that responsibility is enabled. Authority is exercised
+by a production-queue unit control which injects a valid differing answer.
+
+Calling Decide never waits for policy: it tries the queue mutex, looks up an
+answer, schedules copied work and immediately returns. Decisions are memoized
+by kind, engine epoch and numeric semantic inputs; context is an audit label,
+and publication generation remains an IPC envelope guard. Policy algorithms
+have no context-dependent branches. c participates in replacement, publication
+intent and payload decisions; other kinds ignore it. The managed policy returns the hit/miss TTL duration; the adapter measures
+elapsed time and applies expiry. Cache capacity is represented by its
+admission region; the native ordered cache retains the completed victim scan. Each policy/engine epoch
+prewarms the small finite domains once. Duplicate queued authority observations
+are coalesced; the original 64-request/128 KiB queue bounds remain unchanged.
+Shadow-only diagnostic replies never occupy authoritative memo slots; a unit
+control floods 100 diagnostic answers and verifies the authority survives.
+Managed answer lifetime is 30 s; retirement, malformed replies or crash
+clear all answers. A timed-out request invalidates only its numeric signature;
+independently validated signatures remain usable during a managed pause. Late replies are drained and discarded, never reused.
+Cold, expired, contended, saturated and failed requests use their native
+fallback independently. The policy worker logs timeout/late-discard and
+policy-fallback native reason=unavailable-or-stale counts by kind, plus
+policy-authoritative counts. Callers only increment atomic counters; they
+perform no policy diagnostic file IO. Startup/GC can reduce fresh authority
+coverage without making a client or TSF callback wait for policy.
+
+The adapter retains process jobs, pipes, TCP/file IO, engine transaction
+serialization, source bytes, index validation and mmap publication, flush and
+replace barriers, durable IDs, outbox retirement, FIFO and shutdown drain.
+Source policy selects the file/server tiers and file-first union; individual
+file paths and their configured order remain copied configuration inputs.
+Policy can defer a ready FIFO head; it cannot acknowledge an unsealed producer,
+reorder the FIFO, bypass a learning fence, or skip the storage barrier. Closing
+the queue drains native work. Replacement readiness/generation/fence checks
+remain mandatory even if policy requests a swap. Publication policy selects
+a typed intent/payload; one existing native Publish call verifies and publishes
+it. No moving Lisp data enters native callbacks or mapped indices.
+
+*** S4 gates, negative controls and remaining qualification
+run-engine-host-s4.ps1 has three fail-fast stages; it restores its environment
+and retains separate command logs under the selected build directory:
+- Equivalence: authority/queue controls, exact-runtime IPC on the additive
+  host-policy-inputs-v2 numeric boundary corpus, policy ERT, byte-exact frozen
+  fixtures and EOL-normalized source integrity; S2 ddskk/legacy replay with
+  all switches OFF, each switch separately ON, and all ON (14 replay gates).
+- Recovery: 20 real learning/publication samples on behavior-jisyo.utf8,
+  measured intent-to-publication p99 <=500 ms/max <=1 s, learn-to-publication
+  distribution, and a real 1500 ms publication-stall negative control. Nine
+  durable boundary rendezvous points times three owned processes times
+  crash/pause yield 54 cases; nine simultaneous policy+engine pauses bring the total to 63. Existing staged-crash and provider-outbox gates
+  remain required. Callback behavior during adapter suspension belongs to
+  the TSF end-to-end gate, not to pipe availability assertions.
+- EndToEnd: the entire existing S3 end-to-end stage with every authority
+  switch ON and kind-9 Lisp pauses; eight concurrent clients perform 80
+  conversions and 80 acknowledged local learning operations; stateline and
+  lattice ERT run separately. As authorized on 2026-10-09,
+  test-lattice-behavior is excluded from S4 acceptance as known-red: Claude's
+  main/native switches-OFF control failed 2/2 (provider control >20 ms and
+  warm first candidate >150 ms). This is coordinator-reported evidence;
+  EH4 cannot repeat the TSF control because private HKCU creation is denied.
+  The standalone gate and its thresholds remain intact. The private
+  TSF callback IO probe hooks the IME modules' pipe and wait imports and
+  counts only OnTestKeyDown/OnKeyDown/OnKeyUp on the calling thread, excluding
+  worker IO and message pumps. It requires actual import coverage, zero
+  pipe IO/nonzero-time waits on warmed local keys and a real 1 ms blocking-wait
+  negative control. Its coverage is the named-pipe/wait APIs used by EngineClient,
+  not an assertion about arbitrary uninstrumented APIs. Existing 20 ms callback watchdogs and local
+  SPACE thresholds remain unchanged. The real large dictionary is required.
+
+policy_fault.h enables rendezvous only for diagnostics=1, an explicitly
+private NativeIME-test key, selected point and marker root. Points are
+outbox-before/outbox-flushed, stage-before/stage-flushed,
+checkpoint-replaced, cursor-flushed/cursor-replaced, ack-before/ack-written.
+The marker is bounded to 10 s; the test manipulates only verified processes
+in its own Job Object. The matrix records client-received ACK/STATE, restarts
+on the same private data, checks recovered provider rows/watermarks and local
+IDs, and checks idempotent local retry. It never retries provider COMMIT.
+Both lost and reversed acknowledged-ID controls must fail; corrupted expected
+policy output must fail the same IPC equivalence check. Existing malformed
+framing, index corruption, stage/outbox/storage-refusal controls remain in use.
+
+Recovery3 stopped at cursor-flushed/policy/crash after 35 passing cases.
+Its failed private directory contains neither outbox nor cursor evidence;
+the engine and policy startup log has a 68-minute gap. The unchanged isolated
+case recovered provider ID 1 with zero acknowledged-ID loss. The previous
+10-second marker deadline also included OPEN/PREPARE/first SPACE, although
+policy readiness does not establish engine readiness. The harness now waits
+up to 60 seconds for preparation separately, then retains the 10-second
+rendezvous deadline. Preparation does not commit or retry learning. Failure
+records include the exact request phase, replies, errors and artifact path.
+Synthetic percentile/ID negative controls print CONTROL expected rejection;
+real positive gate failures continue to print FAIL. Publication bounds stay
+p99 <=500 ms and max <=1000 ms.
+
+Recovery4 fails at ack-before/policy/crash. Its sealed checkpoint contains
+the accepted origin's operation 1 exactly once, revision 1, and the expected
+candidate. The old failure omitted both replay responses, so it cannot prove
+renumbering or identify a non-ACK/storage response. The unchanged isolated
+case passes. The check retains exact replay equality and now also requires
+the replay ACK to equal the original accepted ACK; success/failure evidence
+includes both replies and a distinct ID replay phase. No production replay
+change or full-matrix acceptance is claimed without a reproduced mismatch.
+
+Serial gates now launch each command suspended into an anonymous kill-on-close
+job before resuming it. Ownership follows descendants, including DLL-spawned
+replacement hosts after KILLHOST, and never uses global process-name changes
+to infer ownership. Strict gates reject surviving owned IME processes after
+command teardown and close that same job before returning. Local fallback
+closes each harness case's job, covering replacement hosts absent from the
+original host's child snapshot. Other sessions' live IME/MCP processes are
+outside these jobs. Real ownership controls cover exclusion, orphan cleanup,
+leak rejection, command exit codes and stdout/stderr preservation.
+
+The inline cancellation diagnosis remains open: Claude's same-build native
+OFF control passes, and Claude reports main passes. This supersedes the
+earlier worker attribution to an independent core issue. The serial
+test-host-policy-inline-control.ps1 selects each responsibility independently,
+with OFF/ALL/SHADOW controls and optional kind-9 pause injection. All eight
+worker attempts are blocked by private HKCU creation, so no switch is yet
+identified as causal. The targeted inline check requires both keyboard-quit
+steps to preserve the document and rejects a provider COMMIT in either step.
+Actual consumed policy/native differences have a separate diagnostic counter
+written by the policy worker; reply equivalence alone does not detect a memo
+alias. No causal production fix or inline acceptance is claimed yet.
+
+Claude's subsequent serial bisect (inline-policy-control-2d9ac71c5f8148689ed71c896d298b3b)
+passes OFF, every individual S4 switch and ALL (consumed answers differ from
+native zero times); only SHADOW fails. The failed trace selects
+provider-accept-and-queue before the host receives V2 CONTROL COMMIT; all
+shadow comparisons match and no replacement occurs. The captured key
+translates to U+0007 while routing treats it as an ordinary key. This locates
+the observed divergence before host transport; it does not establish why
+the modifier state differs or make a shadow scheduling workaround a fix.
+The private TSF harness now logs modifier state around each callback without
+repairing it. The serial helper's RepeatCount preserves separate artifacts.
+Three worker repeats remain blocked at private HKCU creation. Correcting the
+core control-routing/snapshot code would exceed EH4's windows/host scope;
+no such change or production shadow fix is claimed.
+
+Claude's subsequent SHADOW 3/3 and OFF 3/3 repetition passes supersede that
+single failure: it was a flake, with no production shadow fix required.
+
+The unchanged-tree source verifier passed 140 responses/8 disk files/239
+sources. An in-memory alternate-EOL reproduction then failed all 239 raw source
+hashes. Source inventory v2 hashes CRLF normalized to LF for text sources;
+verification checks both EOL forms and rejects source corruption. Existing
+source-inventory-v1 and every frozen fixture stay byte-exact and unedited.
+The generator now emits the additive v2 inventory. It does not normalize
+response bytes, disk bytes or fixture hashes.
+
+Worker execution is distinct from full acceptance: CTest reached zero of ten
+bodies because private HKCU creation was denied. Claude must run registry/TSF
+checks and retain full evidence before marking S4 accepted. Exact commands,
+verbatim worker tails, failures and cleanup are in docs/contracts/CLAUDE-S4.org.
+The S4 ledger uses executable stage commands; no unrun evidence is hashed.
+
+EH4 follow-up after the RG1/main merge: matrix cases run strictly serially
+(MatrixWorkers=1); each gate verifies no new IME process remains before the
+next stack. Recovery cleanup holds verified Job Object process identities
+through shutdown, ignoring stale/reused PIDs, and job closure is idempotent.
+Positive publication timing clears inherited private stall injection; the
+1500 ms negative sample is labelled as an expected rejection in stage output.
+Publication is also an independently runnable partial stage, retaining the
+original timing bounds. The sequential lattice OFF/ON control runs the same
+existing 150 ms TSF assertion twice. ContinueOnFailure allows diagnostic
+execution of later EndToEnd gates while retaining every failure and a failing
+final exit; it cannot qualify S4 or turn a blocked/missing-input gate green.
+
+*** S4 SK1 extra equivalence and guarded UTF-8 evidence
+The EndToEnd SK1 extra/THIRD failure on be7296d was an evidence-encoding
+failure: the saved raw TSF trace contains FIRST 仮名, SECOND 哉, THIRD
+serverExtra and the expected learned candidate; all policy comparisons match.
+The guarded no-console pwsh defaulted to code page 932 and misdecoded nested
+UTF-8 Windows PowerShell output in the aggregate log. The job launcher now
+initializes UTF-8 before invoking PowerShell scripts, retaining literal
+arguments, switches and exit status. Ownership checks include the exact
+Japanese THIRD marker across that nested shell boundary.
+The additive host-policy-sk1-extra-v1 fixture freezes five conversion/learning
+checkpoints and eleven source/order/cache admission and TTL inputs. S4.1 runs
+both its policy IPC replay and the existing extra TSF case with every switch
+ON; existing assertions and local SPACE thresholds remain in force. No host
+policy decision or server merge behavior was changed. Worker policy IPC and
+offline trace checks pass; private HKCU blocks the live rerun. Commands and
+verbatim evidence are in docs/contracts/CLAUDE-S4-SK1.org.
+
+** S5: private deploy, rollback and hot swap
+Package adapter, policy runtime/image, engine and repository as one versioned
+snapshot; preserve host CLI and EngineHost launcher contract. Prewarm new policy
+privately, reject ABI/internal-protocol/image mismatches, and retain old bundle.
+Whole-host replacement is a brief public-pipe disconnect/reconnect, not two
+simultaneous endpoint owners. Drain/fence accepted writes, release old singleton
+and endpoint, acquire new endpoint, replay journals, publish ready; clients use
+existing lost-session and durable-ID recovery. A killed old host instead relies
+on durable replay. No claim of transferring a live composition across hosts
+without proof. Child hot swap retains existing warmup/composition/fence guards.
+End-to-end: in private roots, swap old -> new -> old during composition, local
+learning, provider outbox append and blocked worker; recover exact dictionary
+order and IDs, continue TSF/Emacs input, retain leased mappings, reap every owned
+process. Live rollout requires a separate coordinator-authorized round.
+
+*** S5 worker implementation and private execution boundary
+windows/scripts/private-host-bundle.ps1 is a separate private-only entry point.
+Pack creates a new versioned directory containing the host, repository engine,
+framework/lattice and DDSKK vendor sources, plus a copied NeLisp substrate next
+to the repository (the existing runner loads ../nelisp/src/nelisp-buffer.el).
+SubstrateSource can be supplied explicitly; no sibling checkout is modified.
+The runtime remains an explicit parameter and its SHA256 pins the exact image.
+bundle.manifest pins host/policy/runtime bytes, engine-host-v1 and HP1. The
+additive specification is docs/contracts/private-host-bundle-v1.json. The public
+host CLI is unchanged. A supplied incompatible manifest disables shadow and all
+five authoritative switches before policy launch, logs
+policy-fallback native reason=incompatible-bundle-image-or-protocol and uses
+native policy. A mismatched actual READY banner also logs protocol fallback.
+With no manifest, existing S1--S4 switch selection remains unchanged.
+
+Deploy, Rollback and Recover are foreground scoped test deployments. Explicit
+Software\\NativeIME-test-* registry names, EH5-* pipe names and bundle/state
+directories under this checkout's build directory are required. No registry pointers,
+registrations, live settings or live deployment scripts are written or invoked.
+The coordinator supplies private TSF settings. -DryRun prints the operation
+without writing state or starting any process. LifetimeSec bounds a foreground
+deployment; Cycle performs native -> five-switches-ON -> native and stops.
+Every host is assigned suspended to an owned kill-on-close job. Private owner
+PID verification prevents mistaking a collision loser for readiness. A failed
+singleton creation refuses bundled startup rather than creating a second owner;
+the unbundled host's existing failure behaviour is preserved.
+
+PRIVATE HANDOVER 1 is available only on manifest-selected private endpoints.
+The native interpreter gate checks provider composition plus local core mirror
+composition (writer contention conservatively defers). It freezes new engine
+editing, captures the learning fence, waits up to 30 s outside the interpreter
+gate, and checks the sequence again. Composition or failed/changed storage
+returns DEFER and preserves the old host. Successful handover replies
+OK HANDOVER RECONNECT, then drains/stops the old host. The deployment waits for
+process exit and owned managed children before starting the next stack. New
+hosts recover native checkpoints/outboxes/cursors and clients open fresh
+sessions; process-local engine/policy epochs are not treated as durable IDs.
+An engine restart explicitly tests ERR SESSION LOST followed by OPEN 2.
+
+The state-directory lease is an exclusive Windows file handle, not a stale PID
+lock. deployment.json is fsynced and replaced with WRITE_THROUGH: prepared and
+released select old on recovery; committed selects new. Rollback commits the
+inverse selection. Before handover, during warm-up cancellation, after release,
+after prewarm and after commit are serial real process-interruption test points.
+Prewarm uses a fresh private endpoint after old-host drain, then releases it
+before public endpoint acquisition. This explicit disconnect is required by the
+one-stack machine-load rule; it does not claim simultaneous blue/green stacks
+or transparent host session transfer. Old bundles, user data and generation
+files are never deleted by the deployment script. Core generation leases remain
+the native mechanism; the pipe cycle retains an actual mmap across both swaps.
+
+windows/test-host/test-private-host-bundle.ps1 has Artifacts, Compatibility,
+Lifecycle, Recovery and EndToEnd stages. Lifecycle checks 30 independently
+acknowledged producer IDs, learning bursts in prepared swaps, original ACK
+replies, exact candidate row order, composition deferral, retained mapping bytes
+and real engine/host kills. Recovery checks exact durable learning rows at all
+five boundaries. EndToEnd adds same-TSF-text-store swaps and a real Emacs inline
+listener, plus the unchanged scoped deployment/rollback and core swap gates.
+No pipe-only pass certifies real TSF input. CTest and the same-client test are
+private-HKCU-blocked in this worker. Exact commands, receipts and outstanding
+coordinator gates are in docs/contracts/CLAUDE-S5.org. S5 ledger command lines
+remain executable checks; Claude must record the complete evidence and hashes.
+
+For a later live rollout, first qualify the full private EndToEnd and Recovery
+stages, preserve the versioned artifacts and retained old bundle, then obtain
+separate user approval for live launcher/registry integration. That later
+implementation must coordinate clients, select the compatible manifest and
+runtime, fence/drain the old owner, reconnect sessions and retain rollback data.
+The private script deliberately refuses live names and must not be repurposed
+by weakening those guards. deploy-live.ps1 behaviour is unchanged here.
+
+** S6: qualify and optionally shrink native adapter
+Replace one OS1 component only after exact Windows image testing; CW1/RW4 may
+reduce policy cost. A stage can finish with justified retained native contracts:
+full Lisp replacement is not a mandatory success condition. Record ownership
+and byte/latency/durability equivalence for each retained or retired component.
+End-to-end: production-shaped private multi-app run using SKK-JISYO.L, adversarial
+GC/network/storage/client lifecycle, cold restart and bundle rollback passes
+VAL1 with bounded service tails, zero callback host waits, acknowledged-ID loss
+or owned-process leaks. Future live proof is separate, not inferred here.
+
+*** S6 decision: retained native OS1 boundaries (2026-10-10)
+Decision: retain all seven native OS1 components. No Lisp replacement,
+shim/ABI change or live setting change is required for S6.1. Policy switches
+remain OFF by default. Qualification now runs OS1 probes independently of
+the failing S6.2 policy resource budget; it cannot declare PASS unless every
+component in the following table has successful receipts for every named gate.
+Parameter audits record planned coverage with executed=false, never qualification.
+
+Runtime identity: SHA256
+=3fb43697a8bf01e10bc993c468365489ef98a30d5acbe05206f9e9faefdde3db=.
+Policy identity: SHA256
+=5e755b118b7eb5b01ee5ee4bec8a65e231acc1f318d54cbc9979202fb2e81d21=.
+All commands take Runtime as a parameter and leave that image read-only.
+Gates execute serially under the existing ownership guard; receipts record
+commands, exit codes, hashes, logs, dictionary encoding and component coverage.
+
+| OS1 component | Decision / owner | Qualification gates | Evidence and retained scope |
+|---------------+------------------+---------------------+-----------------------------|
+| Named pipe security/cancel | Retain native public endpoint | os1-pipe, test-private-pipe-soak | Private ACL denial returns ERROR_ACCESS_DENIED, restores the original DACL and reconnects. Pending overlapped client read cancels/drains ERROR_OPERATION_ABORTED and the next reply is exact. Claude previously reported pipe PASS. Soak measures 32 clients / 100000 exact replies plus lifecycle controls. This qualifies the retained ACL/client-cancel boundary, not a new low-IL policy or replacement server. |
+| mmap leases | Retain native index/view owner | os1-dictionary, test-local-cleanup | Content/encoding validator selects the qualified UTF-8 L, then the native publication probe checks actual current manifests and rejects invalid UTF-8. Cleanup exercises held live-client state, dead-client replay, idempotent durable ACK and obsolete/orphan cleanup. No Lisp mmap replacement. |
+| Flush/replace | Retain native durable writer | test-engine-learning-crash-v2, test-engine-provider-outbox-v2, test-local-cleanup | Existing checkpoint/cursor/ACK crash-restart and provider-outbox cases preserve received/acknowledged IDs, refusal/retry behavior and durable spool cleanup. No generic rename/close substitution or relaxed durability gate. |
+| TCP/DNS | Retain native network worker | os1-dns, test-sk1-skkserv, test-sk1-provider-relay | DNS uses overlapped GetAddrInfoExW, existing deadline/shutdown checks, GetAddrInfoExCancel and completion drain. Real DNS blackhole probe proves deadline and shutdown cancellation plus a subsequent exact reply; Claude previously reported DNS cancellation PASS. Existing gates retain fragmented-response, encoding and provider-relay assertions. |
+| Process jobs | Retain native suspended-child job owner | test-private-pipe-soak, test-engine-learning-crash-v2, test-engine-provider-outbox-v2 | Suspended assignment, restart/fencing and actual owned-process cleanup are exercised by existing lifecycle gates and their kill-on-close command guards. No generic spawn/kill replacement. |
+| Event loop | Retain native callback/cache/publication owner | test-host-policy-callbacks, test-private-pipe-soak, test-local-cleanup | Real private TSF local callbacks check covered transfer/wait imports, zero pipe IO/blocking waits, settled local learning and the unchanged 20 ms watchdog. Native soak measures request tails and cleanup/replay exercises asynchronous lifecycle work. No shared managed-heap worker replacement. |
+| Unicode | Retain native Windows conversion/framing boundary | os1-unicode, os1-dictionary, test-sk1-skkserv, test-sk1-provider-relay | Separate exact-image byte probe checks kana, supplementary U+1F600 and combining U+0301 encode/decode and exact UTF-8 stdout bytes. UTF-8 L publication and existing EUC/UTF8 network gates cover retained boundaries. The byte probe never loads host-policy.el or measures policy IPC. |
+
+S6.1 final aggregate execution is delegated to Claude; this worker only audits
+wiring/parameters. Prior worker HKCU failures are not native test failures:
+Claude subsequently reported default-build CTest 10/10 PASS, private pipe
+PASS and DNS cancellation PASS. The former unconditional OS1 INCOMPLETE throw
+is removed because these probes are available. A missing mapping or failed
+mapped gate still prevents aggregate Qualification PASS. ACL/client-overlapped
+qualification does not assert unmeasured low-IL or new server-cancel semantics.
+
+S6.2 remains a failing check, blocked on runtime GC/allocation work (Debian
+runtime/native compiler lane), not on OS1 runner wiring. See
+[[file:../contracts/S6-runtime-ipc-latency.org][exact-image execution/allocation findings]].
+The current source allocates 673820.128 bytes and 24134.771 allocator calls
+per request on average; 1000 requests trigger 11 collections. CLI .nelc is
+slower (one reply 5981.605 ms / 407 MB); .neln retains source-body dispatch
+and identical 1000-request allocation totals. No resident Windows compiled
+policy fast path was demonstrated. Retain source policy and default OFF.
+
+The last three-launch Resources run (300 replies) failed unchanged ceilings:
+IPC p99 82.619 / 82.690 / 80.021 ms, max 104.786 / 106.664 / 91.106 ms;
+startup 1884.830 / 1945.584 / 1983.143 ms; private bytes about 153.5 MB.
+Budgets remain startup <= 60000 ms, private <= 512 MiB, IPC p99 <= 10 ms
+and max <= 50 ms. =host-windows-s6.py= stays in Resources only; it is neither
+removed nor weakened. Existing adapter/callback/durability gates remain distinct.
+No CW1/RW4 alternative image is qualified by source or manifest presence.
+
+S1.5 has a dedicated native baseline command. It reuses private TSF local,
+UTF-8 L state stress/edit recovery, real Emacs inline, crash/outbox recovery,
+cleanup, native pipe-tail and callback gates directly, with every S4 policy
+switch and shadow OFF and -MatrixWorkers 1. S3/S4 aggregates are deliberately
+not used for this baseline because they force policy ON. Default production
+binaries are built by the coordinator without control-build or policy options.
+The gate thresholds, fixture variants and recovery assertions are unchanged.
+
+S6.3 remains separate: Claude reported the serial S5 cycle (15 gates) and S4
+EndToEnd pressure set (7 gates, UTF-8 L) PASS. Serial pressure alone does not
+prove simultaneous GC/network/storage pressure across the multi-client bundle
+cycle. Production now requires =test-concurrent-pressure= after those serial
+gates; its observed collection/fault intervals must overlap in every lifecycle
+phase. =-ConcurrentPressureOnly= reuses Claude's retained serial evidence and
+reports only the concurrent gate result, never a new aggregate Production PASS.
+The worker ran stack-free controls/audits only; actual S6.3 acceptance remains
+unexecuted here. Design and receipt requirements are in
+[[file:../contracts/S6-concurrent-pressure.org][S6-concurrent-pressure.org]]. No live acceptance or aggregate S6 completion
+is inferred from S6.1 success.
+
+Exact serial build, S1.5, Qualification and Resources commands, expected
+known-red handling and receipt requirements are in
+[[file:../contracts/CLAUDE-S6-final.org][CLAUDE-S6-final.org]]. Every private runner validates the L dictionary by
+content and detected encoding, accepts the existing UTF-8 copy, and records
+the selected bytes. Runtime, dictionaries and build paths are caller parameters.
+
+** Existing gate matrix and reproduction recipes (not executed in EH1)
+Future lanes may write artifacts only under their authorized build directory.
+Set private NATIVEIME_REGISTRY_KEY, DDSKK_PIPE_NAME, LOCALAPPDATA,
+DDSKK_USER_JISYO and local-index root; retain DDSKK_HARNESS_DIAGNOSTICS=1.
+Inspect each script's parameters and cleanup before running: some helpers have
+live defaults. Never invoke deploy-live, rollback-live, register or install
+scripts in worker qualification. Use scoped private deployment test helpers.
+
+#+begin_src powershell
+cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64
+cmake --build build/w --config Release
+ctest --test-dir build/w -C Release
+pwsh -NoProfile -File windows/test-host/test-engine-session-v2.ps1 -Runtime $Runtime -BuildDir build/w -ColdLoadSleepSec 45
+pwsh -NoProfile -File windows/test-host/test-sk1-skkserv.ps1 -Runtime $Runtime -BuildDir build/w -ColdLoadSleepSec 45
+pwsh -NoProfile -File windows/test-host/test-engine-learning-crash-v2.ps1 -Runtime $Runtime -BuildDir build/w -ColdLoadSleepSec 45
+$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L framework/src -L engines/lattice/src -l framework/test/nelisp-ime-stateline-test.el -l framework/test/nelisp-ime-stateline-conformance-test.el -f ert-run-tests-batch-and-exit
+$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L framework/src -L engines/lattice/src -l engines/lattice/test/nelisp-ime-lattice-test.el -f ert-run-tests-batch-and-exit
+#+end_src
+
+Use windows/test-host/run-harness.ps1 with the lane's DLL/tsf-host/engine-host
+paths and EngineExecutablePath=$Runtime, never another build's binaries.
+The supplied expected ERT sizes are 31 stateline/conformance and 14 lattice;
+record actual counts and failed cases rather than assuming those counts pass.
+
+| Gates | Stages | Acceptance use |
+|-------+--------+----------------|
+| ctest including host_utf8_protocol_test.cpp:53 and native learning/index tests | S1--S6 | Framing, mutex separation, FIFO, outbox, corrupted index negative controls; record actual test count |
+| test-ddskk-behavior.ps1, test-lattice-behavior.ps1 and engine semantic tests | S1,S2,S4--S6 | DDSKK oracle/registration/expression/okuri parity, preserve provider behavior |
+| test-hot-swap.ps1, test-core-hot-swap.ps1, test-core-deployment.ps1, test-scoped-rollback.ps1 | S3--S6 | Private child/core/bundle compatibility, stale work and generation lifetime |
+| test-emacs-integration.ps1, test-inline-preedit.py, inline-emacs-subscriber.el; ERT commands above | S1--S6 | Real Emacs integration/inline plus framework semantics; ERT alone is insufficient |
+| test-local-{conversion,two-source,navigation,overlay,key-refusal,fallback,edit-recovery,idle-spool,cleanup}.ps1 | S1,S3--S6 | Local callback isolation, learned overlay/watermark, unsupported fallback, leases/idle IO |
+| test-local-state-stress.ps1 with real SKK-JISYO.L | S1,S3--S6 | Existing 20 ms callback watchdog and real dictionary memory/publication load, no weakened threshold |
+| test-engine-session-v2.ps1, test-engine-learning-v2.ps1 | S2--S6 | Interleaving, prepared keyless SPACE, LRU eviction, real engine restart, idempotent retry |
+| test-sk1-skkserv.ps1, test-sk1-provider-relay.ps1 and sk1-skkserv-fixture.py | S2--S6 | Hit/miss/source order, pending enrichment, bounded provider relay, config generation invalidation |
+| test-engine-provider-outbox-v2.ps1, test-engine-learning-crash-v2.ps1 | S1,S3--S6 | STATE append barrier, locked worker host death, torn append/cursor/stage recovery, exact learned order |
+| New pipe soak, GC isolation, publication latency and crash/restart gates | S2--S6 | Specifications below; gate files do not yet exist and remain pending |
+
+New crash gate enumerates failure before/after append flush, candidate publication,
+checkpoint flush, replacement, cursor flush, outbox truncation and ACK write;
+also kill adapter, policy and engine separately. For every received ACK or
+learning-bearing STATE, reconstruct exact accepted operation IDs and dictionary
+order after restart. Lost reply permits duplicate retry but not duplicate learning.
+Force storage refusal, corrupt/truncated frames and incompatible internal versions;
+the damaged input must actually fail. Pause gate records key callback stacks and
+wall tails during repeated 3 s managed pauses, checks local published candidates
+and typing-ahead, and rejects a deliberately synchronous-host control. Publication
+gate retains old mapped readers during base+overlay update and same-revision
+watermark republish; reject torn current/index files and clean only unleased files.
+Restart gate verifies bounded backoff, no fork storm, no second endpoint owner,
+stale epoch discard and Job Object cleanup. All gates log commands, exit codes,
+verbatim tails, counts, runtime/bundle hashes, distributions and owned PID cleanup.
+
+* Risks and open questions
+- The exact runtime image may omit OS helpers visible in source. Qualification
+  must use the supplied Windows artifact and list loaded modules and identities.
+- Default named-pipe security is not an explicit least-privilege contract.
+  Which low-IL/AppContainer clients and Sumi state-map ACLs must be supported?
+  Test current access first; tightening ACLs requires compatibility evidence.
+- Two managed heaps increase memory and cold startup (13--45 s engine load).
+  Measure private bytes and warmup, including both processes, before AOT work.
+- Threads accepting native entry pointers do not establish Lisp thread safety.
+  Keep adapter callbacks independent; embedding would reopen RW1/CW2 risks.
+- DNS and detached blocking client IO have weak shutdown bounds today. Adapter
+  cancellation must improve boundedness without changing public message semantics.
+- Storage flush/rename reliability depends on filesystem and device behavior.
+  Crash tests establish the supported local Windows filesystem contract, not
+  power-loss guarantees on arbitrary network shares or dishonest devices.
+- Policy GC may delay fresh source/config intents even if cached reads and
+  existing mappings continue. Distinguish service freshness from key latency.
+- Host restart can lose volatile provider composition; session restoration and
+  pending edits need exactly the current client recovery rules and focused tests.
+- Are all Emacs/Sumi cached requests suitable for native cached replies? Freeze
+  state-owner/PID/version rules before moving publication policy.
+- Queue byte limits, fair scheduling, soak resource ceilings and supported storage
+  fixture must be pinned in S2. Never discard acknowledged durable operations to
+  meet a queue limit or percentile budget.
+- Legacy learning engines still require interpreter snapshots and their own
+  synchronous writer. Preserve fallback until their retirement is explicitly scoped.
+
+* EH1 reproduction and validation record
+No failing behavioral gate was identified in the brief. On the unchanged tree,
+the read-only existence check for the two requested deliverables exited 1:
+#+begin_example
+FAIL missing docs/design/engine-host-nelisp.org
+FAIL missing tools/ai/engine-host-nelisp-progress.org
+EH1 unchanged-tree deliverables: checked=2 missing=2
+#+end_example
+This reproduces missing design artifacts only. NC1 saved Debian results and
+historical IME logs were read, not rerun. No ctest, ERT, host, engine or TSF
+harness was run in this design-only round. The two-file write scope excludes
+build/test artifacts. Later acceptance remains pending in the companion ledger.
+
+* EH7: S6.2 compact private HP2 (2026-10-10)
+The private adapter now carries a 23-byte HP2 request and 19-byte reply rather
+than scanning HP1 decimal envelopes. Native correlation, epoch ownership,
+input bounds and fallback remain in the adapter. S5 packs/pins HP2 and rejects
+HP1 manifests. Public engine-host-v1 and host-policy-decision are unchanged.
+The additive frame specification is =docs/contracts/policy-ipc-v2.org=;
+commands and receipts are =docs/contracts/EH7-hp2-receipts.org=.
+
+The supplied unmodified Windows runtime measured 63,232 bytes / 2,164 allocator
+calls per warmed request, versus approximately 676,080 / 24,223 for HP1.
+The unchanged three-launch S6.2 gate passes after initializing every codec and
+decision branch before startup GC. GC remains enabled at its original limits.
+An uninterrupted 1000-request diagnostic still collects once with a 78.7942 ms
+maximum: this qualifies the specified 3x100-request S6.2 gate, not a claim of
+eliminating every future collector pause or qualifying long-run host tails.

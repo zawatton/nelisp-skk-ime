@@ -42,6 +42,13 @@
 
 #define SETTINGS_STR_LEN 260 /* MAX_PATH-sized; covers host/path/engine fields */
 
+gboolean settings_generic_transport(void);
+void settings_get_input_method(const wchar_t *key, const wchar_t *fallback,
+                               wchar_t *out, size_t cap);
+gboolean settings_set_input_method(const wchar_t *key, const wchar_t *method);
+gboolean reg_get_sz(const wchar_t *key_path, const wchar_t *value,
+                    const wchar_t *fallback, wchar_t *out, size_t cap);
+
 typedef struct {
   /* Tab 動作 (behavior) */
   wchar_t engine[SETTINGS_STR_LEN];   /* Engine, SZ -- which conversion the IME uses */
@@ -149,3 +156,6 @@ gboolean settings_equal(const Settings *a, const Settings *b);
  * "SELFTEST-FAIL (N failures)" line to stdout; returns 0 iff every
  * check passed. */
 int settings_selftest(void);
+
+/* NATIVEIME_REGISTRY_KEY takes precedence over DDSKK_SETTINGS_KEY. */
+void settings_registry_path(wchar_t *buf, size_t cap);

@@ -1,0 +1,9 @@
+#+TITLE: Native IME cursor colors matched to the popup palette
+
+* S1 Mode cursor colors
+** S1.1 Reproduce legacy-color override with the existing palette
+evidence: target/cursor-mode-color-20261028/old-negative.log sha256=bf5c05433f5bf04f50ffb17de3a66aeb8a6c4dd8b2495c1603f62570e4fb7916
+** S1.2 Integrate the bridge and validate the popup-matched palette
+evidence: target/cursor-mode-color-20261028/verification.json sha256=ee4a91a826c487b7a64fe877c0f611e9305783ee09a77741580c8c2b6b817ef3
+** S1.3 Verify actual mode changes and popup-matched cursor colors
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/cursor-mode-color-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['kana_color'] and r['latin_color'] and r['user_confirmed'] and r['popup_palette_matched'], 'Actual popup-matched cursor colors remain unqualified'"

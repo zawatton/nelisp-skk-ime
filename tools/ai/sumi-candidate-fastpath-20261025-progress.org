@@ -1,0 +1,35 @@
+#+TITLE: Sumi candidate rendering fastpath
+
+* S1 Candidate update and GTK frame completion
+
+** S1.1 Record exact build provenance and baseline state-to-frame timings
+evidence: target/sumi-candidate-fastpath-20261025/ui-evidence/source-freeze.json sha256=3898dfb31686d6580fddd8590eee282f7c8a661b076321c7d6510b1747043180
+evidence: target/sumi-candidate-fastpath-20261025/ui-evidence/paired-summary.json sha256=b8acc463c4799bb7c210e71c533509c7c30727c8b0cf9c1ead83ec83a80e6f35
+
+** S1.2 Reduce candidate reconstruction with a regression that rejects the old path
+evidence: sumi-ui/indicator/main.c sha256=345bb6bb8c32756af902dfcad3d7edac12e9c802aeff46ef00bb190b4cc87b02
+evidence: target/sumi-candidate-fastpath-20261025/integrated-ui-profile/result.json sha256=3153a9ac34290c14e5e36ff8dc393e142c09f7df19f8990ffa406276fa221696
+evidence: target/sumi-candidate-fastpath-20261025/coordinator-negative/result.json sha256=e1f873fee5b4b7e682010672e56c9b45d8e915b18208500745894c9614680fdf
+
+** S1.3 Private Sumi conversion, selection, cancellation and registration preserve behavior with measured frame completion
+evidence: target/sumi-candidate-fastpath-20261025/actual-components-final/result.json sha256=998b2bb080acf26c0b72380be94b14b01e59d9e55f7190d010e1b9a8c440bd8f
+evidence: target/sumi-candidate-fastpath-20261025/integrated-ui-profile/result.json sha256=3153a9ac34290c14e5e36ff8dc393e142c09f7df19f8990ffa406276fa221696
+evidence: target/sumi-candidate-fastpath-20261025/ui-evidence/paired-summary.json sha256=b8acc463c4799bb7c210e71c533509c7c30727c8b0cf9c1ead83ec83a80e6f35
+
+* S2 Compatibility and rollout
+
+** S2.1 Existing settings, rules and editor regressions remain intact
+evidence: target/sumi-candidate-fastpath-20261025/ui-evidence/validation-summary.json sha256=967c771954397c0388e38b0d963af84287769c6d7d77af38cfd0b7159b689c82
+
+** S2.2 Maintained build matches reviewed source and preserves earlier changes
+cmd: python -c "import hashlib,json; from pathlib import Path; r=json.loads(Path('target/sumi-candidate-fastpath-20261025/build-receipt.json').read_text(encoding='utf-8')); assert all(hashlib.sha256(Path(f['path']).read_bytes()).hexdigest()==f['sha256'].lower() for f in r['source']+r['nativeSource'])"
+evidence: target/sumi-candidate-fastpath-20261025/build-receipt.json sha256=7d2487e89aaf29ac30f4af4b229b788e24b133e0e42d6d00cd5ac20d79a43f7c
+evidence: target/sumi-candidate-fastpath-20261025/preservation.json sha256=80f318d141a0c5dc7e0c873ec9d2baa1fc9f674f0c4ce80c1cc749741092a438
+evidence: target/sumi-candidate-fastpath-20261025/native-tests.log sha256=a949ffc5fa36376c8c6b7d3da173f647bcadfafbd8c30cddbb0f3831173312cc
+evidence: target/sumi-candidate-fastpath-20261025/notify-evidence/freeze.json sha256=c34b4c912274211796602c8c82cdb1f711e02b08a217186dba7d0a1cf11dceb7
+evidence: target/sumi-candidate-fastpath-20261025/coordinator-notify-negative.json sha256=6616881c4c657fd2d4d90f182f9e96e76ccea90d508520029d41f159fe7d038d
+evidence: target/sumi-candidate-fastpath-20261025/ui-evidence/ps51-compatibility-summary.json sha256=f4f94ee62067024c912f53448054483904efb7ff02f92c6cde3af4747ff0caa5
+
+** S2.3 Versioned live Sumi rollout preserves settings and passes actual-component end-to-end checks
+evidence: target/sumi-candidate-fastpath-20261025/installed.json sha256=4d984d743119f8a20f06aa9b6451db0309a6c8a54e5f6ec370330c5cc378a3e3
+evidence: target/sumi-candidate-fastpath-20261025/installed-tsf.log sha256=c5b53cd4c127fd1cb2019aefc1bb58d44a1fcbf29169e02a63d070e48e79048d

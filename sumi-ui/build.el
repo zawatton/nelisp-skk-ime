@@ -1,39 +1,11 @@
 ;;; build.el --- Build sumi-skk-ui.exe -*- lexical-binding: t; -*-
 ;;
-;; Orchestrates the build described in sumi-ui/README.md:
-;;
-;;   1. indicator/mode-logic.el (NeLisp restricted-dialect decision
-;;      logic) -> mode-logic.o, via `nelisp-aot-compile-to-object'
-;;      (:format 'coff) -- the exact call
-;;      dev/sumi/backends/cairo-elisp/build-live.el's
-;;      `sumi-build-compile-to-object' makes, and the exact object-mode
-;;      contract dev/nelisp-sumi/build.el's own helper modules
-;;      (src/nelisp-sumi-move.el etc.) are written against.
-;;   2. indicator/pipe-client.c, indicator/settings.c, indicator/main.c
-;;      (hand-authored GTK4/Cairo/Pango/Win32 glue, split across three
-;;      translation units since Phase 3 -- pipe-client.c/settings.c
-;;      have no GTK dependency and are directly reusable/testable, see
-;;      settings.h's docstring) -> one .o each, via plain `gcc -c'.
-;;
-;; All four objects are then linked together with `gcc' into one
-;; sumi-skk-ui.exe -- the same "AOT object + gcc link" step
-;; build-live.el and dev/nelisp-sumi/build.el use, just with three more,
-;; ordinarily-compiled objects added to the link line. See
-;; sumi-ui/README.md for why this project does not compile main.c's
-;; window/GTK/pipe logic through the NeLisp AOT compiler itself the way
-;; dev/nelisp-sumi/build.el compiles its whole program that way.
-;;
-;; Usage (same invocation convention as dev/sumi and dev/nelisp-sumi):
-;;   emacs -Q --batch -l build.el
-;;
-;; Env var overrides (all optional; mirrors
-;; dev/sumi/backends/cairo-elisp/build-live.el's `sumi-build-env-or'):
-;;   NELISP_ROOT       path to the dev/nelisp checkout providing
-;;                      `nelisp-aot-compiler' (default: ../../nelisp,
-;;                      i.e. sibling of this repo -- matches
-;;                      dev/nelisp-skk-ime's own layout under dev/).
-;;   MINGW_BIN          MSYS2 mingw64 bin dir (default: C:/msys64/mingw64/bin).
-;;   PKG_CONFIG_PATH     (default: /c/msys64/mingw64/lib/pkgconfig).
+;; Links NeLisp COFF modules with the GTK/Win32 primitive objects.
+;; Settings orchestration lives in settings-window/settings-logic/text-logic;
+;; indicator/settings-abi.inc checks their C field-offset contracts.
+;; Requires NELISP_ROOT with feat/aot-f32-literal-args and the MSYS2 GTK4
+;; toolchain (MINGW_BIN / PKG_CONFIG_PATH overrides are supported).
+;; Usage: emacs -Q --batch -l sumi-ui/build.el
 
 (require 'cl-lib)
 
@@ -108,12 +80,9 @@ is exactly how a fully-working toolchain still failed to find glib.h."
 (defun sumi-ui-compile-nelisp (name obj)
   "Compile indicator/NAME.el to COFF object OBJ.
 
-Shared by every NeLisp module linked into the executable: `mode-logic'
-(pure decision logic) and `registry' (settings.c's advapi32 layer).
-Both are object-mode AOT sources, so both are subject to the same
-`:object-mode-no-strings' rule -- neither may reference a string
-literal, which is why registry.el takes its key paths as pointers from
-settings.c rather than building them."
+Shared by indicator decisions, GTK helpers and settings modules.
+String constants use explicit relocatable data-blob/data-addr forms;
+ordinary string expressions are not supported in object mode."
   (add-to-list 'load-path (expand-file-name "lisp" sumi-ui-nelisp-root))
   (add-to-list 'load-path (expand-file-name "src" sumi-ui-nelisp-root))
   (require 'nelisp-aot-compiler)
@@ -221,9 +190,21 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
          (registry-obj (expand-file-name "registry.o" sumi-ui-target-dir))
          (widgets-obj (expand-file-name "widgets.o" sumi-ui-target-dir))
          (colors-obj (expand-file-name "colors.o" sumi-ui-target-dir))
+         (window-obj (expand-file-name "settings-window.o" sumi-ui-target-dir))
+         (logic-obj (expand-file-name "settings-logic.o" sumi-ui-target-dir))
+         (text-logic-obj (expand-file-name "text-logic.o" sumi-ui-target-dir))
+         (rules-logic-obj (expand-file-name "rules-logic.o" sumi-ui-target-dir))
+         (rules-window-obj (expand-file-name "rules-window.o" sumi-ui-target-dir))
+         (rules-test-obj (expand-file-name "rules-selftest.o" sumi-ui-target-dir))
+         (editor-logic-obj (expand-file-name "editor-logic.o" sumi-ui-target-dir))
+         (editor-window-obj (expand-file-name "editor-window.o" sumi-ui-target-dir))
+         (editor-capture-obj (expand-file-name "editor-capture.o" sumi-ui-target-dir))
+         (editor-native-obj (expand-file-name "editor-native.o" sumi-ui-target-dir))
+         (editor-test-obj (expand-file-name "editor-selftest.o" sumi-ui-target-dir))
          (pipe-client-obj (expand-file-name "pipe-client.o" sumi-ui-target-dir))
          (settings-obj (expand-file-name "settings.o" sumi-ui-target-dir))
          (main-obj (expand-file-name "main.o" sumi-ui-target-dir))
+         (text-obj (expand-file-name "text-settings.o" sumi-ui-target-dir))
          (exe (expand-file-name "sumi-skk-ui.exe" sumi-ui-target-dir))
          (gtk-cflags (sumi-ui-pkg-config-flags "--cflags" "gtk4"))
          (pango-cflags (sumi-ui-pkg-config-flags "--cflags" "pangocairo"))
@@ -234,22 +215,48 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
     (sumi-ui-compile-nelisp "registry" registry-obj)
     (sumi-ui-compile-nelisp "widgets" widgets-obj)
     (sumi-ui-compile-nelisp "colors" colors-obj)
+    (sumi-ui-compile-nelisp "settings-window" window-obj)
+    (sumi-ui-compile-nelisp "settings-logic" logic-obj)
+    (sumi-ui-compile-nelisp "text-logic" text-logic-obj)
+    (sumi-ui-compile-nelisp "rules-logic" rules-logic-obj)
+    (sumi-ui-compile-nelisp "rules-window" rules-window-obj)
+    (sumi-ui-compile-c "rules-selftest" rules-test-obj all-cflags)
+    (sumi-ui-compile-nelisp "editor-logic" editor-logic-obj)
+    (sumi-ui-compile-nelisp "editor-window" editor-window-obj)
+    (sumi-ui-compile-nelisp "editor-capture" editor-capture-obj)
+    (sumi-ui-compile-c "editor-native" editor-native-obj all-cflags)
+    (sumi-ui-compile-c "editor-selftest" editor-test-obj all-cflags)
     ;; pipe-client.c/settings.c only need glib.h (for `gboolean') plus
     ;; plain <windows.h> -- gtk4's own cflags already cover glib's
     ;; include path, so reuse ALL-CFLAGS rather than pkg-config'ing glib
     ;; separately.
     (sumi-ui-compile-c "pipe-client" pipe-client-obj all-cflags)
     (sumi-ui-compile-c "settings" settings-obj all-cflags)
+    (with-temp-file (expand-file-name "text-templates.inc" sumi-ui-target-dir)
+      (dolist (pair '(("rules_template" . "input-rules.conf") ("keymap_template" . "keymap.conf")))
+        (let ((text (with-temp-buffer
+                      (insert-file-contents (expand-file-name (concat "templates/" (cdr pair)) sumi-ui-root))
+                      (buffer-string))))
+          (insert "static const char " (car pair) "[] =\n")
+          (let ((bytes (encode-coding-string text 'utf-8-unix)))
+            (dotimes (i (length bytes))
+              (when (= (% i 40) 0) (insert "\""))
+              (insert (format "\\x%02x" (aref bytes i)))
+              (when (or (= (% i 40) 39) (= i (1- (length bytes))))
+                (insert "\"\n"))))
+          (insert ";\n"))))
+    (sumi-ui-compile-c "text-settings" text-obj
+                       (append all-cflags (list (concat "-I" sumi-ui-target-dir))))
     (sumi-ui-compile-c "main" main-obj all-cflags)
     (let ((linked (sumi-ui-link
                    (list main-obj mode-logic-obj registry-obj widgets-obj
-                         colors-obj pipe-client-obj settings-obj)
+                         colors-obj window-obj logic-obj text-logic-obj rules-logic-obj rules-window-obj rules-test-obj editor-logic-obj editor-window-obj editor-capture-obj editor-native-obj editor-test-obj pipe-client-obj settings-obj text-obj)
                    exe
                    ;; advapi32 for settings.c's RegGetValueW/RegSetKeyValueW/
                    ;; RegDeleteTreeW (Phase 3) -- not pulled in transitively
                    ;; by gtk4/pangocairo's own pkg-config libs.
                    (append (cl-remove-duplicates (append gtk-libs pango-libs) :test #'string=)
-                           (list "-ladvapi32")))))
+                           (list "-ladvapi32" "-lshell32" "-lole32" "-luuid")))))
       (princ (format "SUMI-UI-BUILD-OK %s\n" linked)))))
 
 (when noninteractive

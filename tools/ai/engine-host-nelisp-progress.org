@@ -1,0 +1,190 @@
+#+TITLE: Engine host migration to NeLisp
+#+DATE: 2026-10-08
+
+Design-only EH1, base main 96f1ecfdf25fc29b142df912f567f976c8155a4a.
+All weights default to 1. Twenty defined criteria; no runtime acceptance
+is claimed. Evidence checks certify a written specification, not its execution.
+Line references below identify relevant sections of the hashed whole document;
+the meter's evidence syntax hashes the file, not a line range.
+
+The initial unchanged-tree artifact check failed (2 missing files, exit 1).
+S1.1 retains a command check for that failure; rerun after authoring. The
+standard meter writes cache files on a normal run. In this two-file-only lane,
+use --no-run without --json to evaluate evidence without writing a cache.
+S1.1 will therefore be UNKNOWN until a later authorized normal meter run,
+even if the separate read-only existence check passes. Pending stages have
+not been converted from known-red behavioral gates: none was identified or
+run here. Existing historical provider SPACE latency failure remains explicitly
+documented in the design; this ledger does not claim to fix that separate goal.
+
+Read-only meter recipe, from the repository root with NOTES_ROOT supplied:
+#+begin_src sh
+bash "$NOTES_ROOT/bin/progress-meter.sh" --ledger tools/ai/engine-host-nelisp-progress.org --root "$PWD" --no-run
+#+end_src
+Future runtime commands require the supplied runtime through Runtime or
+EngineExecutablePath and private registry/pipe/data roots. No machine-specific
+absolute runtime path belongs in this ledger. See the design's gate matrix
+for exact existing runners and the specifications of gates not yet implemented.
+
+EH1 validation receipt (2026-10-08):
+- Read-only existence check, exit 0, two files checked; command and verbatim tail:
+  #+begin_src powershell
+  $missing=0; foreach($p in @('docs/design/engine-host-nelisp.org','tools/ai/engine-host-nelisp-progress.org')) {if((Test-Path -LiteralPath $p) -and (Get-Item -LiteralPath $p).Length -gt 0){Write-Output "PASS $p"}else{$missing++;Write-Output "FAIL missing $p"}}; Write-Output "EH1 deliverables: checked=2 missing=$missing"; if($missing){exit 1}
+  #+end_src
+  #+begin_example
+  PASS docs/design/engine-host-nelisp.org
+  PASS tools/ai/engine-host-nelisp-progress.org
+  EH1 deliverables: checked=2 missing=0
+  #+end_example
+- Meter recipe above run with NOTES_ROOT resolved by the shell, --no-run and
+  no --json, exit 0. All three evidence hashes passed live. Verbatim final line:
+  #+begin_example
+  measured: 15.0% of defined criteria; criteria defined: 20
+  #+end_example
+  S1: PASS=3, FAIL=0, SKIP=0, PEND=1, UNKNOWN=1, 60.0%.
+  S2--S6: each PASS=0, FAIL=0, SKIP=0, PEND=3, UNKNOWN=0, 0.0%.
+  S1.1 UNKNOWN is a missing command cache, not a failed artifact check.
+  The meter performs no behavioral test in this invocation.
+- Whitespace commands:
+  #+begin_src powershell
+  git diff --no-index --check -- /dev/null docs/design/engine-host-nelisp.org
+  git diff --no-index --check -- /dev/null tools/ai/engine-host-nelisp-progress.org
+  rg -n '[ \t]+$' docs/design/engine-host-nelisp.org tools/ai/engine-host-nelisp-progress.org
+  #+end_src
+  Git used the same command-local safe.directory override as the status check.
+  Both no-index commands exited 1 for added-file differences with no whitespace
+  diagnostics (not a passing exit-code gate). rg exited 1 for no matches; its
+  PowerShell exit-status wrapper returned 0 with this verbatim tail:
+  #+begin_example
+  EH1 whitespace: checked=2 trailing_whitespace_matches=0
+  #+end_example
+- Final status: only the two scoped files are untracked/unstaged; staged names
+  empty. No host, engine, tsf-host or Emacs process was started by EH1, so no
+  such owned process remains. No behavioral/build/ERT gate was run.
+
+* S1 Design and native baseline
+** S1.1 Both scoped design deliverables exist and are nonempty
+cmd: test -s docs/design/engine-host-nelisp.org && test -s tools/ai/engine-host-nelisp-progress.org
+
+** S1.2 Every host responsibility has a source anchor, contract and consumer
+#+NOTE: docs/design/engine-host-nelisp.org:32--74; source inspection only.
+evidence: docs/design/engine-host-nelisp.org sha256=cfea89e1b893222f1ecd13737ab1d28761602b45e5182a08f1c67ac14ff8e8e6
+
+** S1.3 Architecture choice isolates local key paths from GC and maps runtime gaps to NC1
+#+NOTE: docs/design/engine-host-nelisp.org:75--177; proposed budgets and source availability are explicitly separated from measurements.
+evidence: docs/design/engine-host-nelisp.org sha256=cfea89e1b893222f1ecd13737ab1d28761602b45e5182a08f1c67ac14ff8e8e6
+
+** S1.4 Versioned migration, durability, rollback, acceptance gates and risks are specified
+#+NOTE: docs/design/engine-host-nelisp.org:178--364; written plan, not executed acceptance.
+evidence: docs/design/engine-host-nelisp.org sha256=cfea89e1b893222f1ecd13737ab1d28761602b45e5182a08f1c67ac14ff8e8e6
+
+** S1.5 End to end: unchanged native host passes private TSF local and Emacs inline with durability recovery and measured request tails
+#+NOTE: Design S1; exact supplied Windows runtime, cold wait 45 s, lattice warmup, private roots, counts/hashes/PID cleanup. Default native build; all S4 policy/shadow switches OFF; UTF-8 L validated by content. Final serial execution delegated to Claude; parameter audits are not PASS evidence.
+#+NOTE: Claude ran run-engine-host-s1.ps1 serially on 297afa7: NativeBaseline 9 gates PASS with policy OFF and the UTF-8 L.
+evidence: build/validation/eh6-s6/S1-5.log sha256=ed12e41f734abad71292eb6b8e40dcaa866da559fd6de3110a3c5923b922a624
+
+* S2 Frozen interchangeable contracts
+** S2.1 Public wire, index and learning formats have hashed byte fixtures and caller deadline inventory
+#+NOTE: Cover old-engine negotiation, UTF8/STATE2/LEARNING2, session v2, legacy replay, error tokens, config and ownership rules.
+#+NOTE: EH2: docs/contracts/engine-host-v1.json, deadlines-v1.json and source-inventory-v1.json; native 121 + old-engine 19 replies, eight disk files. Native reference replay executed; core spool golden still requires TSF coordinator capture. Full receipt and exact remaining commands: docs/contracts/CLAUDE-S2.org and EH2-validation.org.
+#+NOTE: Claude ran the Contracts stage (exit 0) on the EH2 tree; log copied to build/validation.
+evidence: build/validation/eh2-s2/Contracts.log sha256=6e3fa9aea54ed10ac41a0957daf5c3f771e68fa4f009e213c34722ba643b2262
+
+** S2.2 Private pipe soak validates framing, isolation, bounded queues and cancellation
+#+NOTE: EH2: 32 clients, 100000 completed ENGINE CURRENT requests, 20 controls including cancel/drain, collision, disconnect, malformed/fragmented frames and shutdown with squatters; 100ms resource sampling. Executed p50=2.1281ms p99=13.8391ms max=47.4174ms. Bounds apply to this cached-request host workload; native has no global bounded request queue.
+#+NOTE: Claude ran the Soak stage (exit 0): 32 clients, 100000 requests, 20 controls, p50 1.50 ms, p99 9.12 ms, max 25.3 ms.
+evidence: build/validation/eh2-s2/Soak.log sha256=7e6d44b8a41280ef8c71f9c4b7c8c3236ac2da3284830c0ec40d68b67253211c
+
+** S2.3 End to end: native reference passes frozen corpus through TSF and Emacs plus SK1 and real session restart
+#+NOTE: Existing DDSKK behavior, Emacs/inline, session-v2 and skkserv runners; ctest is necessary but insufficient.
+#+NOTE: EH2: registry/TSF end-to-end handed to Claude, not passed in worker sandbox. CTest exit=8, 0/10 bodies reached because private HKCU creation denied. Pipe-only session restart=17, learning=16, crash=15, provider-outbox=18, SK1 provider=20 passed. Exact commands and binary paths in docs/contracts/CLAUDE-S2.org. EH2_RUNTIME and EH2_LARGE_DICTIONARY must be supplied; command remains executable/uncached until coordinator runs it.
+#+NOTE: Native host unchanged across these runs (EH2 tree; KR1 changed only the key-refusal test script). EndToEnd-2.log: ctest, DDSKK behavior, Emacs integration, inline, session v2, learning/crash/outbox, SK1, local conversion/two-source/navigation/overlay PASS, stopping at the then-wrong key-refusal fixture. KR1 fixed the fixture (92d6e9e); key-refusal.log PASS. The remaining runners were run separately and PASS (tail-*.log).
+evidence: build/validation/eh2-s2/EndToEnd-2.log sha256=2949ae50d832edbb2cc7c0ae9341df126ff220ed5535e6c0a9c656ba0bd07cab
+evidence: build/validation/eh2-s2/key-refusal.log sha256=037288087baff6f8e25fa9de8bb8878c2946a17b493c7f977642a7f5eba3f537
+evidence: build/validation/eh2-s2/tail-test-host-contracts.log sha256=1c1fbcf87fb80ee15bf600e23e862e04e28e053d6535bf342ed063fe380c8704
+evidence: build/validation/eh2-s2/tail-test-local-state-stress.log sha256=4096bf287a2faf0559b961fc42c02c871f586854f433c2909afaecc40b1ff7ad
+
+* S3 Adapter and shadow policy
+** S3.1 Native adapter preserves endpoint, IO, publication, storage and process contracts with versioned bounded policy IPC
+#+NOTE: One writer and interpreter owner; typed copied data, epochs and IDs; shadow cannot publish learning.
+#+NOTE: EH3 implements native_adapter*.h, host-policy.el and additive policy-ipc-v1.json; Boundary runs queue/envelope tests and exact Windows IPC qualification. Claude repaired contract EOL normalization and reports Boundary=5, Isolation and EndToEnd=22 gates plus CTest passing. The remaining disk mismatch was traced to absolute dictionary paths in the configuration digest (the frozen digest exactly reconstructs with the EH2 checkout name). Replay now verifies native checksum/configuration against pinned source inputs before normalizing only the checkout namespace. No frozen fixture was edited. Commands require EH3_RUNTIME; Claude records whole logs/hashes.
+cmd: python windows/test-host/test-host-disk-normalization.py && python windows/test-host/verify-host-contracts.py
+#+NOTE: EH3 rerun: normalization tests=7 PASS; integrity responses=140/disk=8/sources=238 PASS; three consecutive full Contracts stages PASS (4 gates each, shadow off/on native=121 and legacy=19; total 840 wire replies and 48 disk-file comparisons). All 14 pre-existing contract files retain EOLs; golden fixtures retain exact bytes; inventory changes only two helper hashes. Cleanup: 13 runs, 32 owned PIDs, six actual shadow-policy runs, leftovers=[]. Exact commands, verbatim outputs and SHA256 receipts: build/w/EH3-disk-normalization-validation.md; stage logs build/w/contracts-normalized-{1,2,3}.log. No production gates were rerun in this normalization-only correction.
+#+NOTE: Claude ran the Contracts stage after the disk-normalisation fix (PASS, 4 gates); the worker ran it 3x consecutively.
+evidence: build/validation/eh3-s3/Contracts2.log sha256=731e7b88df1d9749a0de90abb2bfd345e939e699d5360365248ac2a60c0df85f
+#+NOTE: Claude ran the Contracts stage after the disk-normalisation fix (PASS, 4 gates); the worker ran it 3x consecutively.
+evidence: build/validation/eh3-s3/Boundary.log sha256=437d5523a7e36e8e6c5e876ec3737541930296a22970325d11b778faa91e4f06
+
+** S3.2 Policy crash and 3 s GC injection leave cached replies, native publication and local callbacks independent
+#+NOTE: New host-specific gates; reject deliberately synchronous-host control; record full tails, private bytes, startup and owned children.
+#+NOTE: EH3 Isolation verifies 3 s pause, timeout/late discard, real durable native publication, policy kill/restart and unchanged 100000/32/20 soak. The real synchronous-channel control fails with cached latency >3 s. Exact Windows HP1 probe verifies the Lisp-side 3 s injection. Local callback acceptance still requires EndToEnd with private HKCU and real SKK-JISYO.L; no callback proof is inferred from pipe results. See design S3 and build/w/S3-validation.md.
+#+NOTE: Claude ran Isolation (policy kill, 3 s pause, synchronous negative control, soak p50 1.55 ms / p99 6.48 ms).
+evidence: build/validation/eh3-s3/Isolation.log sha256=c08974558c3f8097c2e9c4997c1143e2ea1f105a0d73820d136ef2dd1b5ae87e
+
+** S3.3 End to end: adapter with shadow policy passes private TSF, Emacs inline, durability and pipe soak during pauses
+#+NOTE: Existing local suite including SKK-JISYO.L stress; preserve 20 ms watchdog and local Space p50 <=30 ms; no lowered thresholds.
+#+NOTE: EH3 EndToEnd enables shadow and publication-kind Lisp pauses for existing private TSF/Emacs/local gates, then runs independent policy faults and soak. Original worker CTest=0/10 bodies reached (HKCU denied); worker TSF SK1 likewise denied. Claude subsequently reports EndToEnd=22 gates and CTest PASS. Stage fails on any existing red gate; coordinator must retain pause, callback, startup/resource and owned-PID evidence. The checkout-dependent disk replay fix and repeated Contracts results are recorded under S3.1. Only S3 lines changed; earlier EH1 whole-design evidence hashes need coordinator reconciliation after the requested S3 doc addition.
+#+NOTE: Claude ran EndToEnd with SKK-JISYO.L (22 gates PASS, soak during pauses p50 2.41 ms / p99 9.05 ms).
+evidence: build/validation/eh3-s3/EndToEnd.log sha256=43c702ddb58d1ea8f22810cdc33f5a76a8a9141eac91f773dc9ab8b12125a93b
+
+* S4 Authoritative NeLisp policy
+** S4.1 Incremental source, cache, restart, publication and learning decisions match native semantics
+#+NOTE: Five independent default-OFF switches; finite numeric decisions behind nonblocking memoization and per-request native fallback. Native OS barriers and one writer/transaction owner retained. Exact worker receipt and coordinator commands: docs/contracts/CLAUDE-S4.org. EH4_RUNTIME must identify the supplied runtime; command requires completed build/w.
+#+NOTE: Claude ran Equivalence serially on 731544c: 25 gates PASS (skkserv extra case included).
+evidence: build/validation/eh4-s4/Equivalence-6.log sha256=ec49a2615d1e3c2f98a071d01b20d78c036bd2a77098ac933313863369c82efc
+
+#+NOTE: SK1 extra added to S4.1 corpus: eleven source/cache/order numeric inputs and five TSF checkpoints. Saved raw trace matches all five, aggregate evidence corrupts all five at the guarded no-console PowerShell decoding boundary. UTF-8 launcher regression ownership=14 PASS; real policy IPC decisions=12/malformed_rejected=5/leftovers=0. Live extra rerun blocked at private HKCU; Claude command/evidence: docs/contracts/CLAUDE-S4-SK1.org. No production policy correction warranted.
+** S4.2 Publication and durable-ID recovery pass policy, engine and adapter crash/pause matrices
+#+NOTE: Real intent-to-publication p99 <=500 ms/max <=1 s and learn-to-publication distribution, real stall control, nine outbox/stage/checkpoint/cursor/ACK points times three processes times two faults plus nine combined managed pauses (63 cases), plus existing storage/crash gates. Recovery3 publication p99/max=47 ms, controls=4/4, matrix=35 PASS then cursor-flushed/policy/crash preparation deadline failure; isolated unchanged case PASS. Preparation and rendezvous deadlines are now separated with failure-phase evidence. Full serial Recovery remains required; see docs/contracts/CLAUDE-S4.org.
+#+NOTE: Claude ran Recovery serially (MatrixWorkers 1) on be7296d: 63 matrix cases, acknowledged_ID_loss=0, publication p99/max 16 ms, negative controls 4/4.
+evidence: build/validation/eh4-s4/Recovery-5.log sha256=31c309af13f994dba7264a720e6b0ae3a7242e53d0712b692687968b2d58a815
+#+NOTE: Recovery-4 publication p99/max=16 ms, controls=4/4; 49 matrix cases PASS then ack-before/policy/crash replay assertion. Stored original ID/revision remain intact; old replay values absent. Unchanged isolated case PASS; enhanced exact original-ACK check passes focused ack-before/ack-written policy-crash cases=2/loss=0, with replay responses saved. No production replay correction or full matrix acceptance claimed. Full serial rerun required; see docs/contracts/CLAUDE-S4.org Recovery-4 follow-up.
+
+#+NOTE: Claude Recovery-5 on be7296d PASS cases=63 acknowledged_ID_loss=0 gates=6 (build/claude-verify-eh4/Recovery-5.log); process guard no longer trips. This is coordinator evidence, not a worker rerun.
+** S4.3 End to end: NeLisp policy passes all existing gates and new host gates under multi-client conversion and learning
+#+NOTE: Every policy switch ON; existing S3 private TSF/Emacs/SK1/local/L-stress/durability gates with kind-9 Lisp pause, 8 concurrent clients/80 conversions/80 acknowledged IDs, both ERT suites. User authorized lattice-behavior known-red exclusion on 2026-10-09: Claude main/native switches-OFF control fails 2/2 (>20 ms control; >150 ms first candidate). Standalone gate/thresholds retained. EndToEnd3 inline-emacs Ctrl-G unexpectedly commits instead of cancelling; expected document assertion retained. Private HKCU is denied in this worker; coordinator must run full stage with EH4_LARGE_DICTIONARY and verify zero callback host waits/acknowledged-ID loss. Preserve the original callback and SPACE thresholds.
+#+NOTE: Claude ran EndToEnd serially on 731544c with SKK-JISYO.L: 7 gates PASS including the existing end-to-end set; lattice excluded as pre-existing red (fails on main with every switch off, Claude control 2/2).
+evidence: build/validation/eh4-s4/EndToEnd-6.log sha256=30721b9836b0789590d24b04633c8c804904c738dcb51a69306480900c3fc9ad
+#+NOTE: Claude serial inline bisect passes OFF, five individual S4 switches and ALL (zero native decision differences); SHADOW alone fails. Saved trace replay accepts 7/rejects SHADOW 1. Failure selects COMMIT in provider routing before host transport; modifier snapshot/routing discrepancy remains unresolved. Worker SHADOW repeats 3/3 blocked at private HKCU; no production fix or new inline acceptance claimed. Diagnostic repeat command: pwsh -NoProfile -File windows/test-host/test-host-policy-inline-control.ps1 -Runtime "$EH4_RUNTIME" -BuildDir build/w -ColdLoadSleepSec 45 -Cases SHADOW -RepeatCount 3. Evidence/scope boundary: docs/contracts/CLAUDE-S4.org SHADOW follow-up.
+
+#+NOTE: Claude's SHADOW 3/3 and OFF 3/3 pass supersede the single SHADOW flake above. EndToEnd-4 local fallback behavior cases=2 PASS, then global PID guard failure. Guards now use suspended per-command job ownership; fallback closes each case's job including replacement hosts. Ownership controls=12 PASS with strict leak negative control; fallback integration remains private-HKCU-blocked in worker. Coordinator must run EndToEnd above; no full-stage acceptance claimed.
+
+* S5 Private deployment and rollback
+** S5.1 Versioned bundles preserve CLI and reject incompatible policy images or internal protocol
+#+NOTE: Prewarm private endpoint; retain old bundle and generation leases; no live scripts in worker lanes.
+#+NOTE: EH5 private versioned host/runtime/policy manifests, native startup fallback and -DryRun. Worker Compatibility=4 gates PASS; artifacts reject six corrupt fields. Full command receipts and coordinator evidence instructions: docs/contracts/CLAUDE-S5.org. EH5_RUNTIME must be supplied; no live selection.
+#+NOTE: Claude ran Artifacts and Compatibility serially on 4a2930c: 6 incompatible bundles rejected, DryRun writes nothing, real incompatible startup falls back to native policy with no managed children.
+evidence: build/validation/eh5-s5/Compatibility.log sha256=bd61d83abb07c807e23aa3c425f3c96e618bc13362f72f0a5765140c82428daa
+
+** S5.2 Host and engine replacement reconcile epochs, sessions, fences and durable cursors with one endpoint owner
+#+NOTE: Composition deferral, blocked storage, canceled warmup and crash-before/after handover; no assumed transparent host session transfer.
+#+NOTE: EH5 serial journal/lease recovery, native handover fence, client reconnect, real host/engine kills; full five-boundary recovery command below. Worker Lifecycle=4 gates, IDs=30/replays=30, exact_order=1, retained_mappings=1 PASS. Five real recovery cases PASS, acknowledged_ID_loss=0; separate final-build blocked checkpoint test preserves old owner and exact ACK replay. No full TSF acceptance inferred. Full serial stage/evidence details in CLAUDE-S5.org.
+#+NOTE: Claude ran Lifecycle and Recovery serially on 4a2930c: 30 exact ACK replays in order, composition deferral, retained mapping, single endpoint owner, blocked storage keeps the old owner.
+evidence: build/validation/eh5-s5/Recovery.log sha256=a21816673fe4548271b06b1427b028ca3e30445eddc2eb6754876f1d6cff4c0e
+
+** S5.3 End to end: private old-to-new-to-old swap preserves TSF and Emacs input and exact learned order with zero owned-process leaks
+#+NOTE: Hot swap, scoped deployment/rollback, inline, learning bursts, retained mappings and real host/engine restart. Live rollout is separately authorized.
+#+NOTE: EH5 EndToEnd includes same text store and real Emacs listener across both swaps plus unchanged scoped/core gates. Worker private HKCU creation fails with WinError 5; CTest reaches 0/10 bodies. Both ERT suites pass 31/31 and 14/14. Coordinator must run this command and retain full serial logs/owned cleanup evidence; not accepted by worker.
+#+NOTE: Claude ran EndToEnd on 0238978: 15 gates PASS (TSF, Emacs inline and integration, candidate window, core hot swap) across the private old-new-old swap, zero owned leftovers.
+evidence: build/validation/eh5-s5/EndToEnd-2.log sha256=c5b7ab145e529495e943d008bff7210745f9c1c0dc9a0cf1eff85e3341f5070f
+
+* S6 Windows qualification and adapter retirement decision
+** S6.1 Exact Windows runtime qualifies each proposed OS1 replacement or documents its retained native boundary
+#+NOTE: Named-pipe security/cancel, mmap leases, flush/replace, TCP/DNS, process jobs, event loop and Unicode; source presence or GNU Emacs ERT alone is insufficient.
+#+NOTE: Claude ran Qualification serially on 297afa7: 11 gates PASS covering all 7 OS1 components (pipe ACL/cancel, DNS cancel, dictionary, Unicode, retained-boundary gates); every component retained native.
+evidence: build/validation/eh6-s6/Qualification-5.log sha256=d44d62ff3a844e490189af7602e568bbb6f5869f731fb83f94a3945a08b489a7
+#+NOTE: All seven components retained native and mapped to required executed gates. Pipe ACL/client overlapped cancellation and GetAddrInfoExW DNS cancellation probes available (Claude prior PASS); UTF-8 L publication and separate exact-image Unicode bytes included. Qualification fails for any missing/failed component gate; S6.2 policy IPC budget runs in Resources only. Final runner execution delegated to Claude; see docs/contracts/CLAUDE-S6-final.org.
+
+** S6.2 CW1 and RW4 artifact choices meet measured memory/startup and host-tail budgets without weakening durability or callback gates
+#+NOTE: AOT/minimal image optional; retain adapter where OS1/VAL1 is unqualified. RW3 needed only for stronger managed pause promises, not local isolation.
+#+NOTE: Claude ran Resources serially on ab97b32 (HP2 compact policy frame): 4 gates PASS with the unchanged budget (policy IPC p99 about 1 ms on 3 launches; host soak 32 clients/100k p99 4.7 ms; cached replies during a 3 s policy pause p99 0.34 ms). Policy per-request allocation fell about 11x; collections went from 11 to 1 per 1000 requests. The S4/S5 matrices ran earlier on HP1; HP2 was rechecked by the S4.1 equivalence corpus (97 decisions) and S5 Compatibility.
+evidence: build/validation/eh7-s6/Resources.log sha256=7344dcd80add80be051c5a18f7e2f802a3752667c17ca20fef0aaa29fd5073b7
+#+NOTE: EH6 three supplied-image launches / 300 replies; startup max 2394.4919 ms, policy private max 155082752 bytes; standalone IPC p99 up to 302.5963 ms / max 329.0077 ms fails provisional 10/50 ms ceiling. Separate adapter isolation: 801 cached replies, p99 0.2425 ms/max 0.5706 ms; zero owned leftovers. No alternate CW1/RW4 image qualified.
+
+** S6.3 End to end: production-shaped private Windows multi-app run passes VAL1 with L dictionary, hostile lifecycle and bundle rollback
+#+NOTE: Repeat existing and new host gates with GC/network/storage pressure, cold restart, zero callback host waits, acknowledged-ID loss or owned-process leaks; live acceptance not inferred.
+#+NOTE: Claude ran Production serially (MatrixWorkers 1, UTF-8 L) on 2e24b50-equivalent code: S5 Recovery 5, S5 EndToEnd three clients 15, S4 EndToEnd pressure 7 and S4 Recovery durability 6 gates PASS, then the deliberate INCOMPLETE guard. EH8 (71104ae) adds the simultaneous GC/network/storage pressure gate over the three-client bundle deploy/rollback/cold-restart cycle; it exposed TSF callback pipe I/O on the first key after a host swap, fixed in windows/src/text_service.cpp. On 71104ae the post-swap callback regression and the concurrent gate (-ConcurrentPressureOnly, phases=4, acknowledged_ids=18, callback_probes=72 waits=0 io=0, duplicates=0) PASS.
+#+NOTE: Known gap, accepted by the user: the serial gates were NOT re-run after the 71104ae core key-handling change; their evidence predates it. Live acceptance not inferred. Full command: run-engine-host-s6.ps1 -Stage Production -LargeDictionary L -BuildDir build/w -ColdLoadSleepSec 45 -MatrixWorkers 1.
+#+NOTE: Live deployment of 71104ae exposed host spawn storms and host exits (pipe-accept-failed); 9eefa75 fixes them (snapshot only on relevant settings changes, one backoff worker, singleton/lease-guarded spawn, transient accept retry). On 9eefa75 the settings unit, host startup/accept regression, post-swap callbacks and the concurrent gate PASS again; the serial gates still predate both core changes.
+evidence: build/validation/eh8-s6/S6.3-receipt-2.log sha256=77c92e735dd7e491d82faf03f0c9eea24f12ae890077e29eb97b7bbf879f136a
+#+NOTE: EH6 adds S5 three-client/L-dictionary cycle plus real Emacs inline, exact peer commits and unchanged callback/durability gates. Parameter audits only; worker HKCU denies execution. Simultaneous GC/network/storage pressure across the bundle cycle still missing; runner explicitly refuses aggregate S6.3 PASS.

@@ -1,0 +1,60 @@
+#+TITLE: Emacs input stall investigation and capture procedure
+#+DATE: 2026-10-26
+
+* Scope and observed limits
+The user clarified that Emacs becomes unresponsive before Ctrl+g is pressed.
+This is an input responsiveness investigation, not evidence that the quit
+binding itself causes the problem. No underlying stall has been reproduced
+or repaired. Production input behavior, settings, and user buffers are unchanged.
+
+* Measurements
+- Controlled GNU Emacs 31.1 plus TSF input covered reading, pending romaji,
+  candidates, and held confirmation. It completed without a stall. The seven
+  Ctrl+g callbacks took at most 2.975 ms, with no intercepted pipe I/O or waits.
+  This private harness does not reproduce the real GUI application's entire
+  Windows message loop.
+- The real GUI Emacs server returned metadata immediately. The configured
+  Ctrl+g command is a wrapper around keyboard-quit. inhibit-quit and quit-flag
+  were nil at observation time; the inline listener was connected.
+- Six initial live server probes completed without timeout, at most 50.56 ms
+  including client process launch. A subsequent 120-second observation made
+  59 read-only process-ID probes, all successful, at most 54.56 ms. This is a
+  bounded normal-state observation, not proof that intermittent stalls cannot occur.
+- A live wait-chain snapshot sampled 34 Emacs threads without errors or
+  omitted threads. It reported no cycle; its hang verdict remains UNDETERMINED.
+
+* Maintained diagnostic tools
+windows/test-host/diagnostics/README.md documents the native build and capture
+commands. The monitor uses an existing Emacs server and only evaluates
+(emacs-pid). It validates the requested process, records creation identity,
+and captures wait chains at start and after a probe timeout. Observation is
+bounded to 120 seconds; each owned client/sampler has a three-second timeout.
+Only owned diagnostic child processes may be terminated on timeout.
+
+The sampler does not attach, suspend, dump, send input, or modify settings.
+UNKNOWN information is retained; successful acquisition is not a hang verdict.
+
+* Diagnostic qualification
+- An owned critical-section wait appeared while blocked and vanished after
+  release. The positive control exited 0. A deliberately incorrect expectation
+  that the released wait should remain exited 1.
+- Three monitor tests passed: healthy probe, actual owned subprocess timeout,
+  and mismatched PID rejection. Target-survival assertions passed.
+- The coordinator independently repeated these controls after integration.
+- The worker's seven production baseline files remained byte-exact. Only
+  five maintained diagnostic source/documentation files were added.
+
+* Evidence and next capture
+Artifacts are under target/ctrl-g-cancel-20261026/:
+- live-metadata.json and live-responsiveness.json
+- live-wait-chains.jsonl
+- live-observation-1/probes.json
+- old-input-control.json
+- diagnostic-slice.json and coordinator-monitor-tests.log
+- coordinator-wct-self-test.jsonl and coordinator-wct-negative.jsonl
+
+The next useful evidence is a wait-chain snapshot and bounded server probe
+while the actual GUI Emacs is unresponsive, preferably with the triggering
+operation identified. No restart is needed to acquire these diagnostics.
+The root-cause progress ledger intentionally remains incomplete; diagnostic
+readiness does not count as a repair or end-to-end resolution.

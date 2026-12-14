@@ -1,0 +1,574 @@
+#+TITLE: Input rules: half-width symbols in kana modes and auto-pairing brackets
+
+* S1 Rules in the engine
+** S1.1 input-rules.conf (defaults equal the user's Emacs DDSKK config: hankaku and zenkaku symbol tables, bracket pairs) is parsed by the engine with per-line errors; the effective rom-kana rules contain the active symbol table and the rule tree exported to the DLL matches the engine for every configured symbol key in hiragana and katakana
+#+NOTE: IR1 (merged ff005a0..dadca8f; no production change after the round 2 gates): ERT 13/13 (defaults, per-line errors, export cache); TSF parity 525 checks per width, 7 symbols, 0 failures against the stock-DDSKK oracle tables; identical in the round 3 rerun.
+evidence: build/validation/input-rules/ert-input-rules.log sha256=2102bf6c3e3d29407b7433d14b2c88c49459d856c00702c784049b72ae79e014
+evidence: build/validation/input-rules/input-rules-verified.log sha256=6e1d3e56c903ae0d1f5d2cd7643ca4b754cefe7093436a7c9c7d8cd03a1084b6
+evidence: build/validation/input-rules/oracle-hankaku.txt sha256=68f35e30f3123511bf3e932a57943f92108c2129e9ae497c0d8499c6dc2aba71
+evidence: build/validation/input-rules/oracle-zenkaku.txt sha256=44ac9a1f95b5c2924228d42fdae1e3d284afaa11940149ec77453a955bbffec3
+evidence: build/validation/input-rules/round3-input-rules.log sha256=34c349d316655f60b4915a71d22bad290b875b23626bc0b0ca61b8714476a3dd
+** S1.2 Switching width (hankaku/zenkaku) and editing the file take effect without restarting applications (engine reload); a harness run shows the output change after a file edit
+#+NOTE: The TSF input-rules test switches width (hankaku/zenkaku) and edits the file externally in one running application; INPUT_RELOAD OK and the edited PERIOD output are asserted (17 assertions, round 3).
+evidence: build/validation/input-rules/round3-input-rules.log sha256=34c349d316655f60b4915a71d22bad290b875b23626bc0b0ca61b8714476a3dd
+
+* S2 Auto-pair
+** S2.1 In kana modes a configured opener commits open + close with the caret between them (TSF harness BUF and SEL checks); latin mode, ▽/▼ preedit and Backspace follow DDSKK semantics
+#+NOTE: Asserted by the TSF input-rules test (round 3): pair with the caret between, typing inside, Backspace, no pairing in latin mode, katakana. Not asserted yet: openers typed during ▽/▼ preedit, so this stays pending.
+pending
+** S2.2 Caret placement also works in IMM32 applications such as Emacs (IMM32 harness window, or a documented live check)
+#+NOTE: IR1 found no caret control through CUAS in Emacs (E_NOINTERFACE). EP1 (inline protocol v1.1: PAIR <seq> <opener> <closer>, 2 s window) inserts the closer in Emacs with point between; Claude's run on main 828cceb: the real batch-Emacs emacs-pair case (custom << >> pair from a private input-rules.conf) and Emacs ERT 59/59.
+evidence: build/validation/release-828cceb/inline-emacs-pair.log sha256=f728d076cfe2699cd4d2eeea1ca16a4781b3e6c17c51f4bd73b7edc0106de08b
+evidence: build/validation/release-828cceb/ert.log sha256=465805ea9a0fbbbd9c8913e12a6763b47abe72c0d1f9621f7411ce3e924c1f2e
+
+* S3 Editing and live use
+** S3.1 GUI: an input-rules page in the settings editor (symbol rows, pairs, width, auto-pair on/off) with comment-preserving atomic writes and external-edit reload, plus a Start Menu entry
+#+NOTE: nelisp-ime-keymap.exe --rules: rules-editor-self-test (comment kept, atomic writes, external-change conflict) passes in keymap ctest 7/7 (round 3); the cmd checks the live Start Menu entry.
+evidence: build/validation/input-rules/round3-keymap-ctest.log sha256=b3b140bc75873e67f7da696f62accbe0e63aa43742c8f0e8144eafc07264f711
+cmd: test -f "$APPDATA/Microsoft/Windows/Start Menu/Programs/nelisp-ime 入力規則.lnk"
+** S3.2 DDSKK suite, ctest with NELISP_EXECUTABLE and the Emacs integration suite still pass; ordinary-key latency unchanged
+#+NOTE: Round 2 gates on the final production code (ff005a0..dadca8f changed only tests): Emacs integration 33 assertions/5 cases, core hot swap 19, DDSKK suite 45, ctest 9/9. Round 3: ctest 10/10, input rules 17, core hot swap 19 (ordinary-key threshold unchanged, max 7067 us), DDSKK suite 45 with the final suite.
+evidence: build/validation/input-rules/gates-final.log sha256=d023b425f5189c67dce99ee320b57d02770c52d79aaed01e056c38b8489ab306
+evidence: build/validation/input-rules/round3-gates.log sha256=e84e307d8fe1b1f4b9a2acc33ac2f3ef523be1d8adad14f72754656239ce44e0
+evidence: build/validation/input-rules/round3-ctest.log sha256=cfb5c4571ac3d06af3dd18ca35599c6bb08815b5323e94de26201dac7d87e00a
+evidence: build/validation/input-rules/round3-proposal-validation.log sha256=66d3d16332dcab28b9eb5cfbc9cfaa51d49f8bfdaa74525a4e57b5c00679aa51
+** S3.3 Live: deployed without application restarts and the user confirms in Emacs and another application
+#+NOTE: Emacs pairing went live 2026-10-05 22:30 (core-20261005-222957 plus the live Emacs library reload). Waiting for the user's check in Emacs and another application.
+pending
+
+* Worker IR1 investigation notes (2026-10-05)
+- Unchanged-tree reproduction, before source edits:
+  =$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L vendor/ddskk --eval '(progn (require (quote skk)) (let ((rule (assoc "." skk-rom-kana-rule-list))) (princ (format "BASELINE period override=%S expected=\". \"\n" rule)) (unless (equal (nth 2 rule) ". ") (kill-emacs 1))))'=
+  Verbatim final output: =BASELINE period override=nil expected=". "=.
+  Emacs exited 1; one assertion failed. This checks the missing default
+  override, not end-to-end DLL behavior. Vendor lexical-binding warnings
+  preceded the final output.
+- Scope blocker: =windows/host/main.cpp= owns
+  =ApplyEngineEnvFromRegistry= and invokes it before child creation
+  (line 434). Existing bridges include UserJisyoPath and DWORD behavior
+  options, but not InputRulesFile. ENGINE RELOAD queues a replacement
+  (lines 1757-1761), whose environment is assembled by this launch path.
+  The existing registry-to-environment bridge needs an env-first
+  InputRulesFile -> NELISP_IME_INPUT_RULES addition for the requested
+  registry override to reach engine startup and subsequent replacements.
+  This file is explicitly forbidden to IR1; stopped before implementation
+  under the instruction to stop when a fix needs an out-of-scope file.
+  Coordinator integration or an expanded file scope is required.
+- No source changes, builds, CTest, TSF, IMM32, parity, editor, latency,
+  integration, hot-swap, or live deployment checks performed. All criteria
+  remain pending. No background processes started; the batch Emacs process
+  exited. No processes remain from this investigation.
+
+* IR1 implementation evidence (2026-10-05)
+These notes supplement the historical investigation above. The coordinator
+resolved that blocker: InputRulesFile registry support is dropped. The
+engine resolves NELISP_IME_INPUT_RULES, otherwise inherited APPDATA. No
+windows/host/main.cpp edit, live deployment, registration, commit or staging
+was performed. The fixed criteria above are intentionally unchanged.
+
+*** Change locations
+| File and line | Change |
+| engine/skk-input-rules.el:1 | New parser, exact width defaults, line errors, environment path, idempotent rule installation and pair/options/error export. |
+| engine/skk-input-rules.el:14 | Wire export cache invalidated by tree, configuration and punctuation settings. |
+| engine/skk-input-rules.el:34 | Persistent path rebuilding shares unchanged DDSKK branches. |
+| engine/skk-input-rules.el:155 | Configured-prefix guard preserves kana rule dispatch. |
+| engine/skk-input-rules.el:179 | Rule installation restores mode bindings before applying active prefixes. |
+| engine/ddskk-engine.el:122 | Minimal startup load/apply. |
+| engine/ddskk-engine.el:311 | Prefer the effective input-rules tree. |
+| engine/ddskk-engine.el:629 | Existing RULES export calls the new cached exporter. |
+| engine/test-input-rules.el:1 | 13 ERT tests, including export invalidation, session dispatch precedence and comparison with the complete DDSKK compiler. |
+| engine/skk-ime-session.el:217 | Minimal guard lets configured kana prefixes precede the Shift+digit literal fallback; Latin/unconfigured keys retain that fallback. |
+| windows/src/auto_pair.h:1 | New core pair helper interface. |
+| windows/src/auto_pair.cpp:1 | Exported pair installation, kana/terminal-state guards and TSF selection between opener/closer. |
+| windows/src/input_rule_mode.h:1 | New helper lets literal user rules override hardcoded l/L/q/Q mode commands. |
+| windows/src/engine_protocol.h:51 | Closer field in existing internal rule metadata. |
+| windows/src/engine_protocol.cpp:73 | Parse the sixth field only for reserved pair metadata. |
+| windows/src/realtime_frontend.cpp:5 | Include mode helper; exclude reserved metadata from matcher at line 86; mode guards at lines 125, 132 and 147. |
+| windows/src/text_service.h:21 | Include helper and member at line 207. |
+| windows/src/text_service.cpp:1834 | Install pairs alongside the existing exported rules. |
+| windows/src/text_service.cpp:2942 | Pair an opener produced by resolving a pending normal-rule prefix. |
+| windows/src/text_service.cpp:2973 | Minimal terminal commit hook; composition caret offset at line 3061. |
+| windows/CMakeLists.txt:7 | Add only the new auto_pair.cpp core source. |
+| windows/keymap/input-rules.conf:1 | Commented UTF-8 template; quoted spaces and complete default tables. |
+| windows/keymap/rules.h:1 | New document, file path, reload and watcher interfaces. |
+| windows/keymap/rules.cpp:1 | Parser and comment-preserving document edits; runtime path at line 156, reload at 164, debounced watcher at 189. |
+| windows/keymap/rules_editor.cpp:1 | Japanese rules window/page, row editing, atomic save, external conflict/reload and 27 hidden UI checks. |
+| windows/keymap/editor.cpp:4 | Rules include; page button at line 385 and click handler at 472. |
+| windows/keymap/runner.cpp:14 | Rules include; watcher member/timer and --rules entry point. |
+| windows/keymap/CMakeLists.txt:4 | Generate template include, add rules sources and rules-editor-self-test. |
+| windows/keymap/test-rules-self.ps1:1 | Private settings/file hidden GUI gate and cleanup. |
+| windows/keymap/New-RulesShortcut.ps1:1 | Explicit operator shortcut helper targeting --rules. |
+| windows/test-host/input-rules/CMakeLists.txt:1 | Separate real-TSF fixture generated from the unchanged shared host. |
+| windows/test-host/input-rules/actions.h:1 | Application-owned text editing, private resident lifecycle, file edits/reload and optional generic provider warm-up. |
+| windows/test-host/input-rules/probe.cpp:1 | Engine-export versus production DLL matcher oracle, both kana modes, pair guards and literal mode-key overrides. |
+| windows/test-host/input-rules/imm32_host.cpp:1 | Real legacy EDIT/CUAS probe without SendInput or system TIP registration. |
+| windows/test-host/input-rules/test-input-rules.ps1:1 | Private TSF, width reload, file edit, pair-off and both-width parity gate. |
+| windows/test-host/input-rules/check-modes.ps1:1 | Exact preedit/candidate BUF, SEL and COMP assertions. |
+| README.org:123 | Format, editor, runtime file resolution, unsupported registry override, reload and explicit IMM32/region limitations. |
+| tools/ai/input-rules-progress.org:23 | Historical red reproduction and appended implementation evidence only. |
+
+*** Gate commands and recorded results
+All runtime commands pass the external runtime through an invocation
+parameter. Below, =$Runtime= denotes that supplied executable, =$Root=
+the current worktree, =$Core= =build/w/Release=, =$Rules=
+=build/input-rules/Release=, and =$Keymap=
+=build/keymap/Release/nelisp-ime-keymap.exe=. These notation substitutions
+avoid embedding machine-specific executable paths in repository files.
+Logs under ignored build/ preserve the full output.
+
+- Core configure/build:
+  =cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64 -DNELISP_EXECUTABLE=$Runtime=
+  and =cmake --build build/w --config Release=; exit 0.
+  Evidence: build/config.log, build/build.log.
+- Keymap configure/build:
+  =cmake -S windows/keymap -B build/keymap -G "Visual Studio 17 2022" -A x64=
+  and =cmake --build build/keymap --config Release=; exit 0.
+  Evidence: build/keymap-config.log, build/keymap-build.log.
+- Extra fixture configure/build:
+  =cmake -S windows/test-host/input-rules -B build/input-rules -G "Visual Studio 17 2022" -A x64=
+  and =cmake --build build/input-rules --config Release=; exit 0.
+  Final target (output path abbreviated):
+  =input-rules-probe.vcxproj -> ...\build\input-rules\Release\input-rules-probe.exe=.
+  Evidence: build/input-rules-config.log, build/input-rules-build.log.
+- Input ERT:
+  =$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L vendor/ddskk -L engine -l engine/test-input-rules.el -f ert-run-tests-batch-and-exit=
+  exit 0. Verbatim tail:
+  =Ran 13 tests, 13 results as expected, 0 unexpected (2026-10-05 15:20:12+0900, 0.629607 sec)=.
+  Earlier revisions passed 11 and 12 tests; current output is build/ert-input-rules.log.
+- Framework ERT:
+  =$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L framework/src -L engines/lattice/src -l framework/test/nelisp-ime-stateline-test.el -l framework/test/nelisp-ime-stateline-conformance-test.el -f ert-run-tests-batch-and-exit=
+  exit 0. Verbatim tail:
+  =Ran 31 tests, 31 results as expected, 0 unexpected (2026-10-05 12:15:37+0900, 0.056107 sec)=.
+  Evidence: build/ert-framework.log.
+- Lattice ERT:
+  =$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L framework/src -L engines/lattice/src -l engines/lattice/test/nelisp-ime-lattice-test.el -f ert-run-tests-batch-and-exit=
+  exit 0. Verbatim tail:
+  =Ran 14 tests, 14 results as expected, 0 unexpected (2026-10-05 12:15:37+0900, 0.032266 sec)=.
+  Evidence: build/ert-lattice.log.
+- Core CTest: =ctest --test-dir build/w -C Release --output-on-failure=.
+  Last recorded exit 0, verbatim tail:
+  =100% tests passed, 0 tests failed out of 9=
+  =Total Test time (real) = 112.91 sec=.
+  NELISP_EXECUTABLE was configured; ddskk-engine-e2e-test passed in 104.92 sec
+  against its unchanged 120-second timeout. Earlier runs passed all 9
+  in 60.67 and 36.82 seconds. Evidence: build/ctest-final.log.
+- Keymap CTest:
+  =ctest --test-dir build/keymap -C Release --output-on-failure -E private-install=,
+  exit 0. Verbatim tail:
+  =100% tests passed, 0 tests failed out of 7=
+  =Total Test time (real) = 20.70 sec=.
+  Details: =rules hidden self-test: PASS checks=27 failures=0 hooks=0 SendInput=0=;
+  =S2.1 events=1000000 p50_us=8 p99_us=17.7 outputs=2000000=.
+  The eighth test, private-install, invokes install scripts and was excluded
+  to obey the explicit prohibition. Evidence: build/keymap-final.log and
+  build/keymap/Testing/Temporary/LastTest.log.
+- Shortcut helper, private destination only:
+  =powershell -NoProfile -ExecutionPolicy Bypass -File windows/keymap/New-RulesShortcut.ps1 -Executable $Keymap -Directory build/private-shortcuts=,
+  followed by COM target/argument inspection; exit 0, verbatim tail
+  =PASS private shortcut assertions=2=. Evidence: build/shortcut.log.
+- TSF preedit/candidate: =windows/test-host/run-harness.ps1 -Script 'K a PAREN BRACKET CTRLG CTRLG APPCLEAR K a SPACE WAIT3000 BRACKET WAIT500' -RepositoryPath $Root -DllPath $Core/ddskk-ime.dll -EngineHostPath $Core/ddskk-engine-host.exe -EngineExecutablePath $Runtime -TsfHostExe $Rules/input-rules-host.exe -ColdLoadSleepSec 45=,
+  private missing rules file and NELISP_TEST_PROVIDER_WARMUP=1; harness exit 0.
+  =powershell -NoProfile -File windows/test-host/input-rules/check-modes.ps1 -LogPath build/pair-modes.log=
+  exit 0, tail =PASS input rules preedit/candidate assertions=4=.
+  Corrupting the expected candidate glyph produced exit 1:
+  =Pair mode mismatch: AFTER WAIT3000 BUF=\[\u25bc\u868a\] SEL=2,2 COMP=0,2=.
+  Evidence: build/pair-modes-check.log, build/pair-modes-negative.log.
+- IMM32: same private run-harness parameters, -TsfHostExe
+  =$Rules/input-rules-imm32.exe= and -Script PAREN; exit 1.
+  Verbatim probe tail:
+  =IMM32 himc=1 textstore=CUAS SendInput=0=
+  =HR IMM32_CUAS=80004002=
+  =IMM32 pair caret: FAIL=.
+  No focused CUAS document/context was available before key dispatch.
+  This does not establish caret behavior in Emacs. No injected-key fallback
+  was added without a validating application path. Evidence: build/imm32.log.
+
+*** Retained failures and limits
+- The full feature command is =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-input-rules.ps1 -BuildDirectory $Core -RulesBuildDirectory $Rules -KeymapExe $Keymap -EngineExecutablePath $Runtime -ColdLoadSleepSec 45=.
+  Historical logs retain the missing-file native reader failure, the two
+  zenkaku exclamation parity failures, watcher reload failures and pair-off
+  publication failure. Fixes are the native syscall reader, kana-prefix
+  binding installation, path/export caching, and separating watcher/direct
+  triggers in the fixture. No existing test threshold was changed.
+  build/input-rules-suite.log: hankaku =INPUT_PARITY checks=520 symbols=7 failures=0=;
+  zenkaku =INPUT_PARITY checks=520 symbols=7 failures=2= before the binding fix.
+  build/input-rules-optimized.log: =Input rules assertion: watcher width reload=.
+  build/input-rules-cached.log: =Input rules pair-off final buffer: AFTER PAREN BUF=[(. {｛。EDIT ()｝}」)] SEL=12,12 COMP=-=.
+- Prior parity negative control replaced STATE hiragana with STATE latin in
+  a private oracle, then ran =$Rules/input-rules-probe.exe <bad-oracle>=:
+  exit 1, tail =INPUT_PARITY checks=520 symbols=7 failures=263=.
+  Evidence: build/parity-negative.log.
+- Live acceptance S3.3 was not attempted: this lane explicitly forbids live
+  settings, deployment, registration and processes belonging to others.
+  Active-region wrapping is omitted as authorized. IMM32 S2.2 remains open.
+
+*** Final serialized regression commands
+These invocations follow the feature runs without another IR1 engine suite
+running concurrently. The private missing file override is used for Emacs
+integration, hot-swap and CTest. DDSKK behavior uses a private two-line file
+=width = hankaku= / =auto-pair = no= because its existing expected buffers
+pre-date pairing; enabled pairing has separate exact BUF/SEL coverage.
+The extended TSF fixture optionally performs the generic throwaway =ai=
+conversion/registration warm-up authorized in the brief, never a fixture
+candidate or tested buffer. All existing assertions/waits/thresholds remain.
+
+- =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-emacs-integration.ps1 -DllPath $Core/ddskk-ime.dll -TsfHostExe $Rules/input-rules-host.exe -EngineHostPath $Core/ddskk-engine-host.exe -EngineExecutablePath $Runtime -RepositoryPath $Root -ColdLoadSleepSec 45=,
+  NELISP_TEST_PROVIDER_WARMUP=1; exit 0. Verbatim tail:
+  =DEADPID PASS assertions=1=
+  =PASS emacs integration assertions=33 cases=5=.
+  Evidence: build/emacs-integration-serialized-final.log. An earlier run also
+  passed 33; concurrent/previous final attempts failed =Reading / candidate /
+  committed states not published= (build/emacs-integration-concurrent.log).
+- =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-core-hot-swap.ps1 -BuildDirectory $Core -EngineExecutablePath $Runtime -RepositoryPath $Root -ColdLoadSleepSec 45=;
+  exit 0. Verbatim tail:
+  =PASS core hot swap assertions=19 processes=1 ordinary_max_us=7527=.
+  Evidence: build/core-hot-swap-serialized-final.log. Earlier pass was
+  19 assertions / 8134 us; the concurrent attempt failed =Keys were lost or
+  reordered= (build/core-hot-swap-concurrent.log). Private CORE actions call
+  the core-deployment functions; no deploy-live/rollback-live script was run.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-ddskk-behavior.ps1 -DllPath $Core/ddskk-ime.dll -TsfHostExe $Rules/input-rules-host.exe -EngineHostPath $Core/ddskk-engine-host.exe -EngineExecutablePath $Runtime -RepositoryPath $Root -ColdLoadSleepSec 45=.
+  An earlier warmed run exited 0, verbatim table:
+  =Result CtrlGMaxMs Assertions=
+  =PASS        0.925         45= (build/behavior-warmed.log).
+  Raw and pair-off-only attempts failed registration/initial conversion;
+  subsequent concurrent and one serialized attempt failed
+  =DDSKK behavior failed: candidate traversal beyond four=
+  (build/behavior-concurrent.log, build/behavior-serialized.log).
+  Failure outputs do not print the completed assertion count.
+- The post-session-guard feature run retained exit 1:
+  =Input rules assertion: external custom symbol after ENGINE RELOAD=
+  (build/input-rules-session-guard.log). Width publication succeeded;
+  the custom replacement took 58.5 seconds and was superseded by the next
+  edit. The 45-second waits were not lengthened. An earlier complete TSF
+  portion passed the exact final pair-off BUF/SEL check, but its subsequent
+  zenkaku parity found the session-level Shift+digit bypass fixed at
+  engine/skk-ime-session.el:217. Current native parity is still to be recorded.
+- Current matcher negative control: replace STATE hiragana with STATE latin
+  in the private hankaku oracle and invoke =$Rules/input-rules-probe.exe
+  build/input-rules-results/oracle-bad-current.txt=; exit 1 as required.
+  Verbatim tail: =INPUT_PARITY checks=525 symbols=7 failures=263=.
+  Evidence: build/parity-negative-current.log.
+- Final DDSKK behavior invocation above exited 0. Verbatim table:
+  =Result CtrlGMaxMs Assertions=
+  =------ ---------- ----------=
+  =PASS        0.746         45=.
+  Evidence: build/behavior-serialized-final.log.
+- Final =ctest --test-dir build/w -C Release --output-on-failure= exited 0:
+  =9/9 Test #9: ddskk-engine-e2e-test ..............   Passed   19.91 sec=
+  =100% tests passed, 0 tests failed out of 9=
+  =Total Test time (real) =  23.71 sec=.
+  Evidence: build/ctest-serialized-final.log. The configured external runtime
+  and unchanged 120-second e2e timeout were used. The four sequential gates
+  together ended =GATES failures=0 gates=4= (build/gates-final.log).
+
+*** Final feature result and artifact hashes
+- The unchanged full feature command above, after the session guard, exited
+  0. Verbatim tail (build/input-rules-verified.log):
+  =INPUT_PARITY checks=525 symbols=7 failures=0=
+  =INPUT_PARITY checks=525 symbols=7 failures=0=
+  =PASS input rules assertions=17 widths=2 hooks=0 SendInput=0=.
+  Both widths include every configured default symbol key in hiragana and
+  katakana. The extra checks cover mode exclusions and literal l/L/q/Q
+  matcher overrides. The same TSF application survives width, external-file
+  and auto-pair changes. Its exact final snapshot is
+  =AFTER PAREN BUF=[(. {｛。EDIT (｝}」)] SEL=12,12 COMP=-=.
+  No 45-second reload wait, existing latency threshold or assertion was
+  weakened. Earlier timing failures are preserved rather than overwritten.
+- Remaining acceptance gaps: IMM32 caret placement S2.2 is not demonstrated;
+  the CUAS probe fails before obtaining a context. No injected fallback is
+  implemented. Live S3.3 is coordinator/user work because lane instructions
+  forbid touching live settings/deployment/processes. The private-install
+  keymap gate is excluded because it invokes prohibited install scripts.
+- =git -c safe.directory=<current-worktree> diff --check= exited 0, no
+  whitespace errors. The diff contains no windows/host/main.cpp, shim or
+  exported ABI change. New/untracked implementation files remain unstaged.
+- SHA256 evidence (relative paths, hashes from Get-FileHash):
+  | Artifact | SHA256 |
+  | build/ert-input-rules.log | 2102BF6C3E3D29407B7433D14B2C88C49459D856C00702C784049B72AE79E014 |
+  | build/input-rules-verified.log | 6E1D3E56C903AE0D1F5D2CD7643CA4B754CEFE7093436A7C9C7D8CD03A1084B6 |
+  | build/input-rules-results/tsf.log | 1E0F604109C05CDA9D9FB1B4B5E599A5A0BAA06CD5AA5550AB80BD07E9DADBD8 |
+  | build/input-rules-results/oracle-hankaku.txt | 68F35E30F3123511BF3E932A57943F92108C2129E9AE497C0D8499C6DC2ABA71 |
+  | build/input-rules-results/oracle-zenkaku.txt | 44AC9A1F95B5C2924228D42FDAE1E3D284AFAA11940149EC77453A955BBFFEC3 |
+  | build/gates-final.log | D023B425F5189C67DCE99EE320B57D02770C52D79AAED01E056C38B8489AB306 |
+  | build/keymap-final.log | FE91024D2869274A35716C635CC12A8E868D9CA1C9C5B4E3D0A2CF1309A65777 |
+  | build/imm32.log | ED9694A77AF3EA768CB5B6E351001690C8F75FC58DB4C420CB892BF8E0257F20 |
+- Final owned-process audit extracted HARNESS_HOST/CHILD/TSF, warming child
+  and INPUT_WATCH IDs from this lane's build logs. It compared current
+  executable names and creation times against the last completed feature
+  run to reject reused PIDs. Exit 0, verbatim tail:
+  =PASS tracked IR1 process cleanup ids=146 host_runtime_resident_alive=0=
+  =Reused IDs excluded=2= (build/process-cleanup.log).
+  No tracked IR1 host/runtime/resident remains. The earlier matching IDs
+  45256 and 55996 had explicit child-exit records and were subsequently
+  reused by shell/console processes; another briefly matching host ID
+  started after IR1's final test. None was stopped. The live host/keymap and
+  other worker hosts were left untouched. A Win32_Process command-line
+  query was denied; unrecorded protected runtime IDs were not assumed to
+  belong to IR1 and were not killed. CTest's e2e fixture also uses its own
+  kill-on-close job for its host/descendants.
+
+* IR1 round 3: registration investigation (6ef183b)
+- Rebuilt unchanged main with the external NELISP_EXECUTABLE in build/w.
+  Source tree was clean before reproduction; no live settings/processes or
+  deployment scripts were touched.
+- Reproduction command (same variable notation as above):
+  =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-ddskk-behavior.ps1 -RepositoryPath $Root -ColdLoadSleepSec 45 -DllPath $Core/ddskk-ime.dll -TsfHostExe $Core/tsf-host.exe -EngineHostPath $Core/ddskk-engine-host.exe -EngineExecutablePath $Runtime=.
+  NELISP_IME_INPUT_RULES points to a missing private build file, exercising
+  default auto-pair=yes; DDSKK_HARNESS_DIAGNOSTICS=1. Exit 1. Verbatim tail:
+  =DDSKK behavior failed: registration confirm=.
+  Full output: build/round3-behavior-red.log.
+- Exact relevant snapshots:
+  =AFTER S9 BUF=[蚊消えるかなカナ佳奈0123456789!@#$%^&*()] SEL=29,29 COMP=-=
+  =AFTER WAIT500 BUF=[蚊消えるかなカナ佳奈0123456789!@#$%^&*(てすと)] SEL=32,32 COMP=-=.
+  SETTLE at registration confirmation succeeds (359 ms, quiet 100 ms,
+  provider_idle=1). Registration commits one word, ends its composition and
+  leaves the pre-existing closer intact. The suite's registration regex
+  requires the registered word at the end of the entire document, so that
+  closer causes the failure. This is not evidence of duplicated registration.
+- The previous IR1 45/45 behavior evidence used auto-pair=no. It therefore
+  failed to expose the default-on suite incompatibility. That distinction
+  matters; the earlier green is not a default-on acceptance result.
+- Original scope allows only new test-host files. Asked the coordinator
+  whether to preserve requested default pairing and isolate the suite's
+  literal-key episode before registration (an existing-test edit), or change
+  the pairing requirement. No production semantics or existing assertions
+  have been changed while this scope/behavior decision is pending.
+- windows/test-host/input-rules/test-registration.ps1:1 adds independent
+  default-pair-on registration coverage in an empty context and inside an
+  existing pair. Both episodes must actually enter registration; it asserts
+  exact text, caret, ended composition and no duplicated registered word.
+- Independent registration command:
+  =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-registration.ps1 -BuildDirectory $Core -RulesBuildDirectory $Rules -EngineExecutablePath $Runtime -ColdLoadSleepSec 45=;
+  exit 0, verbatim tail:
+  =PASS registration default-pair-on assertions=5 contexts=2 SendInput=0=.
+  Exact settled snapshots include
+  =AFTER SETTLE30000 BUF=[てすと] SEL=3,3 COMP=-=
+  and =AFTER SETTLE30000 BUF=[(てすと)] SEL=4,4 COMP=-=.
+  Each reading independently produced STATE registration; diagnostics and
+  snapshots are in build/round3-registration/registration.log. S9 and PAREN
+  both map to Shift+VK_9 on this layout; skipping only the suite token would
+  be an invalid production special case.
+- =ctest --test-dir build/w -C Release --output-on-failure= with the configured
+  external NELISP_EXECUTABLE and private missing input file: exit 0.
+  Verbatim tail:
+  =10/10 Test #10: ddskk-engine-e2e-test ..............   Passed   20.90 sec=
+  =100% tests passed, 0 tests failed out of 10=
+  =Total Test time (real) =  23.88 sec=.
+  Evidence: build/round3-ctest.log. Current main includes the tenth host UTF-8
+  protocol test; the older nine-test count above is historical.
+- Reconfigured/rebuilt standalone keymap and input-rules fixture projects;
+  both builds exit 0 (build/round3-keymap-build.log,
+  build/round3-input-build.log). Keymap command
+  =ctest --test-dir build/keymap -C Release --output-on-failure -E private-install=
+  exits 0, verbatim tail:
+  =100% tests passed, 0 tests failed out of 7=
+  =Total Test time (real) =   6.45 sec=.
+  Evidence: build/round3-keymap-ctest.log. The install gate is still excluded
+  under the original explicit prohibition.
+- Input-rules command remains
+  =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-input-rules.ps1 -BuildDirectory $Core -RulesBuildDirectory $Rules -KeymapExe $Keymap -EngineExecutablePath $Runtime -ColdLoadSleepSec 45=.
+  Round 3 exit 0, verbatim tail:
+  =INPUT_PARITY checks=525 symbols=7 failures=0=
+  =INPUT_PARITY checks=525 symbols=7 failures=0=
+  =PASS input rules assertions=17 widths=2 hooks=0 SendInput=0=.
+  Evidence: build/round3-input-rules.log.
+- =powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/test-core-hot-swap.ps1 -BuildDirectory $Core -EngineExecutablePath $Runtime -RepositoryPath $Root -ColdLoadSleepSec 45=,
+  private missing input file; exit 0. Verbatim tail:
+  =PASS core hot swap assertions=19 processes=1 ordinary_max_us=7067=.
+  Evidence: build/round3-hot-swap.log. Sequential batch finished
+  =GATES failures=0 gates=3= (build/round3-gates.log).
+- Prepared build/round3-suite-isolation.patch (two token-list edits, no
+  assertion/config/threshold changes). It wraps the literal/navigation
+  episode in CTX2 ... CTX1. =git apply --check= exits 0. This is a review
+  artifact only; the existing shared suite remains untouched pending scope.
+- Validated that proposal in a generated private copy, retaining the entire
+  original assertion block, default auto-pair=yes and SETTLE30000 limits.
+  The copy only changes CTX2/CTX1 episode boundaries plus harness/fixture
+  path resolution needed for its build-directory location. Command:
+  =powershell -NoProfile -ExecutionPolicy Bypass -File build/round3-propose-suite.ps1 -Runtime $Runtime=.
+  Exit 0, verbatim tail:
+  =Result CtrlGMaxMs Assertions=
+  =------ ---------- ----------=
+  =PASS        0.698         45=.
+  Evidence: build/round3-proposal-validation.log and
+  build/round3-proposed-suite.log. The two proposed source changes are at
+  windows/test-host/test-ddskk-behavior.ps1:40 and :41, but are not applied.
+  No production engine/DLL fix is warranted by these traces: removing the
+  closer or moving the caret past it would contradict the requested pairing
+  behavior. The remaining blocker is permission to change the existing
+  shared suite under the original new-test-files-only scope.
+- Integrity check compares the original and proposed assertion blocks from
+  =$script:behaviorText == onward as exact strings; exit 0, tail
+  =PASS proposal assertion block unchanged=
+  (build/round3-assertion-integrity.log). =git diff --check= exits 0 and the
+  index is empty. Tracked source changes in this round are this ledger only;
+  the new registration test is untracked/unstaged. No commit was created.
+- Round 3 process audit: exit 0, verbatim tail
+  =PASS tracked IR1 process cleanup ids=165 host_runtime_resident_alive=0=
+  (build/round3-cleanup.log). No recorded IR1 host/runtime/resident remains;
+  live/other-worker processes were not stopped.
+
+* IR3 (2026-10-08): watcher reload on main 4da84de
+
+** Reproduction and attribution
+- Before edits, configured/built windows into build/w, input-rules into
+  build/input-rules, and keymap into build/keymap (VS 2022 x64 Release).
+- Unchanged gate command (exit 1, zero assertions reached):
+  #+begin_src powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-input-rules.ps1 -BuildDirectory build/w/Release -RulesBuildDirectory build/input-rules/Release -KeymapExe build/keymap/Release/nelisp-ime-keymap.exe -EngineExecutablePath $Runtime -ColdLoadSleepSec 45
+  #+end_src
+  Error tail (paths normalized):
+  #+begin_example
+  powershell.exe : New-Item : Access to the registry key 'HKEY_CURRENT_USER\Software\NativeIME-test-fb3f312d3f2c' is
+  denied.
+      + FullyQualifiedErrorId : NativeCommandError
+  #+end_example
+  The runtime argument above is abbreviated as $Runtime; no
+  production or test source hard-codes it. Harness registry setup failed
+  before starting any host/runtime/TSF/resident process.
+- Read the provided coordinator assertion log and its saved
+  build/input-rules-results/tsf.log. The latter has the checkpoint:
+  =AFTER CURLY BUF=[(. {「」}」)] SEL=5,5 COMP=-=, followed by
+  =AFTER PERIOD BUF=[(. {「。」}」)] SEL=6,6 COMP=-= and a final
+  =AFTER PAREN BUF=[(. {「。EDIT 9」}」)] SEL=12,12 COMP=-=.
+  Thus this saved run did reload period/custom rules. The wrong bracket
+  and literal 9 strongly indicate lost synthetic Shift, rather than a
+  missing AFTER CURLY line. TestKeyDown took 29485 us on that CURLY;
+  ordinary keys took microseconds. This is inference from the trace,
+  not a locally reproduced keyboard-state observation.
+- Code-level bisect: 55a9428 has parent 1f94359. Its diff replaces
+  per-key engine_.RomajiRules() with a one-shot activation export and
+  fallback_rules_loaded_. Once set, that latch ignores every subsequent
+  engine reload. This is a definite production defect introduced by TL1,
+  but cannot explain the earlier reported failure at its parent 1f94359.
+- At 1f94359 the engine path still fetches current rules on each key.
+  LF2 352bcd2 adds the local-index path but retains that engine fallback;
+  LF5 090216a pins rules to the base, whose identity includes the complete
+  rule export. LocalPublicationLoop includes rules in base_identity, and
+  Publish hashes rules and rebuilds the base for rules-only changes.
+  No local publication change is needed based on this analysis and the
+  new passing rules-only publication checks. The first commit exposing
+  the earlier synthetic modifier drift is NOT established in this sandbox.
+
+** Changes (unstaged; no commit)
+- windows/src/text_service.cpp:304,1241,1304,2145,2430 and
+  windows/src/text_service.h:361: replace the one-shot/latch with a
+  continuously refreshed immutable export and last-adopted pointer.
+  Pipe I/O stays on a separate client/thread; unchanged tables preserve
+  identity. Adopt only outside native/provider/local episodes. A weak
+  holder stops refresh after deactivation/destruction while a module
+  lease protects the worker until it exits (bounded pending I/O remains).
+- windows/test-host/input-rules/CMakeLists.txt:6: reapply each synthetic
+  token's complete keyboard state between TestKeyDown and KeyDown.
+  INPUT_KEYSTATE diagnostics record observed/expected Shift before the
+  repair, allowing Claude to confirm or refute the inferred drift.
+  No assertions, thresholds, live settings, shared harness, ABI or shim
+  were changed.
+- windows/test-host/input-rules/test-reload.ps1:1: focused integration
+  regression: keep one context/app alive through watcher width reload,
+  custom symbol explicit reload, and pair-off reload; assert all five
+  exact buffer/caret checkpoints with LocalConversion=0 and =1.
+  Expected success: =PASS input rules reload assertions=12 paths=2 hooks=0 SendInput=0=.
+- windows/test/local_conversion_test.cpp:96: five checks prove unchanged
+  dictionaries/learning plus changed rules rebuild the base, expose the
+  new parsed width, preserve pinned old rules, and allow restoring rules.
+- This ledger records findings, commands, limits, and coordinator follow-up.
+
+** Executed validation
+- =cmake -S windows -B build/w -G "Visual Studio 17 2022" -A x64=,
+  =cmake --build build/w --config Release=; exit 0. Final build tail (paths normalized):
+  #+begin_example
+  tsf-host.vcxproj -> <worker>\build\w\Release\tsf-host.exe
+  #+end_example
+  Existing MSVC C4244 warnings in engine_protocol.cpp remain.
+- =cmake -S windows/test-host/input-rules -B build/input-rules -G "Visual Studio 17 2022" -A x64=,
+  =cmake --build build/input-rules --config Release=; exit 0. Final tail:
+  #+begin_example
+  input-rules-probe.vcxproj -> <worker>\build\input-rules\Release\input-rules-probe.exe
+  #+end_example
+- =cmake -S windows/keymap -B build/keymap -G "Visual Studio 17 2022" -A x64=,
+  =cmake --build build/keymap --config Release=; exit 0. Keymap built,
+  no keymap tests or installation scripts were run.
+- =ctest --test-dir build/w -C Release=; blocked in run-isolated-test.ps1
+  at private New-Item for every test (test binaries never launched).
+  Verbatim summary tail:
+  #+begin_example
+  0% tests passed, 10 tests failed out of 10
+  Total Test time (real) =   2.91 sec
+  #+end_example
+  Evidence: build/ir3-ctest.log and build/w/Testing/Temporary/LastTest.log.
+- Rebuilt the focused unit executable:
+  =cmake --build build/w --config Release --target nativeime-local-conversion-test=,
+  exit 0. Ran it directly with private env paths/key/pipe:
+  #+begin_src powershell
+  $env:NATIVEIME_REGISTRY_KEY='Software\NativeIME-test-ir3-direct'
+  $env:DDSKK_PIPE_NAME='\\.\pipe\nativeime-test-ir3-direct'
+  $env:LOCALAPPDATA=(Join-Path (Get-Location) 'build/ir3-direct-data')
+  $env:DDSKK_USER_JISYO=(Join-Path $env:LOCALAPPDATA 'user.jisyo')
+  build/w/Release/nativeime-local-conversion-test.exe build/ir3-local-unit
+  #+end_src
+  Exit 0, verbatim complete output (build/ir3-local-unit.log):
+  #+begin_example
+  PASS rules-only publication checks=5
+  PASS local conversion 178 checks (4 corrupt/source negative controls)
+  #+end_example
+  =build/w/Release/ddskk-realtime-frontend-test.exe= with the same private
+  environment also exited 0, stdout empty (it has no success count).
+- ERT commands, each prefixed with the required HOME assignment:
+  #+begin_src powershell
+  $env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L framework/src -L engines/lattice/src -l framework/test/nelisp-ime-stateline-test.el -l framework/test/nelisp-ime-stateline-conformance-test.el -f ert-run-tests-batch-and-exit
+  $env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L framework/src -L engines/lattice/src -l engines/lattice/test/nelisp-ime-lattice-test.el -f ert-run-tests-batch-and-exit
+  #+end_src
+  Both exit 0. Verbatim tails (build/ir3-ert-*.log):
+  #+begin_example
+  Ran 31 tests, 31 results as expected, 0 unexpected (2026-10-08 00:16:56+0900, 0.051539 sec)
+  Ran 14 tests, 14 results as expected, 0 unexpected (2026-10-08 00:16:56+0900, 0.033610 sec)
+  #+end_example
+- New TSF gate attempted with the same parameters as reproduction, replacing
+  test-input-rules.ps1 by test-reload.ps1; exit 1, zero assertions reached:
+  #+begin_example
+  powershell.exe : New-Item : Access to the registry key 'HKEY_CURRENT_USER\Software\NativeIME-test-fa33a5a3e822' is
+  denied.
+      + FullyQualifiedErrorId : NativeCommandError
+  #+end_example
+  This attempt preceded the final diagnostic-only fixture addition.
+- =git -c safe.directory=<worker> diff --check=:
+  exit 0, no diff errors. Git warns that the user's global ignore file is
+  unreadable. The index is empty. No hosts/runtime/residents were started;
+  both batch Emacs commands and all direct tests exited. No owned process
+  remains. Existing user/other-worker processes were not stopped.
+
+** Exactly what Claude must run
+Use a registry-capable coordinator shell, from this worker checkout, with
+the runtime supplied as a variable. The harness owns private registry,
+pipe, dictionary and process cleanup. No live deployment is required.
+#+begin_src powershell
+${Runtime}=$env:IR3_ENGINE_EXECUTABLE
+cmake --build build/w --config Release
+cmake --build build/input-rules --config Release
+ctest --test-dir build/w -C Release
+$env:DDSKK_HARNESS_DIAGNOSTICS='1'
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-input-rules.ps1 -BuildDirectory build/w/Release -RulesBuildDirectory build/input-rules/Release -KeymapExe build/keymap/Release/nelisp-ime-keymap.exe -EngineExecutablePath $Runtime -ColdLoadSleepSec 45
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-reload.ps1 -BuildDirectory build/w/Release -RulesBuildDirectory build/input-rules/Release -KeymapExe build/keymap/Release/nelisp-ime-keymap.exe -EngineExecutablePath $Runtime -ColdLoadSleepSec 45
+#+end_src
+Expected existing gate: assertions=17 widths=2; focused gate: assertions=12
+paths=2; CTest: 10/10. These results have NOT been observed here.
+
+For historical attribution, Claude should build 1f94359 and 55a9428 in
+separate coordinator-owned isolated worktrees and build directories,
+without applying this production patch. Use the current patched fixture
+for both to remove the modifier confound:
+#+begin_src powershell
+# Set $RevisionRoot to each isolated historical worktree in turn.
+# Set $RevisionBuild to its dedicated build directory.
+cmake -S "$RevisionRoot/windows" -B $RevisionBuild -G 'Visual Studio 17 2022' -A x64
+cmake --build $RevisionBuild --config Release
+powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-host/input-rules/test-reload.ps1 -BuildDirectory "$RevisionBuild/Release" -RulesBuildDirectory build/input-rules/Release -KeymapExe build/keymap/Release/nelisp-ime-keymap.exe -EngineExecutablePath $Runtime -ColdLoadSleepSec 45
+#+end_src
+Prediction: 1f94359 engine path adopts watcher rules; 55a9428 engine path
+fails because its one-shot export stays stale. Inspect INPUT_KEYSTATE on
+post-reload shifted keys for shift=0 expected=1. To locate the earlier
+timing-dependent fixture failure, run the ORIGINAL fixture/gate with
+diagnostics at fda22d8 (S1), 87618f6 / 352bcd2 (LF2 boundary),
+1a48fa4 (LF3/4 fixes), 630b122 / 090216a (LF5 boundary), and 1f94359.
+Do not attribute that earlier failure to TL1 without these runs.

@@ -28,6 +28,8 @@
 class LangBarButtonHandler {
  public:
   virtual void SelectInputEngine(bool ddskk) = 0;
+  virtual void SelectEngineId(const std::string& id) = 0;
+  virtual void ReloadEngine() = 0;
   virtual void ToggleInputMode() = 0;
   virtual void ShowSettings() = 0;
   // Routes a right-click mode selection from the input-mode item's menu
@@ -67,6 +69,7 @@ class LangBarButton final : public ITfLangBarItemButton, public ITfSource {
   LangBarButton(LangBarButtonHandler* handler, REFGUID item_guid,
                DWORD style, std::wstring display_name, Kind kind);
 
+  void DetachHandler() { handler_ = nullptr; }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override;
   ULONG STDMETHODCALLTYPE AddRef() override;
   ULONG STDMETHODCALLTYPE Release() override;

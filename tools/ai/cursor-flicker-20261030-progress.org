@@ -1,0 +1,11 @@
+#+TITLE: Stabilize the Emacs IME cursor color
+
+* S1 Cursor color updates
+** S1.1 Reproduce competing color updates with synthetic state
+#+NOTE: Actual metadata trace also captured seven alternating cyan/red transitions. Captured 200 events; 64 additional events were dropped at the cap. Synthetic old fixture reproduced the stale fallback.
+evidence: target/cursor-flicker-20261030/trace.el sha256=50a667d91763ffd09077c9f84732a256a85028a98dbfb0db4d4528146a38ddca
+** S1.2 Correct the responsible updater and pass focused regressions
+#+NOTE: Synthetic old fixture writes 3 times; corrected native-enabled path writes 0; native-disabled fallback writes 3. Live native-enabled advice also verified to write 0. Config files match the tested candidate.
+evidence: ../../capture/init.org sha256=e864eaa8cdbbe31467a7081d3096dbe389bed65c0b7719cd044397dc8833dd6c
+** S1.3 Verify stable cursor colors during actual typing
+pending

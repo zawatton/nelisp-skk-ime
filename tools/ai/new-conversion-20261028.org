@@ -1,0 +1,76 @@
+#+TITLE: Slow new conversion investigation: measured boundaries and remaining gap
+#+DATE: 2026-10-28
+
+* Status
+The reported long Space-to-visible delay remains unresolved. Bounded synthetic
+dictionary/provider requests did not reproduce seconds of conversion work.
+These are component timings, not a measurement of the user's complete TSF and
+Emacs display path. The remaining prerequisite is the actual slow reading and
+its observed delay, or a metadata trace during a real slow conversion.
+
+* Installed configuration and scope
+The installed seven-line server configuration parses as dictionary, port 1179,
+autostart 1, local backend 1, Google backend 0, MeCab 0, TTL 86400. The second
+1 is autostart/local, not proof that Google is enabled. Two dictionaries exist.
+The installed server sources match its build manifest. Disk configuration was
+verified; an unrelated runtime environment override was not established.
+
+Six synthetic standard UTF-8 SKK lookups were sent to the already-running local
+server, without flushing caches or printing candidates. They took 2.32-13.40 ms.
+These keys may already have been cached or indexed; first means first observed
+by this probe, not a forced cache miss.
+
+The installed host and NeLisp process both started on 2026-10-26 and remain
+alive. No production process, session, settings, dictionary contents, or cache
+was reset. All provider conversions below used private processes and an empty
+private user dictionary, with installed binary hashes and frozen Repository.
+
+* Measurements
+| Boundary | Observed elapsed time | Conditions |
+| Public local SKK server, six known-key requests | 2.32-13.40 ms | First/repeat of three synthetic readings; possibly cached |
+| Private first Kana conversion | 105.36 ms | After original 45-second warmup; CPU 93.75 ms |
+| Remaining private known conversions | 42.57-92.75 ms | Three selected corpus readings, small sample |
+| Private unknown reading to registration | 143.32 ms | One synthetic miss, no learning commit |
+| Profiled builtin-index lookup maximum | 0.0166 ms | Seven private dictionary lookups |
+| Disabled-server cache gate maximum | 0.2385 ms | No server network query in this private provider run |
+
+The miss entered genuine registration and left the private jisyo at zero bytes.
+Both guards reported empty cleanup. No runtime or native rebuild was performed.
+The benchmark script copy was byte-identical; only its private corpus was reduced
+to the three explicitly selected cases. An initial Windows PowerShell tooling
+failure occurred before host launch; a new native PowerShell 7 staging directory
+completed successfully, with the earlier failure preserved separately.
+
+* Fresh-host readiness observation
+A separate fresh copied host took 9,902.92 ms from owned process creation through
+pipe connection and the DIAG CHILD-PID reply. There was no fixed ten-second sleep;
+polling intervals were 100/10 ms. DIAG shares the engine mutex with startup warmup.
+Individual process/pipe/engine phase timings were not recorded, so attribution
+within that interval is UNKNOWN. Native HP2 READY at approximately 47 ms measures
+a different child and does not establish engine readiness.
+
+This is one fresh-copy readiness sample, not a measured delay for each unseen
+reading. It cannot explain repeated new-reading delays in the already-running
+installed host without further evidence. The known-case warmup and fresh miss
+are also not matched-condition latency comparisons.
+
+* Source boundaries and next evidence
+windows/host/main.cpp has one FIFO dictionary-server worker and a 150 ms exchange
+deadline. LOCAL SERVER-WAIT allows a bounded 1500 ms wait; the corresponding
+local_conversion.cpp worker has a 1650 ms overlapped read bound. These are
+maximum bounds, not observed mandatory UI-thread delays. Ready replies post a
+notification; actual candidate visibility after that notification was not timed.
+The possible Google timeout is not an observed cause and Google is disabled in
+the saved configuration.
+
+The caret work in caret-batch-20261028.org was independently reduced and adopted,
+and focus resets were fixed in focus-evil-20261028.org. Neither change proves
+that all new-conversion latency is resolved. The remaining measurement must
+separate actual Space handling, provider/server completion, notification,
+preedit rendering and candidate visibility for the user's slow case.
+
+* Evidence
+target/new-conversion-20261028/report.json contains source/component hashes,
+exact commands, timing results, readiness audit, limitations and cleanup checks.
+live-lifecycle.json records the installed process lifetimes. Raw candidate text
+and actual user input were not recorded or queried. No WSL or production restart.

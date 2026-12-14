@@ -1,0 +1,42 @@
+#+TITLE: Provider tail latency and large-reply audit after Sumi rollout
+
+* Scope
+
+Read-only investigation of the actual deployed host/runtime on private pipes, registry identities, dictionaries and kill-on-close jobs. Production source, executable, configuration and user dictionaries were not changed. The probes deliberately exercise interpreter/provider conversion and navigation; they do not measure ordinary native local candidate selection or Word's physical display latency.
+
+* Findings
+
+** Large provider candidate navigation remains sequential
+
+The atomic selection command eliminates repeated client IPC, but its implementation still invokes genuine DDSKK controls and intermediate snapshots for every traversed candidate. Measured distant navigation grows with the distance and candidate-list size.
+
+| Corpus | Candidate count | Target index | Three navigation samples, ms |
+|--------+-----------------+--------------+------------------------------|
+| Synthetic long names | 32 | 31 | 16.657;15.451;18.057 |
+| Synthetic long names | 128 | 127 | 69.236;66.297;69.496 |
+| Synthetic long names | 256 | 255 | 196.200;164.042;176.231 |
+| Public SKK-JISYO.L, こう | 239 | 238 | 184.846;174.858;177.027 |
+
+The public reading's nearby0/1navigation median was10.399ms(max11.559ms,12requests). The three distant-navigation replies retained the exact239-candidate list and selected index238. These are actual provider operations, not a fake-peer traversal estimate. Far-jump optimization should preserve vendor behavior while reducing intermediate full snapshots; setting a counter directly is not an accepted semantic shortcut.
+
+** Long provider replies reveal a compatibility defect
+
+A512candidate response with short ASCII names totals2563raw UTF-8 bytes and succeeds. A256candidate response with long Japanese names totals20483raw bytes, incorrectly enters registration, and the following STATUS returns ERR REQUEST. The initial scaling probe independently found the same failure with512longer names; its failing result is retained rather than relabeled as a passing conversion.
+
+The shared stdin protocol reader uses read-stdin-bytes8192 and also consumes SERVER callback replies. The byte-length differential and next-command failure point to that receive/framing boundary. This is a correctness/stream-synchronization problem, not merely slow rendering. The semantic acceptance check remains a known failing cmd in the ledger. No buffer-limit bypass or unbounded read was introduced.
+
+The current public dictionary was examined with the host's top-level bracket skipping and first-occurrence annotation-key deduplication rules.175774entries produced no merged reply above8192bytes; maximum was3221bytes and maximum candidate count239. Thus the large-reply failure is reproduced with synthetic long names, not demonstrated on that single public dictionary. Merged/custom dictionaries and long annotations remain relevant additional inputs.
+
+** A slow dictionary can delay another interpreter request
+
+With a private loopback server deliberately delaying replies350ms, a provider conversion with a built-in dictionary hit took177.591ms. Another concurrent STATUS took140.693ms; metadata ENGINE CURRENT remained responsive at0.136ms. The fast-server first conversion was33.121ms, including first-use costs, so it is not a warmed comparison or a percentile distribution.
+
+The150ms socket timeout can end the network attempt before the200ms provider-cache wait. Lookup temporarily releases the metadata mutex but retains the interpreter transaction; another interpreter request waits behind it. A built-in hit still queried the external server in this forced provider path. The local candidate survived the timeout. Ordinary native local lookup and asynchronous server enrichment are separate paths; these results must not be generalized to every key.
+
+* Priority and remaining limits
+
+Fix the large-response framing/stream synchronization defect first, then optimize distant vendor navigation, then review provider dictionary-wait isolation. Releasing the interpreter mutex while it awaits SERVER input would itself corrupt request ordering and is not a safe fix.
+
+No new large-data okuri, real storage-contention or learning-backlog stress test was completed in this audit. Prior ordinary-path measurements remain historical evidence; the new findings take priority over repeating already-passing small fixtures. Real Word edit-lock behavior and physical display timing remain unmeasured.
+
+The ledger has three defined criteria; the candidate semantic criterion intentionally remains failing until the large-reply defect is repaired and rerun. This reports a discovered health failure, not an incomplete attempt to hide it. All owned probe processes were reaped. Evidence is under target/conversion-tail-audit-20261025/ and worklogs are in Anvil DB.

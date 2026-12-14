@@ -1,0 +1,11 @@
+#+TITLE: Preserve Evil insert state during background autosave
+#+NOTE: The user identified autosave as the trigger and clarified that insert changes to normal. The investigation now targets the custom normal-state buffer hooks rather than global Evil disable or IME open status. The denominator remains three.
+#+NOTE: The initial autosave fixture had an invalid insert-state precondition and was corrected. Bare GNU autosave passes old and new code; genuine background-notification failures remain the negative control. Exact reproduction of the user's complete autosave environment is not claimed.
+
+* S1 Evil insert-state preservation
+** S1.1 Reproduce background-buffer work forcing the selected buffer to normal
+evidence: target/evil-sync-20261027/coordinator-old-hooks.log sha256=28d40025e4fb08b151764aa1b07a11f09b6f16b6afa540dcc123a47608d79f39
+** S1.2 Repair selection ownership and pass focused tests with an old-path negative control
+cmd: python -c 'import json; d=json.load(open("target/evil-sync-20261027/qualification.json")); assert d["focused_status"] == "PASS" and d["old_negative_control"] == "PASS" and d["tests"] == 10, d'
+** S1.3 Verify GNU Emacs 31.1 autosave end-to-end and adopt the reviewed hooks
+evidence: target/evil-sync-20261027/qualification.json sha256=37dd4cc21ff43f20e8659328e2c15aeec1583f673e4b67a359e5bc54e472d8f9

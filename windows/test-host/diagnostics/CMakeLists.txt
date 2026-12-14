@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(nativeime_read_only_diagnostics LANGUAGES CXX)
+add_executable(wait-chain-sampler ../wait-chain-sampler.cpp)
+target_compile_features(wait-chain-sampler PRIVATE cxx_std_17)
+target_compile_definitions(wait-chain-sampler PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(wait-chain-sampler PRIVATE /W4 /utf-8)
+target_link_libraries(wait-chain-sampler PRIVATE advapi32)

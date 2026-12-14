@@ -1,0 +1,52 @@
+#+TITLE: Settings, input-rules and key-remap UIs in Sumi, logic in NeLisp; resident Sumi opens settings
+
+* S1 Resident Sumi opens the settings window
+** S1.1 The core asks the running resident Sumi to show the settings window (no new process); measured open time before/after on the same machine, with a spawn fallback when no resident Sumi runs
+evidence: build/validation/sumi-settings/final-resident.log sha256=cf5184f71f16eaf0bae9cff31da032d48efaa9aa2db34937461d273e164f3472
+evidence: build/validation/sumi-settings/core-settings-test.log sha256=f8b65bdd21fc1f72fbe6737f5e46ea2ae61e9d99fcc7e5de3cf4b1f9aaf2439f
+** S1.2 End to end: from the IME toolbar 設定 in a private test host, the window appears through the resident instance and existing settings selftests pass
+evidence: build/validation/sumi-settings/core-settings-test.log sha256=f8b65bdd21fc1f72fbe6737f5e46ea2ae61e9d99fcc7e5de3cf4b1f9aaf2439f
+evidence: build/validation/sumi-settings/final-registry.log sha256=efacb15ed05dfb4c452e3f1e0e99d1628b7fa8a32979d1af0860417f6429bc58
+evidence: build/validation/sumi-settings/final-text.log sha256=7f70ff2969656d9a264de9255630d0e76999d93d267faa265dca198b1a14bd5b
+
+** S1.3 Required core CTest regression gate passes with the supplied runtime
+#+NOTE: The worker's worktree lacked the vendor/ddskk submodule; Claude initialized it and reran on the SN1 build: ctest 10/10, DDSKK suite 45, hot swap 19.
+evidence: build/validation/sumi-settings/claude-ctest.log sha256=5846a49492d3a91d9b05b6af4e96e28a873acff3f12a679b48a7cc3cbcd75f0d
+evidence: build/validation/sumi-settings/claude-behavior.log sha256=fd398135f5425129615272fb77c61b896505e63f2a7a3fd4684d2d486383b28d
+evidence: build/validation/sumi-settings/claude-hotswap.log sha256=5dea166dc9002da409fba9135f9b559cc76cbbced6cdf9b2047f6e9195a28adb
+
+* S2 Settings window logic in NeLisp
+** S2.1 The existing tabs (動作/表示/辞書/調整) and the 入力規則/キー置き換え tabs are driven by NeLisp AOT modules; C keeps only GTK/Win32 primitives; registry and file selftests unchanged in result
+evidence: sumi-ui/indicator/settings-window.el sha256=c1a873913745f8a5f412d2446109298b3e2f24824f54366825564f8d4abd279a
+evidence: sumi-ui/indicator/settings-logic.el sha256=f5289abde72c0ce0f5a96b244e80b044b0e0967ad8a126cb4afe13505e826f6f
+evidence: sumi-ui/indicator/text-logic.el sha256=5c688f04f97d748a8b2a79d28f7f79c0ee42692f1df4f513e3c147295b8ac9bb
+evidence: build/validation/sumi-settings/final-registry.log sha256=efacb15ed05dfb4c452e3f1e0e99d1628b7fa8a32979d1af0860417f6429bc58
+evidence: build/validation/sumi-settings/final-text.log sha256=7f70ff2969656d9a264de9255630d0e76999d93d267faa265dca198b1a14bd5b
+** S2.2 Hidden-window smoke and the registry/text selftests pass on the rebuilt Sumi; a line count shows the logic moved (C lines removed, NeLisp lines added)
+evidence: build/validation/sumi-settings/final-hidden.log sha256=ff69455d111405e5c86ae5c2715f1763c6eeaeb42280d741e4b176d61bb1deba
+evidence: build/validation/sumi-settings/final-title.log sha256=fe6a3d3c3d4304b2fed8164933f2ccd579d51ee2374ace95a6c7be92b32dd221
+evidence: build/validation/sumi-settings/final-build.log sha256=eadf42c52da8fc060ae70df0f83862d715f8db784d58a4d31840dbeeb1edf0b7
+
+* S3 Input-rules editor in Sumi
+** S3.1 Symbol rows, pairs, width, auto-pair on/off, comment-preserving atomic writes and external-edit reload, matching the old rules_editor self-test checks
+evidence: build/validation/sumi-settings/sn3-verify-rules.log sha256=d62c51aadda0b8b1b4f02276ac618c95954e193c628e99e091d95dce5d891bb7
+evidence: build/validation/sumi-settings/sn3-verify-rules-parity.log sha256=c417e29c338d855c5bb36aa41469277fcd6e6c149aaa56c60d9f779880cb8f0f
+** S3.2 End to end: Start Menu entry and the settings-tab button open the Sumi editor; an edit is applied live through the keymap watcher in a private setup
+#+NOTE: The new --rules entry point is the tested shortcut target. Installed shortcuts/live deployment remain S5/coordinator work.
+evidence: build/validation/sumi-settings/sn3-verify-resident-rules.log sha256=f412f7aea383820bb13559bd6a65736ade78b6970758e588d284a841b5489c23
+evidence: build/validation/sumi-settings/sn3-verify-settings-hidden.log sha256=63f81c14366c9eb39d00698e991e2027c8bbf00e47301df82e89c0eca8746fda
+evidence: build/validation/sumi-settings/sn3-e2e-gate.log sha256=038b4a40e7a9f5a2038f2cb814cb28977a701d89f3d14917526a4302323e5e89
+
+* S4 Key remapping editor and key inspector in Sumi
+** S4.1 Rule list add/edit/delete, enable, layout, exclusions; key inspector shows name, scan code, virtual key and current mapping; direct remap from the inspector; parity with the old editor self-test checks
+evidence: build/validation/sumi-settings/sn4-verify-editor.log sha256=95df3aec00ba5eb0696383a214872989a3c01c9f6aecc74f4e4542d891263d55
+evidence: build/validation/sumi-settings/sn4-verify-resident-editor.log sha256=0aa3cb5b41754ce1a9b0487f60ccbf726276921d296683a33c699d6aafcb321c
+evidence: build/validation/sumi-settings/sn4-keymap-ctest.log sha256=fba63f755a099b642442fb3086b8943309ca60294f3fd1a34f059aa4f41e4572
+** S4.2 End to end: the Sumi editor's changes are applied by the resident remapper in a private setup
+pending
+
+* S5 Live
+** S5.1 Deployed (Sumi only plus core for S1); the old Win32 editors are retired from the shortcuts; the user confirms
+pending
+
+#+NOTE: Worker verification notes: tools/ai/sumi-settings-nelisp-notes.org

@@ -1,0 +1,15 @@
+#+TITLE: Remaining conversion and candidate stall investigation
+
+* S1 Residual latency after fastpath rollout
+
+** S1.1 Identify the deployed components and existing measured residual latency
+evidence: target/remaining-stalls-20261025/components.json sha256=5aa07c2c47149cbb1d2f68387c1f7b9942235bb263847365fd81c4b71265e5dd
+
+** S1.2 Inspect bounded rendering, retry, synchronization and persistence paths
+evidence: target/remaining-stalls-20261025/source-inventory.json sha256=04367e59256f1cd5a9c0c4b955f7814b11fb251ab9bbb5d7747e569baafe05fc
+
+** S1.3 Run a private end-to-end conversion trace and separate measured stalls from unmeasured risks
+evidence: target/remaining-stalls-20261025/gc-overlap/result.json sha256=cfefba652e8a4915ed3e6c8b0040ba03ddfe13e09865addbe151047a54e1fc60
+evidence: target/remaining-stalls-20261025/session-switch/result.json sha256=c7e2ca65dbabdbfa7c865f699e45eb750eba9b690a164d331b2156b64858215f
+evidence: target/remaining-stalls-20261025/trace-summary.json sha256=c8a9316826f566b5a54f954eabe1a4ffa7011c90cc44699a31c100822c35ef3d
+evidence: target/remaining-stalls-20261025/trace-e2e.json sha256=4bc255cd79c6c213a377838e915929e37f60ce23d30d84b89e1a2dda9eea8be7

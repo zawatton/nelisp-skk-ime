@@ -1,0 +1,46 @@
+#+TITLE: NeLisp IME memory reduction implementation
+
+* S1 Dedicated policy runtime
+** S1.1 Generate and qualify the native HP2 executable from canonical Lisp rules
+evidence: target/memory-reduction-20261026/native-policy/qualification.json sha256=7120d36a43b00d0dcfec271d68f2cc4260b064a87bde6ef33e1caf2f9ecef615
+** S1.2 Qualify explicit host selection, versioned bundles and failure recovery
+evidence: target/memory-reduction-20261026/route-coordinator.log sha256=fb712547312e9f4ec221b1883f2fa270a174cd78f72e8e3ba0aca1d8cc6eb2f5
+evidence: target/memory-reduction-20261026/persistent-coordinator2.log sha256=b68f8a505e5e0fa2a42519376bf98f283b6ee8d8fba503f637c42f5056c90ea6
+evidence: target/memory-reduction-20261026/deployment-coordinator.log sha256=6a0078414e864bd36ad8660cdf599f1f15cb64cb4f82c8dae77a2cd5fbc189d7
+** S1.3 Verify reduced memory and preserved conversion/learning after adoption
+#+NOTE: Registered native policy and host adopted after visible-idle check and graceful SHUTDOWN/drain. Installed HELLO/PREVIEW pass; conversion/learning semantics use isolated identical-binary qualification. Physical Word and long-soak are not claimed. Conversion runtime remains 52d pending OOM continuation fixes. Deployment caller's inherited-output handle remains until the next graceful host exit; detached-launch repair is being qualified.
+evidence: target/memory-reduction-20261026/policy-adoption.json sha256=59d4ee4654abb418bdeeaf14330f85bb2cfd48969e5a09e627489bc5ef947ebe
+
+* S2 General runtime commitment
+** S2.1 Implement reserve/commit ownership with focused rooting and failure checks
+#+NOTE: Combined cf209 candidate qualifies reservation/rooting and six integrated allocation-failure classes. Two legacy loader continuation conventions use real compiled native unit witnesses; their integrated debugger routes remain explicitly inconclusive.
+evidence: target/memory-reduction-20261026/frame-memory-qualified.json sha256=1cf3d959a3340155adc1dc0ebed160244e48c59c00678222c2ea25296580f1a9
+evidence: target/memory-reduction-20261026/frame-oom-qualified.json sha256=0ac7c7e5c3648990c826a81ea7564f0c8e6491e721efcdbd67452fc0caf83919
+evidence: target/memory-reduction-20261026/frame-load-unit-qualified.json sha256=9d492487127b312902ed8efd3de0384d05d4bebccdcd5642c4f7fc9517fcf2a0
+evidence: target/memory-reduction-20261026/final-frame-memory.json sha256=e88637d6425a33b701f13d2d17a5e34f1f6e2369414221b5586d66da3722556a
+** S2.2 Build and verify the exact runtime with required core and consumer checks
+#+NOTE: Existing namespace and byte-compilation gates fail identically on clean 3f and the combined candidate; parity is skipped on host Emacs 31.1. Preserve the failing gate result while final runtime/consumer qualification proceeds. Criteria count is unchanged.
+evidence: target/memory-reduction-20261026/gate-baseline-comparison.json sha256=0317763f4a3d0888bd639f47ac4ba490c07f170537c405e28d2257ee51f88f52
+cmd: python -c 'import json; d=json.load(open("target/memory-reduction-20261026/gate-baseline-comparison.json")); assert all(v["status"] == "PASS" for v in d["checks"].values()), {k:v["status"] for k,v in d["checks"].items()}'
+** S2.3 Verify measured commitment reduction and deployed consumer behavior
+#+NOTE: Final d45 runtime is active in the Windows IME; the exact installed triple and rollback pointers are verified. Frame commitment is checked directly. The nelisp-ime SDK uses a validated project-local Windows pin and passes 10 real protocol requests. Its shared sibling executable remains 52d because healthy Anvil processes use it. The already-3f raw AOT skkserv does not consume either changed generator file and needs no rebuild for this change.
+evidence: target/memory-reduction-20261026/final-frame-memory.json sha256=e88637d6425a33b701f13d2d17a5e34f1f6e2369414221b5586d66da3722556a
+evidence: target/memory-reduction-20261026/runtime-adoption.json sha256=92481697f9c0c72d12baeb929a381021fbdf65920d36a679455bab9155a432ec
+evidence: target/memory-reduction-20261026/final-sdk-default.json sha256=fe502e4b02e00d813265600f931178989928dd43cf7fddfe359a1fd51dd14332
+evidence: target/memory-reduction-20261026/sdk-pin-adoption.json sha256=e694c887c4f47e97038050b4dd470d870220c02d3370333ccf1beb347f5185fe
+evidence: target/memory-reduction-20261026/consumer-adoption-review.json sha256=849ae753cb9781c9b8f8bd978e2ef92be12279f5c11c4cc84e71ee100b3c0f96
+
+* S3 Provider startup and retained heap
+** S3.1 Measure live allocations and implement a semantics-preserving reduction
+#+NOTE: Current combined candidate reclaims free payload and preserves actual roots/reuse/cold restore. Source-cache proposals were rejected. Performance qualification and production adoption remain separate pending criteria.
+evidence: target/memory-reduction-20261026/free-discard-runtime-qualified.json sha256=d54751416282b16164c7233cf61a98b7161258eafcb62d99d452c1652ec49286
+evidence: target/memory-reduction-20261026/advice-memory-comparison.json sha256=112ec71aef4600875cdeb339343ccff1a27a35787f795a5f3608b9373e9e01bb
+** S3.2 Verify memory improvement alongside conversion and candidate latency
+#+NOTE: Exact d45 runtime passes 100 GC cycles, cold restore and reuse. Post-build matched old/new measurements preserve all semantic checks and cleanup: short conversion median 8.19 to 9.23 ms, heavy candidate STATUS 48.12 to 49.50 ms, COMPACT 157.62 to 154.47 ms. Initial order-biased measurements are retained; no overall speedup is claimed.
+evidence: target/memory-reduction-20261026/final-gc100.json sha256=fc9ba9583a854b5503ddb827ffaa2972bd45b4f6eb581f52301b5bf52ff0a623
+evidence: target/memory-reduction-20261026/final-memory-latency-comparison.json sha256=ba4d4f29219364d28166f3393217d4fd033d546e3c3328723df8f9440a2fb9a3
+** S3.3 Verify final private end-to-end and installed input/learning behavior
+#+NOTE: Final d45 consumer checks pass (learning 168, navigation 100, bridge 32); 10000 real ordered TSF keys and 100000 private pipe requests pass. All five interrupted-publication recovery points preserve acknowledged learning without duplicates. Production adoption follows stable idle sampling, authenticated public SHUTDOWN/drain and singleton publication. All five registry groups remain enabled; live authoritative use is observed for sources/cache/publication/learning, with restart covered privately. Physical Word and elapsed-day soak are not claimed.
+evidence: target/memory-reduction-20261026/final-consumer-qualification.json sha256=5468674af0046fb1a5a9d5689a24b99826ba0d4b1213d34d951f2cb9df6df11c
+evidence: target/memory-reduction-20261026/recovery-final-receipt.json sha256=155067a49d148618d0c90648cebf719000802609e8c5f0e5a8d6529ecdea1f6a
+evidence: target/memory-reduction-20261026/runtime-adoption.json sha256=92481697f9c0c72d12baeb929a381021fbdf65920d36a679455bab9155a432ec

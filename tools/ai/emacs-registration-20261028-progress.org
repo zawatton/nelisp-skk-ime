@@ -1,0 +1,9 @@
+#+TITLE: Restore unknown-word registration popup in Emacs
+
+* S1 Registration popup correctness
+** S1.1 Reproduce and identify the missing Emacs registration popup
+pending
+** S1.2 Repair registration routing and pass calibrated regressions
+pending
+** S1.3 Qualify and adopt the popup path end-to-end
+pending

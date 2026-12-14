@@ -1,0 +1,18 @@
+#+TITLE: Conversion tail latency after Sumi rollout
+
+* S1 Candidate size and dictionary contention audit
+
+** S1.1 Capture deployed identities and inspect bounded fallback/serialization paths
+evidence: target/conversion-tail-audit-20261025/components.json sha256=65de9f4428f68c2a7e6d97fbed08dbfea9d32456b34601bbe685f62b571d6262
+evidence: target/conversion-tail-audit-20261025/source-inventory.json sha256=ad91f184337896449685f14907f091fb90411f7b73fa7153bee895fa7cd3a86b
+
+** S1.2 Measure actual provider navigation across candidate counts with semantic checks
+evidence: target/conversion-tail-audit-20261025/candidate-scaling/result.json sha256=cf7a1c7d5ae95920ddbe7694a84e8c86f8638723b33561573058a68da89431a0
+evidence: target/conversion-tail-audit-20261025/public-worst-reading/result.json sha256=ec7ee29dd5e64f70f51fcae1fc3a11290242f8b52f8a886b3826eaed0d22aaf8
+evidence: target/conversion-tail-audit-20261025/large-reply-boundary/result.json sha256=df532a768c094c5191680d6fb1bceefe4f3b3ed2286ba99e9670f6b6611b1771
+#+NOTE: The original failing receipt above is historical; the same semantic criterion now checks the integrated repaired runtime path.
+evidence: target/conversion-tail-fixes-20261025/large-reply-boundary-fixed.json sha256=b31dcc083fbba508c52221b7570c9a9b9c9a3d683132a5f8d9c27c0debec3350
+cmd: python -c "import json; from pathlib import Path; r=json.loads(Path('target/conversion-tail-fixes-20261025/large-reply-boundary-fixed.json').read_text(encoding='utf-8')); assert all(c['mode']=='candidate' and c['receivedCandidates']==c['count'] and not c['nextStatusPrefix'].startswith('ERR') and c['statusMatches'] for c in r['cases']), 'Large provider reply must retain candidates and following STATUS synchronization'"
+
+** S1.3 Run private conversion and concurrent-request probes against a delayed dictionary server
+evidence: target/conversion-tail-audit-20261025/slow-dictionary/result.json sha256=c7305fa58461f6a31f7b13a18889d3e91dcc0d7818ce2d00b4e55bff172d2014

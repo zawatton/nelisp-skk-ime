@@ -47,6 +47,10 @@ void pipe_client_init(PipeClient *pc);
 /* Closes the handle, if open, and marks the client disconnected. */
 void pipe_client_disconnect(PipeClient *pc);
 
+/* Connect without sending a command, so restart can identify the pipe owner
+ * before requesting shutdown. */
+gboolean pipe_client_connect(PipeClient *pc);
+
 /* TRUE if a connect attempt should be skipped this tick because a
  * previous failure's backoff has not yet elapsed. Always decrements the
  * countdown so it eventually reaches 0 and the next tick retries. */

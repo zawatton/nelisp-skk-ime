@@ -16,23 +16,10 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
- * Hand-authored GTK4/Cairo/Win32 glue for docs/design/sumi-indicator-
- * settings.md's Phase 2 "indicator MVP" and Phase 3 "settings tabs".
- * This is the "acceptable MVP simplification" the Phase 2 design brief
- * offered: a real GTK4 C program, built with the same MSYS2 toolchain
- * dev/sumi and dev/nelisp-sumi use, rather than authoring the whole
- * window in the frame-v1 restricted dialect (see sumi-ui/README.md for
- * the full rationale). All *decision logic* -- mode-to-color, mode-to-
- * label, whether/what the mode-switch menu sends -- still lives in the
- * Sumi/NeLisp AOT pattern: indicator/mode-logic.el compiles with the
- * same `nelisp-aot-compile-to-object' (:format 'coff) build-live.el and
- * build.el use, and links directly into this executable (see build.el).
- * This file owns I/O and rendering primitives (the named-pipe protocol,
- * registry settings I/O via settings.c, GTK/Cairo/Pango widgets) --
- * never a mode/color/label decision; Phase 3 extends that boundary to
- * cover *which* colors are available (read from the registry via
- * settings.c) without moving the *choice* among them out of NeLisp --
- * see mode-logic.el's header comment for the COLORS_PTR contract.
+ * GTK/Cairo/Win32 primitives and resident indicator surfaces.
+ * Settings pages, callbacks, engine selection, Apply and load/save policy
+ * are NeLisp AOT modules: settings-window.el, settings-logic.el,
+ * text-logic.el. Native layout contracts are checked in settings-abi.inc.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -53,8 +40,10 @@
 
 #include "pipe-client.h"
 #include "settings.h"
-
-
+#include "text-settings.h"
+#include "rules-settings.h"
+#include "editor-settings.h"
+#include "registration-focus.h"
 
 /* ------------------------------------------------------------------ */
 /* Decision logic, compiled from indicator/mode-logic.el by build.el's
@@ -152,7 +141,7 @@ static const char *marker_glyph(int64_t marker_code) {
  * GtkEditable's text is always UTF-8). Cast wchar_t* <-> gunichar2* is
  * safe on Windows: both are 16-bit UTF-16 code units there. */
 
-static void utf8_to_wide(const char *utf8, wchar_t *out, size_t out_cap) {
+void utf8_to_wide(const char *utf8, wchar_t *out, size_t out_cap) {
   glong written = 0;
   gunichar2 *wide = g_utf8_to_utf16(utf8, -1, NULL, &written, NULL);
   if (wide) {
@@ -165,13 +154,29 @@ static void utf8_to_wide(const char *utf8, wchar_t *out, size_t out_cap) {
   }
 }
 
-static char *wide_to_utf8_alloc(const wchar_t *wide) {
+char *wide_to_utf8_alloc(const wchar_t *wide) {
   char *utf8 = g_utf16_to_utf8((const gunichar2 *)wide, -1, NULL, NULL, NULL);
   return utf8 ? utf8 : g_strdup("");
 }
 
 /* ------------------------------------------------------------------ */
 /* App state. */
+
+typedef struct CandidateProfile CandidateProfile;
+typedef struct {
+  guint rows_created, text_updates, style_updates, measures, positions;
+  guint notifications, idle_reads, apply_calls;
+  gint64 measure_us;
+} CandidateCounters;
+
+static CandidateProfile *candidate_profile;
+static CandidateCounters candidate_counters;
+/* One resident App per process. Keep the view sidecar outside App because
+ * the settings AOT modules consume its existing, checked native ABI. */
+static GtkWidget *candidate_rows[11]; /* registration, nine choices, overflow */
+/* The resident popup is a singleton, like candidate_rows. Keep this outside
+ * App so the settings AOT struct ABI remains byte-for-byte unchanged. */
+static RegistrationFocus registration_focus;
 
 typedef struct {
   GtkApplication *gtk_app;
@@ -186,6 +191,8 @@ typedef struct {
   int64_t mode;           /* last mode this process observed, incl. 7 */
   int64_t previous_base;  /* last *base* mode (never 4/5/7) */
   gboolean have_state;     /* FALSE until the first poll completes */
+  gboolean settings_smoke;
+  gboolean settings_smoke_failed;
   gboolean settings_only;  /* TRUE when launched with --settings: no pill, no poll */
   PangoFontDescription *label_font;
   GPtrArray *candidates;   /* UTF-8 strings decoded from STATE field 8 */
@@ -201,6 +208,9 @@ typedef struct {
   const char *state_line;
   LONG seen_state_sequence;
 } App;
+
+static void candidate_profile_received(App *app);
+static void candidate_profile_applied(App *app);
 
 static void app_log_transition(App *app, int64_t new_mode) {
   if (app->have_state && new_mode == app->mode) return;
@@ -270,7 +280,7 @@ typedef struct {
   DWORD process_id;
 } SharedImeCaret;
 
-static gboolean get_tsf_input_anchor(POINT *anchor) {
+static gboolean get_tsf_input_context(POINT *anchor, HWND *owner, DWORD *owner_pid) {
   static HANDLE caret_map = NULL;
   static const SharedImeCaret *caret_view = NULL;
   if (caret_view == NULL) {
@@ -300,7 +310,13 @@ static gboolean get_tsf_input_anchor(POINT *anchor) {
   if (process_id == 0 || process_id != foreground_process_id) return FALSE;
   anchor->x = rect.left;
   anchor->y = rect.bottom;
+  if (owner != NULL) *owner = foreground;
+  if (owner_pid != NULL) *owner_pid = foreground_process_id;
   return TRUE;
+}
+
+static gboolean get_tsf_input_anchor(POINT *anchor) {
+  return get_tsf_input_context(anchor, NULL, NULL);
 }
 
 static gboolean get_input_anchor(POINT *anchor) {
@@ -322,26 +338,54 @@ static gboolean get_input_anchor(POINT *anchor) {
   return GetCursorPos(anchor);
 }
 
+static void candidate_rows_init(App *app) {
+  for (guint i = 0; i < G_N_ELEMENTS(candidate_rows); ++i) {
+    GtkWidget *row = gtk_label_new(i == 10 ? "…" : "");
+    candidate_rows[i] = row;
+    candidate_counters.rows_created++;
+    gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
+    gtk_widget_set_margin_start(row, i == 0 ? 6 : 10);
+    if (i != 10) {
+      gtk_widget_set_margin_end(row, i == 0 ? 6 : 14);
+      gtk_widget_set_margin_top(row, 3);
+      gtk_widget_set_margin_bottom(row, 3);
+    }
+    gtk_widget_set_visible(row, FALSE);
+    gtk_box_append(GTK_BOX(app->candidate_box), row);
+  }
+}
+
+static void candidate_row_text(GtkWidget *row, const char *text) {
+  if (!strcmp(gtk_label_get_text(GTK_LABEL(row)), text)) return;
+  gtk_label_set_text(GTK_LABEL(row), text);
+  candidate_counters.text_updates++;
+}
+
+static void candidate_row_selected(GtkWidget *row, gboolean selected) {
+  if (gtk_widget_has_css_class(row, "heading") == selected) return;
+  if (selected) gtk_widget_add_css_class(row, "heading");
+  else gtk_widget_remove_css_class(row, "heading");
+  candidate_counters.style_updates++;
+}
+
 static void app_refresh_candidate_window(App *app) {
   if (app->candidate_window == NULL || app->candidate_box == NULL) return;
-  GtkWidget *child = gtk_widget_get_first_child(app->candidate_box);
-  while (child != NULL) {
-    GtkWidget *next = gtk_widget_get_next_sibling(child);
-    gtk_box_remove(GTK_BOX(app->candidate_box), child);
-    child = next;
-  }
   const gboolean registering = app->registration_active;
   const gboolean visible = registering ||
                            (app->mode == MODE_CANDIDATE &&
                             app->candidates->len > 0);
   if (!visible) {
     gtk_widget_set_visible(app->candidate_window, FALSE);
+    for (guint i = 0; i < G_N_ELEMENTS(candidate_rows); ++i)
+      gtk_widget_set_visible(candidate_rows[i], FALSE);
     return;
   }
   /* Registration presents a focusable entry. Capture the editor caret
    * first, before GetForegroundWindow() would resolve Sumi itself. */
   POINT input_anchor = {0};
-  const gboolean have_input_anchor = get_input_anchor(&input_anchor);
+  const gboolean have_input_anchor = candidate_profile
+      ? (input_anchor.x = 120, input_anchor.y = 120, TRUE)
+      : get_input_anchor(&input_anchor);
   if (registering) {
     const char *text = app->registration_text ? app->registration_text : "";
     const char *pending = app->registration_pending ? app->registration_pending : "";
@@ -355,37 +399,31 @@ static void app_refresh_candidate_window(App *app) {
     char *display = g_strdup_printf("［登録］ %s：%s%s│%s",
         app->registration_reading ? app->registration_reading : "",
         before, pending, split);
-    GtkWidget *title = gtk_label_new(display);
+    candidate_row_text(candidate_rows[0], display);
     g_free(display);
     g_free(before);
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
-    gtk_widget_set_margin_start(title, 6);
-    gtk_widget_set_margin_end(title, 6);
-    gtk_widget_set_margin_top(title, 3);
-    gtk_widget_set_margin_bottom(title, 3);
-    gtk_box_append(GTK_BOX(app->candidate_box), title);
   }
+  gtk_widget_set_visible(candidate_rows[0], registering);
   const guint limit = MIN(app->candidates->len, 9);
-  for (guint i = 0; i < limit; i++) {
+  for (guint i = 0; i < 9; i++) {
+    GtkWidget *row = candidate_rows[i + 1];
+    if (i >= limit) {
+      gtk_widget_set_visible(row, FALSE);
+      candidate_row_selected(row, FALSE);
+      continue;
+    }
     const char *candidate = g_ptr_array_index(app->candidates, i);
-    char *text = g_strdup_printf(i == (guint)app->candidate_index
-                                 ? "▶ %u. %s" : "   %u. %s", i + 1, candidate);
-    GtkWidget *row = gtk_label_new(text);
-    g_free(text);
-    gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
-    gtk_widget_set_margin_start(row, 10);
-    gtk_widget_set_margin_end(row, 14);
-    gtk_widget_set_margin_top(row, 3);
-    gtk_widget_set_margin_bottom(row, 3);
-    if (i == (guint)app->candidate_index) gtk_widget_add_css_class(row, "heading");
-    gtk_box_append(GTK_BOX(app->candidate_box), row);
+    /* STATE replies are bounded to 8192 bytes at every transport boundary;
+     * six-digit scalar decoding shrinks that payload. Avoid one temporary
+     * allocation per unchanged label on every selection move. */
+    char text[8192];
+    g_snprintf(text, sizeof(text), i == (guint)app->candidate_index
+                  ? "▶ %u. %s" : "   %u. %s", i + 1, candidate);
+    candidate_row_text(row, text);
+    candidate_row_selected(row, i == (guint)app->candidate_index);
+    gtk_widget_set_visible(row, TRUE);
   }
-  if (app->candidates->len > limit) {
-    GtkWidget *more = gtk_label_new("…");
-    gtk_label_set_xalign(GTK_LABEL(more), 0.0f);
-    gtk_widget_set_margin_start(more, 10);
-    gtk_box_append(GTK_BOX(app->candidate_box), more);
-  }
+  gtk_widget_set_visible(candidate_rows[10], app->candidates->len > limit);
   /* A candidate list is an observer, never an input target.  In
    * particular, gtk_window_present() activates a GtkWindow on Windows;
    * that stole focus from the editor after every 500 ms STATUS poll and
@@ -408,6 +446,8 @@ static void app_refresh_candidate_window(App *app) {
        * conversion candidates are present. */
       int min_width = 0, natural_width = 0;
       int min_height = 0, natural_height = 0;
+      const gint64 measure_start = candidate_profile ? g_get_monotonic_time() : 0;
+      candidate_counters.measures++;
       gtk_widget_measure(app->candidate_box, GTK_ORIENTATION_HORIZONTAL, -1,
                          &min_width, &natural_width, NULL, NULL);
       int width = MAX(min_width, natural_width);
@@ -416,6 +456,8 @@ static void app_refresh_candidate_window(App *app) {
       gtk_widget_measure(app->candidate_box, GTK_ORIENTATION_VERTICAL, width,
                          &min_height, &natural_height, NULL, NULL);
       int height = MAX(min_height, natural_height);
+      if (candidate_profile)
+        candidate_counters.measure_us += g_get_monotonic_time() - measure_start;
       const int work_height = monitor.rcWork.bottom - monitor.rcWork.top;
       height = CLAMP(height, 1, MAX(1, work_height));
       int x = input_anchor.x;
@@ -425,19 +467,25 @@ static void app_refresh_candidate_window(App *app) {
       if (y + height > monitor.rcWork.bottom) y = input_anchor.y - height - 4;
       if (x < monitor.rcWork.left) x = monitor.rcWork.left;
       if (y < monitor.rcWork.top) y = monitor.rcWork.top;
+      /* Preserve the original raise within the topmost group on every
+       * changed state, even when the measured rectangle is unchanged. */
       SetWindowPos(candidate_hwnd, HWND_TOPMOST, x, y, width, height,
                    SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      candidate_counters.positions++;
     }
   }
 }
 
 static void app_apply_state_reply(App *app, const char *reply) {
+  if (candidate_profile) candidate_profile_received(app);
   /* STATUS is deliberately polled as a fallback, but a repeated reply is
    * not a new conversion event.  Rebuilding the list in that case moved an
    * open candidate window to the current mouse position, making it look as
    * though the window followed the cursor. */
-  if (app->last_state_reply != NULL && strcmp(app->last_state_reply, reply) == 0)
+  if (app->last_state_reply != NULL && strcmp(app->last_state_reply, reply) == 0) {
+    if (candidate_profile) candidate_profile_applied(app);
     return;
+  }
   g_free(app->last_state_reply);
   app->last_state_reply = g_strdup(reply);
   const gboolean registration_reply = g_str_has_prefix(reply, "STATE registration ");
@@ -445,6 +493,16 @@ static void app_apply_state_reply(App *app, const char *reply) {
   g_ptr_array_set_size(app->candidates, 0);
   app->candidate_index = -1;
   app->registration_active = registration_reply;
+  /* Latch only a caret-verified active editor before registration. A mouse
+   * fallback or same-PID window guess is not an ownership boundary. */
+  POINT owner_anchor;
+  HWND owner = NULL;
+  DWORD owner_pid = 0;
+  const gboolean active = !registration_reply &&
+      (app->mode == MODE_PREEDIT || app->mode == MODE_CANDIDATE);
+  if (active) get_tsf_input_context(&owner_anchor, &owner, &owner_pid);
+  registration_focus_observe(&registration_focus, active, registration_reply,
+                            owner, owner_pid, GetForegroundWindow());
   if (strncmp(reply, "STATE ", 6) == 0) {
     gchar **fields = g_strsplit(reply, " ", 9);
     if (registration_reply && fields[2] != NULL && fields[4] != NULL &&
@@ -467,6 +525,7 @@ static void app_apply_state_reply(App *app, const char *reply) {
     g_strfreev(fields);
   }
   app_refresh_candidate_window(app);
+  if (candidate_profile) candidate_profile_applied(app);
 }
 
 /* The host publishes each already-completed key transaction to this shared
@@ -699,7 +758,8 @@ typedef struct {
   /* kEngineChoices indices actually offered in the dropdown, in dropdown
    * order; experimental engines are absent unless enabled.  The dropdown's
    * own selection index means nothing without this mapping. */
-  guint engine_visible[8];
+  guint *engine_visible;
+  unsigned char engine_visible_reserved[24]; /* Preserve the AOT ABI offsets. */
   guint engine_visible_count;
   GtkWidget *check_okuri_auto;      /* ddskk */
   GtkWidget *spin_candidate_limit;  /* lattice */
@@ -732,8 +792,36 @@ typedef struct {
   GtkWidget *spin_idle_gc_ms;
   GtkWidget *check_dll_debug;
 
+  TextSettings text_baseline;
+  GtkWidget *radio_half, *check_pair, *check_remap, *drop_layout, *remap_status;
   GtkWidget *status_label;
 } SettingsWindow;
+/* Settings orchestration is compiled from settings-window.el. */
+guint engine_choice_index(const wchar_t *id);
+void engine_visible_init(SettingsWindow *sw);
+guint engine_visible_position(const SettingsWindow *sw, guint choice);
+void on_engine_changed(GObject *dropdown, GParamSpec *pspec, gpointer user_data);
+GtkWidget *build_engine_pages(SettingsWindow *sw);
+GtkWidget *build_tab_behavior(SettingsWindow *sw);
+GtkWidget *build_tab_display(SettingsWindow *sw);
+void on_jisyo_chosen(GObject *source, GAsyncResult *result, gpointer user_data);
+void on_jisyo_browse_clicked(GtkButton *button, gpointer user_data);
+GtkWidget *build_ddskk_dictionary_page(SettingsWindow *sw);
+GtkWidget *build_tab_dictionary(SettingsWindow *sw);
+GtkWidget *build_tab_maintenance(SettingsWindow *sw);
+void on_text_open(GtkButton *button, gpointer user_data);
+void on_text_status(GtkButton *button, gpointer user_data);
+GtkWidget *text_button(SettingsWindow *sw, const char *label, int action);
+GtkWidget *build_tab_text(SettingsWindow *sw, gboolean rules);
+void settings_read_from_widgets(SettingsWindow *sw, Settings *out);
+gboolean skkui_restart_poll(gpointer user_data);
+void skkui_restart_engine_and_wait(SettingsWindow *sw);
+void on_apply_clicked(GtkButton *button, gpointer user_data);
+void on_restart_engine_clicked(GtkButton *button, gpointer user_data);
+void close_settings_window(App *app);
+void on_close_clicked(GtkButton *button, gpointer user_data);
+gboolean on_settings_close_request(GtkWindow *window, gpointer user_data);
+void open_settings_window(App *app);
 
 /* The stored form is a Win32 COLORREF -- 0x00BBGGRR, blue in the high
  * byte -- because TextService::LoadSettings() hands the value straight to
@@ -745,7 +833,7 @@ static void packed_to_rgba(int64_t packed, GdkRGBA *out) {
   out->alpha = 1.0;
 }
 
-static int64_t rgba_to_packed(GtkColorDialogButton *btn) {
+int64_t rgba_to_packed(GtkColorDialogButton *btn) {
   const GdkRGBA *rgba = gtk_color_dialog_button_get_rgba(btn);
   const int r = (int)(rgba->red * 255.0 + 0.5);
   const int g = (int)(rgba->green * 255.0 + 0.5);
@@ -753,7 +841,7 @@ static int64_t rgba_to_packed(GtkColorDialogButton *btn) {
   return ((int64_t)b << 16) | ((int64_t)g << 8) | (int64_t)r;
 }
 
-static GtkWidget *make_color_button(int64_t packed) {
+GtkWidget *make_color_button(int64_t packed) {
   GdkRGBA rgba;
   packed_to_rgba(packed, &rgba);
   GtkWidget *btn = gtk_color_dialog_button_new(gtk_color_dialog_new());
@@ -761,16 +849,7 @@ static GtkWidget *make_color_button(int64_t packed) {
   return btn;
 }
 
-/* Appends a label + control row to GRID at ROW. Used for every setting
- * except the three standalone checkboxes (ModeIndicator/SkkServEnable/
- * DllDebug), whose own label text is the checkbox's own label. */
-/* Implemented in indicator/widgets.el (NeLisp, AOT object mode) -- the
- * first slice of this file's GTK layer to move, chosen because it is the
- * only GTK helper here that touches no application state and so needs no
- * struct offsets.  Its `xalign' argument is why the build now requires a
- * NeLisp with `(:f32 LIT)' support. */
-void grid_add_row(GtkGrid *grid, int row, const char *label_text,
-                  GtkWidget *control);
+void grid_add_row(GtkGrid *grid, int row, const char *label_text, GtkWidget *control);
 
 /* The engines the settings window offers.  The id is the wire name the
  * engine process answers to `ENGINE LIST' and the text service sends
@@ -798,401 +877,155 @@ typedef struct {
 static const EngineChoice kEngineChoices[] = {
     {L"ddskk", "DDSKK (SKK)",
      "SKK の変換規則をそのまま使います。", FALSE},
-    {L"lattice", "かな漢字変換 (nelisp-ime)",
+    {L"lattice", "かな漢字変換 (lattice)",
      "辞書ラティスで文全体を変換します。変換精度はまだ素朴です。", FALSE},
-    {L"dictionary", "完全一致変換 (nelisp-ime)",
+    {L"dictionary", "完全一致変換 (dictionary)",
      "読みが完全一致する候補だけを出します。", TRUE},
     {L"passthrough", "パススルー (実験用)",
      "変換せずアプリへ渡します。", FALSE},
+    {L"quail", "Quail (GNU Emacs)",
+     "GNU Emacs の Quail 入力方式を使います。日本語のローマ字入力とかな漢字変換に対応します。", FALSE},
 };
 
+_Static_assert(offsetof(SettingsWindow, engine_visible_count) == 72,
+               "AOT settings visibility ABI");
+
+static EngineChoice *method_choices;
+static size_t method_choice_count;
+static gboolean method_catalog_selftest;
+static gboolean method_apply_selftest;
+
+void skkui_reload_input_methods(void) {
+  for (size_t i = 0; i < method_choice_count; ++i) {
+    g_free((void *)method_choices[i].id);
+    g_free((void *)method_choices[i].label);
+    g_free((void *)method_choices[i].note);
+  }
+  g_free(method_choices); method_choices = NULL; method_choice_count = 0;
+  if (!settings_generic_transport()) {
+    if (method_catalog_selftest) fprintf(stderr, "CATALOG generic transport is not enabled\n");
+    return;
+  }
+  wchar_t key[512], path[32768];
+  settings_registry_path(key, 512);
+  reg_get_sz(key, L"InputMethodCatalog", L"", path, 32768);
+  char *utf8 = wide_to_utf8_alloc(path);
+  GKeyFile *catalog = g_key_file_new();
+  GError *catalog_error = NULL;
+  if (g_key_file_load_from_file(catalog, utf8, G_KEY_FILE_NONE, &catalog_error)) {
+    gsize count = 0;
+    char **ids = g_key_file_get_groups(catalog, &count);
+    method_choices = g_new0(EngineChoice, count);
+    for (gsize i = 0; i < count; ++i) {
+      char *label = g_key_file_get_string(catalog, ids[i], "label", NULL);
+      char *description = g_key_file_get_string(catalog, ids[i], "description", NULL);
+      gunichar2 *id = g_utf8_to_utf16(ids[i], -1, NULL, NULL, NULL);
+      if (id && label && description) {
+        method_choices[method_choice_count++] =
+            (EngineChoice){(wchar_t *)id, label, description, FALSE};
+      } else { g_free(id); g_free(label); g_free(description); }
+    }
+    g_strfreev(ids);
+  }
+  if (catalog_error) {
+    if (method_catalog_selftest) fprintf(stderr, "CATALOG path=%s error=%s\n", utf8, catalog_error->message);
+    g_error_free(catalog_error);
+  }
+  g_key_file_free(catalog); g_free(utf8);
+}
+
+static void skkui_free_settings_window(SettingsWindow *sw) {
+  g_free(sw->engine_visible);
+  g_free(sw);
+}
+
+void skkui_allocate_engine_visible(SettingsWindow *sw) {
+  g_free(sw->engine_visible);
+  sw->engine_visible = g_new0(guint, method_choice_count ? method_choice_count : G_N_ELEMENTS(kEngineChoices));
+}
+
+typedef struct {
+  GWeakRef window;
+  char target[256];
+  char previous[128];
+  gint64 started;
+} MethodReload;
+
+static gboolean skkui_method_reload_poll(gpointer data) {
+  MethodReload *pending = data;
+  GtkWidget *window = g_weak_ref_get(&pending->window);
+  SettingsWindow *sw = window ? g_object_get_data(G_OBJECT(window), "sw") : NULL;
+  gboolean again = FALSE;
+  if (sw) {
+    char method[256] = {0}, child[128] = {0};
+    gboolean ready = pipe_client_transact(&sw->app->pipe, "METHOD CURRENT", method, sizeof(method)) &&
+        pipe_client_transact(&sw->app->pipe, "DIAG CHILD-PID", child, sizeof(child)) &&
+        strcmp(method, pending->target) == 0 && strcmp(child, pending->previous) != 0;
+    if (ready) gtk_label_set_text(GTK_LABEL(sw->status_label), "入力処理系を再読込しました。");
+    else if (g_get_monotonic_time() - pending->started < 60000000) again = TRUE;
+    else gtk_label_set_text(GTK_LABEL(sw->status_label), "再読込を確認できません。従来の入力処理系を維持しています。");
+    if (method_apply_selftest && !again) {
+      printf("%s method-apply-worker-only\n", ready ? "PASS" : "FAIL");
+      fflush(stdout);
+      sw->app->settings_smoke_failed = !ready;
+      close_settings_window(sw->app);
+    }
+  }
+  if (window) g_object_unref(window);
+  if (!again) { g_weak_ref_clear(&pending->window); g_free(pending); }
+  return again;
+}
+
+int64_t skkui_reload_input_method(SettingsWindow *sw) {
+  MethodReload *pending = g_new0(MethodReload, 1);
+  char *method = wide_to_utf8_alloc(sw->app->settings.engine);
+  snprintf(pending->target, sizeof(pending->target), "METHOD %s", method);
+  g_free(method);
+  pipe_client_transact(&sw->app->pipe, "DIAG CHILD-PID", pending->previous, sizeof(pending->previous));
+  char response[128] = {0};
+  gboolean ok = pipe_client_transact(&sw->app->pipe, "ENGINE RELOAD", response, sizeof(response));
+  gtk_label_set_text(GTK_LABEL(sw->status_label), ok && strcmp(response, "OK RELOADING") == 0
+      ? "入力処理系を再読込しています。入力先アプリはそのまま使えます。"
+      : "入力処理系の再読込を要求できませんでした。");
+  if (ok && strcmp(response, "OK RELOADING") == 0) {
+    g_weak_ref_init(&pending->window, G_OBJECT(sw->window));
+    pending->started = g_get_monotonic_time();
+    g_timeout_add(400, skkui_method_reload_poll, pending);
+  } else g_free(pending);
+  return ok;
+}
+
+/* A hidden native oracle must not map a window when exercising its buttons. */
+void skkui_present_rules(GtkWidget *window) {
+  SettingsWindow *sw = g_object_get_data(G_OBJECT(window), "sw");
+  if (!sw || !sw->app->settings_smoke) gtk_window_present(GTK_WINDOW(window));
+}
+/* Addresses/data exposed to the AOT settings module; no policy here. */
+const EngineChoice *skkui_engine_choices(void) { return method_choice_count ? method_choices : kEngineChoices; }
+int64_t skkui_engine_choice_count(void) { return method_choice_count ? method_choice_count : G_N_ELEMENTS(kEngineChoices); }
+FILE *skkui_stdout(void) { return stdout; }
+void skkui_clear_error(GError **error) { g_clear_error(error); }
+void skkui_set_settings_title(GtkWidget *window) {
+  gtk_window_set_title(GTK_WINDOW(window), "NeLisp IME \xe8\xa8\xad\xe5\xae\x9a");
+}
+void *skkui_callback_address(int64_t index) {
+  switch (index) {
+    case 0: return (void *)on_engine_changed;
+    case 1: return (void *)on_jisyo_chosen;
+    case 2: return (void *)on_jisyo_browse_clicked;
+    case 3: return (void *)on_text_open;
+    case 4: return (void *)on_text_status;
+    case 5: return (void *)skkui_restart_poll;
+    case 6: return (void *)skkui_free_settings_window;
+    case 7: return (void *)on_settings_close_request;
+    case 8: return (void *)on_restart_engine_clicked;
+    case 9: return (void *)on_apply_clicked;
+    case 10: return (void *)on_close_clicked;
+    default: return NULL;
+  }
+}
+
 #define ENGINE_CHOICE_COUNT (sizeof(kEngineChoices) / sizeof(kEngineChoices[0]))
-
-static guint engine_choice_index(const wchar_t *id) {
-  for (guint i = 0; i < ENGINE_CHOICE_COUNT; i++) {
-    if (wcscmp(kEngineChoices[i].id, id) == 0) return i;
-  }
-  return 0; /* an id this build does not know falls back to the first */
-}
-
-/* Fill sw->engine_visible with the choices to offer.  An engine already
- * selected in the registry stays visible even when experimental, so the
- * window never silently misreports which engine is configured. */
-static void engine_visible_init(SettingsWindow *sw) {
-  const gboolean experimental = settings_experimental_engines();
-  const guint current = engine_choice_index(sw->app->settings.engine);
-  sw->engine_visible_count = 0;
-  for (guint i = 0; i < ENGINE_CHOICE_COUNT; i++) {
-    if (kEngineChoices[i].experimental && !experimental && i != current) continue;
-    sw->engine_visible[sw->engine_visible_count++] = i;
-  }
-}
-
-/* Dropdown position of the choice with kEngineChoices index CHOICE. */
-static guint engine_visible_position(const SettingsWindow *sw, guint choice) {
-  for (guint i = 0; i < sw->engine_visible_count; i++) {
-    if (sw->engine_visible[i] == choice) return i;
-  }
-  return 0;
-}
-
-/* Show the page belonging to the engine now selected, and reload that
- * engine's stored values into it.  Reloading matters because each
- * engine keeps its settings in its own subkey: without it the page would
- * show whatever the previously selected engine had. */
-static void on_engine_changed(GObject *dropdown, GParamSpec *pspec, gpointer user_data) {
-  (void)pspec;
-  SettingsWindow *sw = (SettingsWindow *)user_data;
-  const guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(dropdown));
-  if (selected >= sw->engine_visible_count) return;
-  const guint index = sw->engine_visible[selected];
-  const EngineChoice *choice = &kEngineChoices[index];
-
-  wcsncpy(sw->app->settings.engine, choice->id, SETTINGS_STR_LEN - 1);
-  sw->app->settings.engine[SETTINGS_STR_LEN - 1] = L'\0';
-  settings_load_engine_scope(&sw->app->settings, choice->id);
-
-  if (sw->check_okuri_auto) {
-    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_okuri_auto),
-                                sw->app->settings.engine_okuri_auto != 0);
-  }
-  if (sw->spin_candidate_limit) {
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_candidate_limit),
-                              sw->app->settings.engine_candidate_limit);
-  }
-  if (sw->check_lattice_learning) {
-    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_lattice_learning),
-                                sw->app->settings.engine_learning != 0);
-  }
-  if (sw->engine_stack) {
-    /* Pages are named by kEngineChoices index, not dropdown position:
-     * the two differ as soon as an engine is hidden. */
-    char name[32];
-    g_snprintf(name, sizeof(name), "%u", index);
-    gtk_stack_set_visible_child_name(GTK_STACK(sw->engine_stack), name);
-  }
-  if (sw->dictionary_stack) {
-    char name[32];
-    g_snprintf(name, sizeof(name), "%u", index);
-    gtk_stack_set_visible_child_name(GTK_STACK(sw->dictionary_stack), name);
-  }
-}
-
-/* One page per engine: its description plus whatever settings only that
- * engine honors. */
-static GtkWidget *build_engine_pages(SettingsWindow *sw) {
-  GtkWidget *stack = gtk_stack_new();
-  for (guint i = 0; i < ENGINE_CHOICE_COUNT; i++) {
-    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    GtkWidget *note = gtk_label_new(kEngineChoices[i].note);
-    gtk_label_set_xalign(GTK_LABEL(note), 0.0);
-    gtk_label_set_wrap(GTK_LABEL(note), TRUE);
-    gtk_box_append(GTK_BOX(page), note);
-
-    if (wcscmp(kEngineChoices[i].id, L"ddskk") == 0) {
-      sw->check_okuri_strictly = gtk_check_button_new_with_label(
-          "\xe9\x80\x81\xe3\x82\x8a\xe4\xbb\xae\xe5\x90\x8d\xe3\x81\x8c\xe4\xb8\x80\xe8\x87\xb4\xe3\x81\x97\xe3\x81\x9f\xe5\x80\x99\xe8\xa3\x9c\xe3\x82\x92\xe5\x84\xaa\xe5\x85\x88\xe3\x81\x99\xe3\x82\x8b");
-      gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_okuri_strictly),
-                                  sw->app->settings.behavior_okuri_strictly != 0);
-      gtk_box_append(GTK_BOX(page), sw->check_okuri_strictly);
-
-      sw->check_delete_okuri_on_cancel = gtk_check_button_new_with_label(
-          "\xe5\x8f\x96\xe6\xb6\x88\xe3\x81\xae\xe3\x81\xa8\xe3\x81\x8d\xe9\x80\x81\xe3\x82\x8a\xe4\xbb\xae\xe5\x90\x8d\xe3\x82\x92\xe5\x89\x8a\xe9\x99\xa4\xe3\x81\x99\xe3\x82\x8b");
-      gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_delete_okuri_on_cancel),
-                                  sw->app->settings.behavior_delete_okuri_on_cancel != 0);
-      gtk_box_append(GTK_BOX(page), sw->check_delete_okuri_on_cancel);
-
-      sw->check_add_katakana_cand = gtk_check_button_new_with_label(
-          "\xe5\x80\x99\xe8\xa3\x9c\xe3\x81\xab\xe7\x89\x87\xe4\xbb\xae\xe5\x90\x8d\xe5\xa4\x89\xe6\x8f\x9b\xe3\x82\x92\xe8\xbf\xbd\xe5\x8a\xa0\xe3\x81\x99\xe3\x82\x8b");
-      gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_add_katakana_cand),
-                                  sw->app->settings.behavior_add_katakana_cand != 0);
-      gtk_box_append(GTK_BOX(page), sw->check_add_katakana_cand);
-
-      sw->check_learn_disabled = gtk_check_button_new_with_label(
-          "\xe5\xad\xa6\xe7\xbf\x92\xe3\x81\x97\xe3\x81\xaa\xe3\x81\x84\xef\xbc\x88\xe3\x83\x97\xe3\x83\xa9\xe3\x82\xa4\xe3\x83\x99\xe3\x83\xbc\xe3\x83\x88\xe3\x83\xa2\xe3\x83\xbc\xe3\x83\x89\xef\xbc\x89");
-      gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_learn_disabled),
-                                  sw->app->settings.behavior_learn_disabled != 0);
-      gtk_box_append(GTK_BOX(page), sw->check_learn_disabled);
-    } else {
-      GtkWidget *none = gtk_label_new(
-          "\xe3\x81\x93\xe3\x81\xae\xe5\x87\xa6\xe7\x90\x86\xe7\xb3\xbb\xe3\x81\xab\xe8\xbf\xbd\xe5\x8a\xa0\xe3\x81\xae\xe8\xa8\xad\xe5\xae\x9a\xe3\x81\xaf\xe3\x81\x82\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x80\x82" /* この処理系に追加の設定はありません。 */);
-      gtk_label_set_xalign(GTK_LABEL(none), 0.0);
-      gtk_box_append(GTK_BOX(page), none);
-    }
-
-    char name[32];
-    g_snprintf(name, sizeof(name), "%u", i);
-    gtk_stack_add_named(GTK_STACK(stack), page, name);
-  }
-  return stack;
-}
-
-static GtkWidget *build_tab_behavior(SettingsWindow *sw) {
-  GtkWidget *grid = gtk_grid_new();
-  gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
-  gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
-  gtk_widget_set_margin_top(grid, 12);
-  gtk_widget_set_margin_bottom(grid, 12);
-  gtk_widget_set_margin_start(grid, 12);
-  gtk_widget_set_margin_end(grid, 12);
-
-  engine_visible_init(sw);
-  const char *engine_labels[ENGINE_CHOICE_COUNT + 1];
-  for (guint i = 0; i < sw->engine_visible_count; i++) {
-    engine_labels[i] = kEngineChoices[sw->engine_visible[i]].label;
-  }
-  engine_labels[sw->engine_visible_count] = NULL;
-  sw->engine_dropdown = gtk_drop_down_new_from_strings(engine_labels);
-  gtk_drop_down_set_selected(
-      GTK_DROP_DOWN(sw->engine_dropdown),
-      engine_visible_position(sw, engine_choice_index(sw->app->settings.engine)));
-  g_signal_connect(sw->engine_dropdown, "notify::selected",
-                   G_CALLBACK(on_engine_changed), sw);
-  grid_add_row(GTK_GRID(grid), 0, "エンジン" /* エンジン */, sw->engine_dropdown);
-
-  GtkWidget *radio_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  sw->radio_hiragana = gtk_check_button_new_with_label("\xe3\x81\x8b\xe3\x81\xaa" /* かな */);
-  sw->radio_latin = gtk_check_button_new_with_label("\xe8\x8b\xb1\xe6\x95\xb0" /* 英数 */);
-  gtk_check_button_set_group(GTK_CHECK_BUTTON(sw->radio_latin), GTK_CHECK_BUTTON(sw->radio_hiragana));
-  gtk_check_button_set_active(
-      GTK_CHECK_BUTTON(sw->app->settings.initial_kana_mode ? sw->radio_hiragana : sw->radio_latin), TRUE);
-  gtk_box_append(GTK_BOX(radio_box), sw->radio_hiragana);
-  gtk_box_append(GTK_BOX(radio_box), sw->radio_latin);
-  grid_add_row(GTK_GRID(grid), 1, "\xe5\x88\x9d\xe6\x9c\x9f\xe5\x85\xa5\xe5\x8a\x9b\xe3\x83\xa2\xe3\x83\xbc\xe3\x83\x89" /* 初期入力モード */, radio_box);
-
-  int row = 2;
-  /* Engine-specific settings live on their own page, swapped by the
-   * dropdown above, so an engine's options never show under another. */
-  sw->engine_stack = build_engine_pages(sw);
-  {
-    char name[32];
-    g_snprintf(name, sizeof(name), "%u",
-               engine_choice_index(sw->app->settings.engine));
-    gtk_stack_set_visible_child_name(GTK_STACK(sw->engine_stack), name);
-  }
-  gtk_grid_attach(GTK_GRID(grid), sw->engine_stack, 0, row++, 2, 1);
-
-  return grid;
-}
-
-static GtkWidget *build_tab_display(SettingsWindow *sw) {
-  GtkWidget *grid = gtk_grid_new();
-  gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
-  gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
-  gtk_widget_set_margin_top(grid, 12);
-  gtk_widget_set_margin_bottom(grid, 12);
-  gtk_widget_set_margin_start(grid, 12);
-  gtk_widget_set_margin_end(grid, 12);
-  int row = 0;
-
-  sw->check_mode_indicator = gtk_check_button_new_with_label(
-      "\xe5\x85\xa5\xe5\x8a\x9b\xe3\x83\xa2\xe3\x83\xbc\xe3\x83\x89\xe3\x82\x92\xe8\xa1\xa8\xe7\xa4\xba\xe3\x81\x99\xe3\x82\x8b" /* 入力モードを表示する */);
-  gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_mode_indicator), sw->app->settings.mode_indicator != 0);
-  gtk_grid_attach(GTK_GRID(grid), sw->check_mode_indicator, 0, row, 2, 1);
-  row++;
-
-  sw->spin_indicator_ms = gtk_spin_button_new_with_range(1, 60000, 100);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_indicator_ms), sw->app->settings.mode_indicator_ms);
-  grid_add_row(GTK_GRID(grid), row++, "\xe8\xa1\xa8\xe7\xa4\xba\xe6\x99\x82\xe9\x96\x93 (ms)" /* 表示時間 (ms) */, sw->spin_indicator_ms);
-
-  sw->spin_indicator_scale = gtk_spin_button_new_with_range(50, 300, 5);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_indicator_scale), sw->app->settings.mode_indicator_scale);
-  grid_add_row(GTK_GRID(grid), row++, "\xe8\xa1\xa8\xe7\xa4\xba\xe5\x80\x8d\xe7\x8e\x87 (%)" /* 表示倍率 (%) */, sw->spin_indicator_scale);
-
-  sw->color_kana = make_color_button(sw->app->settings.color_kana);
-  grid_add_row(GTK_GRID(grid), row++, "\xe3\x81\x8b\xe3\x81\xaa\xe8\x89\xb2" /* かな色 */, sw->color_kana);
-
-  sw->color_katakana = make_color_button(sw->app->settings.color_katakana);
-  grid_add_row(GTK_GRID(grid), row++, "\xe3\x82\xab\xe3\x83\x8a\xe8\x89\xb2" /* カナ色 */, sw->color_katakana);
-
-  sw->color_wide_latin = make_color_button(sw->app->settings.color_wide_latin);
-  grid_add_row(GTK_GRID(grid), row++, "\xe5\x85\xa8\xe8\x8b\xb1\xe8\x89\xb2" /* 全英色 */, sw->color_wide_latin);
-
-  sw->color_latin = make_color_button(sw->app->settings.color_latin);
-  grid_add_row(GTK_GRID(grid), row++, "\xe8\x8b\xb1\xe6\x95\xb0\xe8\x89\xb2" /* 英数色 */, sw->color_latin);
-
-  sw->color_abbrev = make_color_button(sw->app->settings.color_abbrev);
-  grid_add_row(GTK_GRID(grid), row++, "Abbrev\xe8\x89\xb2" /* Abbrev色 */, sw->color_abbrev);
-
-  return grid;
-}
-
-static void on_jisyo_chosen(GObject *source, GAsyncResult *result, gpointer user_data) {
-  GtkEntry *entry = GTK_ENTRY(user_data);
-  GError *error = NULL;
-  GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
-  if (file) {
-    char *path = g_file_get_path(file);
-    if (path) {
-      gtk_editable_set_text(GTK_EDITABLE(entry), path);
-      g_free(path);
-    }
-    g_object_unref(file);
-  }
-  g_clear_error(&error);
-}
-
-static void on_jisyo_browse_clicked(GtkButton *button, gpointer user_data) {
-  GtkEntry *entry = GTK_ENTRY(user_data);
-  GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(button));
-  GtkFileDialog *dialog = gtk_file_dialog_new();
-  gtk_file_dialog_set_title(dialog,
-      "\xe3\x83\xa6\xe3\x83\xbc\xe3\x82\xb6\xe3\x83\xbc\xe8\xbe\x9e\xe6\x9b\xb8\xe3\x83\x95\xe3\x82\xa1\xe3\x82\xa4\xe3\x83\xab\xe3\x82\x92\xe9\x81\xb8\xe6\x8a\x9e" /* ユーザー辞書ファイルを選択 */);
-  gtk_file_dialog_open(dialog, GTK_WINDOW(root), NULL, on_jisyo_chosen, entry);
-  g_object_unref(dialog);
-}
-
-static GtkWidget *build_ddskk_dictionary_page(SettingsWindow *sw) {
-  GtkWidget *grid = gtk_grid_new();
-  gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
-  gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
-  gtk_widget_set_margin_top(grid, 12);
-  gtk_widget_set_margin_bottom(grid, 12);
-  gtk_widget_set_margin_start(grid, 12);
-  gtk_widget_set_margin_end(grid, 12);
-  int row = 0;
-
-  sw->check_skkserv_enable = gtk_check_button_new_with_label(
-      "\xe8\xbe\x9e\xe6\x9b\xb8\xe3\x82\xb5\xe3\x83\xbc\xe3\x83\x90\xe3\x82\x92\xe4\xbd\xbf\xe7\x94\xa8\xe3\x81\x99\xe3\x82\x8b" /* 辞書サーバを使用する */);
-  gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_skkserv_enable), sw->app->settings.skkserv_enable != 0);
-  gtk_grid_attach(GTK_GRID(grid), sw->check_skkserv_enable, 0, row, 2, 1);
-  row++;
-
-  sw->entry_skkserv_host = gtk_entry_new();
-  {
-    char *host_utf8 = wide_to_utf8_alloc(sw->app->settings.skkserv_host);
-    gtk_editable_set_text(GTK_EDITABLE(sw->entry_skkserv_host), host_utf8);
-    g_free(host_utf8);
-  }
-  grid_add_row(GTK_GRID(grid), row++, "\xe3\x83\x9b\xe3\x82\xb9\xe3\x83\x88" /* ホスト */, sw->entry_skkserv_host);
-
-  sw->spin_skkserv_port = gtk_spin_button_new_with_range(1, 65535, 1);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_skkserv_port), sw->app->settings.skkserv_port);
-  grid_add_row(GTK_GRID(grid), row++, "\xe3\x83\x9d\xe3\x83\xbc\xe3\x83\x88" /* ポート */, sw->spin_skkserv_port);
-
-  GtkWidget *jisyo_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-  sw->entry_jisyo_path = gtk_entry_new();
-  gtk_widget_set_hexpand(sw->entry_jisyo_path, TRUE);
-  {
-    char *path_utf8 = wide_to_utf8_alloc(sw->app->settings.user_jisyo_path);
-    gtk_editable_set_text(GTK_EDITABLE(sw->entry_jisyo_path), path_utf8);
-    g_free(path_utf8);
-  }
-  GtkWidget *browse_button = gtk_button_new_with_label("\xe5\x8f\x82\xe7\x85\xa7" /* 参照 */);
-  g_signal_connect(browse_button, "clicked", G_CALLBACK(on_jisyo_browse_clicked), sw->entry_jisyo_path);
-  gtk_box_append(GTK_BOX(jisyo_box), sw->entry_jisyo_path);
-  gtk_box_append(GTK_BOX(jisyo_box), browse_button);
-  grid_add_row(GTK_GRID(grid), row++, "\xe3\x83\xa6\xe3\x83\xbc\xe3\x82\xb6\xe3\x83\xbc\xe8\xbe\x9e\xe6\x9b\xb8\xe3\x83\x91\xe3\x82\xb9" /* ユーザー辞書パス */, jisyo_box);
-
-  sw->spin_jisyo_batch = gtk_spin_button_new_with_range(1, 100, 1);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_jisyo_batch), sw->app->settings.user_jisyo_batch);
-  grid_add_row(GTK_GRID(grid), row++, "\xe4\xbf\x9d\xe5\xad\x98\xe9\x96\x93\xe9\x9a\x94 (\xe7\xa2\xba\xe5\xae\x9a\xe6\x95\xb0)" /* 保存間隔 (確定数) */, sw->spin_jisyo_batch);
-
-  return grid;
-}
-
-static GtkWidget *build_tab_dictionary(SettingsWindow *sw) {
-  sw->dictionary_stack = gtk_stack_new();
-  for (guint i = 0; i < ENGINE_CHOICE_COUNT; i++) {
-    GtkWidget *page = NULL;
-    if (wcscmp(kEngineChoices[i].id, L"ddskk") == 0) {
-      page = build_ddskk_dictionary_page(sw);
-    } else {
-      page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-      gtk_widget_set_margin_top(page, 12);
-      gtk_widget_set_margin_bottom(page, 12);
-      gtk_widget_set_margin_start(page, 12);
-      gtk_widget_set_margin_end(page, 12);
-      const char *message = wcscmp(kEngineChoices[i].id, L"passthrough") == 0
-          ? "パススルーは辞書を使用しません。"
-          : "この処理系の辞書設定は、まだ設定画面から変更できません。";
-      GtkWidget *label = gtk_label_new(message);
-      gtk_label_set_xalign(GTK_LABEL(label), 0.0);
-      gtk_label_set_wrap(GTK_LABEL(label), TRUE);
-      gtk_box_append(GTK_BOX(page), label);
-    }
-    char name[32];
-    g_snprintf(name, sizeof(name), "%u", i);
-    gtk_stack_add_named(GTK_STACK(sw->dictionary_stack), page, name);
-  }
-  char current[32];
-  g_snprintf(current, sizeof(current), "%u",
-             engine_choice_index(sw->app->settings.engine));
-  gtk_stack_set_visible_child_name(GTK_STACK(sw->dictionary_stack), current);
-  return sw->dictionary_stack;
-}
-
-static GtkWidget *build_tab_maintenance(SettingsWindow *sw) {
-  GtkWidget *grid = gtk_grid_new();
-  gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
-  gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
-  gtk_widget_set_margin_top(grid, 12);
-  gtk_widget_set_margin_bottom(grid, 12);
-  gtk_widget_set_margin_start(grid, 12);
-  gtk_widget_set_margin_end(grid, 12);
-  int row = 0;
-
-  sw->spin_idle_gc_ms = gtk_spin_button_new_with_range(100, 60000, 100);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_idle_gc_ms), sw->app->settings.idle_gc_ms);
-  grid_add_row(GTK_GRID(grid), row++, "\xe3\x82\xa2\xe3\x82\xa4\xe3\x83\x89\xe3\x83\xabGC\xe9\x96\x93\xe9\x9a\x94 (ms)" /* アイドルGC間隔 (ms) */, sw->spin_idle_gc_ms);
-
-  sw->check_dll_debug = gtk_check_button_new_with_label("\xe3\x83\x87\xe3\x83\x90\xe3\x83\x83\xe3\x82\xb0\xe3\x83\xad\xe3\x82\xb0" /* デバッグログ */);
-  gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_dll_debug), sw->app->settings.dll_debug != 0);
-  gtk_grid_attach(GTK_GRID(grid), sw->check_dll_debug, 0, row, 2, 1);
-
-  return grid;
-}
-
-static void settings_read_from_widgets(SettingsWindow *sw, Settings *out) {
-  *out = sw->app->settings;
-
-  /* The engine and its own settings.  `engine' is a control now, so it is
-   * read back like everything else rather than carried over untouched. */
-  const guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(sw->engine_dropdown));
-  if (selected < sw->engine_visible_count) {
-    wcsncpy(out->engine, kEngineChoices[sw->engine_visible[selected]].id,
-            SETTINGS_STR_LEN - 1);
-    out->engine[SETTINGS_STR_LEN - 1] = 0;
-  }
-  if (sw->check_okuri_auto) {
-    out->engine_okuri_auto =
-        gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_okuri_auto)) ? 1 : 0;
-  }
-  if (sw->spin_candidate_limit) {
-    out->engine_candidate_limit =
-        gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sw->spin_candidate_limit));
-  }
-  if (sw->check_lattice_learning) {
-    out->engine_learning =
-        gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_lattice_learning)) ? 1 : 0;
-  }
-
-  out->initial_kana_mode = gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->radio_hiragana)) ? 1 : 0;
-  out->behavior_okuri_strictly = gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_okuri_strictly)) ? 1 : 0;
-  out->behavior_delete_okuri_on_cancel =
-      gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_delete_okuri_on_cancel)) ? 1 : 0;
-  out->behavior_add_katakana_cand =
-      gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_add_katakana_cand)) ? 1 : 0;
-  out->behavior_learn_disabled = gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_learn_disabled)) ? 1 : 0;
-
-  out->mode_indicator = gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_mode_indicator)) ? 1 : 0;
-  out->mode_indicator_ms = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sw->spin_indicator_ms));
-  out->mode_indicator_scale = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sw->spin_indicator_scale));
-  out->color_kana = rgba_to_packed(GTK_COLOR_DIALOG_BUTTON(sw->color_kana));
-  out->color_katakana = rgba_to_packed(GTK_COLOR_DIALOG_BUTTON(sw->color_katakana));
-  out->color_wide_latin = rgba_to_packed(GTK_COLOR_DIALOG_BUTTON(sw->color_wide_latin));
-  out->color_latin = rgba_to_packed(GTK_COLOR_DIALOG_BUTTON(sw->color_latin));
-  out->color_abbrev = rgba_to_packed(GTK_COLOR_DIALOG_BUTTON(sw->color_abbrev));
-
-  out->skkserv_enable = gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_skkserv_enable)) ? 1 : 0;
-  utf8_to_wide(gtk_editable_get_text(GTK_EDITABLE(sw->entry_skkserv_host)), out->skkserv_host, SETTINGS_STR_LEN);
-  out->skkserv_port = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sw->spin_skkserv_port));
-  utf8_to_wide(gtk_editable_get_text(GTK_EDITABLE(sw->entry_jisyo_path)), out->user_jisyo_path, SETTINGS_STR_LEN);
-  out->user_jisyo_batch = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sw->spin_jisyo_batch));
-
-  out->idle_gc_ms = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(sw->spin_idle_gc_ms));
-  out->dll_debug = gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_dll_debug)) ? 1 : 0;
-}
 
 /* The native TSF mode notification owns the short-lived cursor-adjacent
  * "かな / カナ / SKK / 全英" display.  Sumi remains resident only for
@@ -1200,7 +1033,7 @@ static void settings_read_from_widgets(SettingsWindow *sw, Settings *out) {
  * pill duplicated that notification and must stay hidden.  Do not change
  * ModeIndicator here: the DLL uses that same registry value to control
  * the native short-lived notification that we still want. */
-static void app_sync_pill_visibility(App *app) {
+void app_sync_pill_visibility(App *app) {
   if (!app->window) return;
   gtk_widget_set_visible(app->window, FALSE);
 }
@@ -1229,26 +1062,71 @@ static void app_sync_pill_visibility(App *app) {
  * Polled on a GTK timeout rather than a blocking loop, so the window
  * keeps painting while it waits. */
 
-static void skkui_spawn_engine_host(void) {
-  HKEY key = NULL;
-  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\NativeIME", 0, KEY_READ,
-                    &key) != ERROR_SUCCESS)
-    return;
-  wchar_t host[32768], exe[32768], repo[32768];
-  DWORD n;
-  host[0] = exe[0] = repo[0] = L'\0';
-  n = sizeof(host);
-  if (RegQueryValueExW(key, L"EngineHost", NULL, NULL, (BYTE *)host, &n)
-      != ERROR_SUCCESS) host[0] = L'\0';
-  n = sizeof(exe);
-  if (RegQueryValueExW(key, L"EngineExecutable", NULL, NULL, (BYTE *)exe, &n)
-      != ERROR_SUCCESS) exe[0] = L'\0';
-  n = sizeof(repo);
-  if (RegQueryValueExW(key, L"Repository", NULL, NULL, (BYTE *)repo, &n)
-      != ERROR_SUCCESS) repo[0] = L'\0';
-  RegCloseKey(key);
-  if (host[0] == L'\0' || exe[0] == L'\0') return;
+static gboolean host_restart_selftest = FALSE;
+static void skkui_restart_test_trace(const char *phase) {
+  if (host_restart_selftest) {
+    const char *path = getenv("SUMI_RESTART_TRACE_FILE");
+    FILE *file = path ? fopen(path, "a") : NULL;
+    if (file) { fprintf(file, "%s\n", phase); fclose(file); }
+    fprintf(stderr, "restart-test: %s\n", phase); fflush(stderr);
+  }
+}
 
+HANDLE skkui_host_process(PipeClient *pc) {
+  skkui_restart_test_trace("identify-peer");
+  if (!pipe_client_connect(pc)) {
+    DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+        ? NULL : INVALID_HANDLE_VALUE;
+  }
+  ULONG pid = 0;
+  if (!GetNamedPipeServerProcessId(pc->handle, &pid)) return INVALID_HANDLE_VALUE;
+  HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  return process ? process : INVALID_HANDLE_VALUE;
+}
+
+HANDLE skkui_host_launch_lease(PipeClient *pc) {
+  skkui_restart_test_trace("acquire-lease");
+  wchar_t suffix[512], name[640];
+  wcsncpy(suffix, pc->name, 511); suffix[511] = L'\0';
+  for (wchar_t *p = suffix; *p; ++p) if (*p == L'\\') *p = L'_';
+  _snwprintf(name, 640, L"Local\\ddskk-engine-host-%ls-starting", suffix);
+  name[639] = L'\0';
+  SECURITY_ATTRIBUTES security = {sizeof(security), NULL, TRUE};
+  return CreateMutexW(&security, FALSE, name);
+}
+
+int64_t skkui_finish_host_shutdown(HANDLE process, int64_t timeout_ms) {
+  skkui_restart_test_trace("wait-exit");
+  DWORD waited = !process ? WAIT_OBJECT_0 : WaitForSingleObject(process, (DWORD)timeout_ms);
+  if (host_restart_selftest) {
+    char phase[160]; snprintf(phase, sizeof(phase), "wait-result=%lu timeout=%lld", (unsigned long)waited, (long long)timeout_ms);
+    skkui_restart_test_trace(phase);
+  }
+  return waited == WAIT_OBJECT_0;
+}
+
+void skkui_close_host_handles(HANDLE previous, HANDLE lease) {
+  if (previous && previous != INVALID_HANDLE_VALUE) CloseHandle(previous);
+  if (lease) CloseHandle(lease);
+}
+
+void skkui_restart_test_launch_values(const wchar_t *key, const wchar_t *host,
+                                     const wchar_t *runner, const wchar_t *repo) {
+  if (host_restart_selftest) {
+    wchar_t native_runner[32768]; DWORD bytes = sizeof(native_runner);
+    LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, key, L"EngineExecutable", RRF_RT_REG_SZ,
+                                 NULL, native_runner, &bytes);
+    char phase[256];
+    snprintf(phase, sizeof(phase), "launch-values key=%zu host=%zu runner=%zu repo=%zu native-status=%ld native-runner=%zu",
+             wcslen(key), wcslen(host), wcslen(runner), wcslen(repo), (long)status,
+             status == ERROR_SUCCESS ? wcslen(native_runner) : 0);
+    skkui_restart_test_trace(phase);
+  }
+}
+
+int64_t skkui_create_host(const wchar_t *host, const wchar_t *exe, const wchar_t *repo, HANDLE lease) {
+  skkui_restart_test_trace("create-host");
   wchar_t command[32768];
   if (repo[0] != L'\0')
     _snwprintf(command, 32768, L"\"%ls\" \"%ls\" \"%ls\"", host, exe, repo);
@@ -1256,201 +1134,257 @@ static void skkui_spawn_engine_host(void) {
     _snwprintf(command, 32768, L"\"%ls\" \"%ls\"", host, exe);
   command[32767] = L'\0';
 
-  STARTUPINFOW startup;
+  STARTUPINFOEXW startup;
   PROCESS_INFORMATION process;
   memset(&startup, 0, sizeof(startup));
   memset(&process, 0, sizeof(process));
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESHOWWINDOW;
-  startup.wShowWindow = SW_HIDE;
-  if (CreateProcessW(NULL, command, NULL, NULL, FALSE, 0, NULL,
-                     repo[0] != L'\0' ? repo : NULL, &startup, &process)) {
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+  startup.StartupInfo.wShowWindow = SW_HIDE;
+  SIZE_T bytes = 0;
+  InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
+  startup.lpAttributeList = g_malloc0(bytes);
+  if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &bytes)) {
+    g_free(startup.lpAttributeList); return 0;
+  }
+  if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                 &lease, sizeof(lease), NULL, NULL)) {
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    g_free(startup.lpAttributeList); return 0;
+  }
+  gboolean started = CreateProcessW(NULL, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL,
+                     repo[0] != L'\0' ? repo : NULL, &startup.StartupInfo, &process);
+  DeleteProcThreadAttributeList(startup.lpAttributeList);
+  g_free(startup.lpAttributeList);
+  if (started) {
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
   }
+  return started;
 }
 
-/* 20 s is about three times the worst cold load observed, so exhausting
- * it means something is wrong rather than merely slow. */
+/* Combined provider packages can exceed the previous 20 s cold-load
+ * budget. Keep readiness polling bounded without declaring success early. */
 #define SKKUI_RESTART_POLL_MS 400
-#define SKKUI_RESTART_BUDGET_MS 20000
+#define SKKUI_RESTART_BUDGET_MS 60000
 
 typedef struct {
   SettingsWindow *sw;
   int waited_ms;
+  GtkWidget *window; /* ref held by an outstanding restart poll */
 } RestartPoll;
+#include "settings-abi.inc"
 
-static gboolean skkui_restart_poll(gpointer user_data) {
-  RestartPoll *rp = (RestartPoll *)user_data;
-  char response[8192];
-  if (pipe_client_transact(&rp->sw->app->pipe, "STATUS\n", response,
-                           sizeof(response))) {
-    gtk_label_set_text(GTK_LABEL(rp->sw->status_label), SKKUI_MSG_ENGINE_READY);
-    g_free(rp);
-    return G_SOURCE_REMOVE;
+/* Restart waits for the connected host to exit before launching its
+ * published replacement. The inherited launch lease blocks competing
+ * client spawns across the shutdown/start boundary. */
+static gint64 host_restart_selftest_started = 0;
+
+static gboolean skkui_host_restart_selftest_poll(gpointer user_data) {
+  SettingsWindow *sw = user_data;
+  char current[256], engines[1024];
+  gboolean ready = pipe_client_transact(&sw->app->pipe, "ENGINE CURRENT\n", current, sizeof(current)) &&
+      strstr(current, "ENGINE quail") &&
+      pipe_client_transact(&sw->app->pipe, "ENGINE LIST\n", engines, sizeof(engines)) &&
+      strstr(engines, "quail");
+  if (ready) {
+    ULONG pid = 0;
+    wchar_t key[512], expected[32768], actual[32768];
+    settings_registry_path(key, G_N_ELEMENTS(key));
+    DWORD bytes = sizeof(expected), chars = G_N_ELEMENTS(actual);
+    HANDLE process = NULL;
+    ready = RegGetValueW(HKEY_CURRENT_USER, key, L"EngineHost", RRF_RT_REG_SZ, NULL, expected, &bytes) == ERROR_SUCCESS &&
+        GetNamedPipeServerProcessId(sw->app->pipe.handle, &pid) &&
+        (process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) &&
+        QueryFullProcessImageNameW(process, 0, actual, &chars) && _wcsicmp(expected, actual) == 0;
+    if (process) CloseHandle(process);
   }
-  rp->waited_ms += SKKUI_RESTART_POLL_MS;
-  if (rp->waited_ms >= SKKUI_RESTART_BUDGET_MS) {
-    gtk_label_set_text(GTK_LABEL(rp->sw->status_label), SKKUI_MSG_ENGINE_STUCK);
-    g_free(rp);
+  if (ready || g_get_monotonic_time() - host_restart_selftest_started > 80000000) {
+    printf("%s settings-apply-replaces-host-and-selects-quail\n", ready ? "PASS" : "FAIL");
+    fflush(stdout);
+    sw->app->settings_smoke_failed |= !ready;
+    close_settings_window(sw->app);
     return G_SOURCE_REMOVE;
   }
   return G_SOURCE_CONTINUE;
 }
 
-static void skkui_restart_engine_and_wait(SettingsWindow *sw) {
-  char response[64];
-  pipe_client_transact(&sw->app->pipe, "SHUTDOWN\n", response, sizeof(response));
-  skkui_spawn_engine_host();
-  gtk_label_set_text(GTK_LABEL(sw->status_label), SKKUI_MSG_ENGINE_STARTING);
-  RestartPoll *rp = g_new0(RestartPoll, 1);
-  rp->sw = sw;
-  g_timeout_add(SKKUI_RESTART_POLL_MS, skkui_restart_poll, rp);
-}
+void skkui_window_selftest(App *app, SettingsWindow *sw, GtkWidget *notebook) {
+    if (method_apply_selftest) {
+      gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown),
+          engine_visible_position(sw, engine_choice_index(L"quail")));
+      on_apply_clicked(NULL, sw);
+      return;
+    }
+    if (method_catalog_selftest) {
+      gboolean ok = settings_generic_transport() && sw->engine_visible_count == 12;
+      wchar_t key[512], transport[64], selected[260];
+      settings_registry_path(key, 512);
+      for (size_t i = 0; i < method_choice_count; ++i) {
+        Settings read;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown),
+            engine_visible_position(sw, (guint)i));
+        settings_read_from_widgets(sw, &read);
+        ok &= wcscmp(read.engine, method_choices[i].id) == 0 && settings_save(&read);
+        reg_get_sz(key, L"Engine", L"", transport, 64);
+        reg_get_sz(key, L"InputMethod", L"", selected, 260);
+        ok &= wcscmp(transport, L"quail") == 0 && wcscmp(selected, read.engine) == 0;
+      }
+      printf("%s method-catalog-widget-save count=%zu\n", ok ? "PASS" : "FAIL", method_choice_count);
+      fflush(stdout);
+      app->settings_smoke_failed = !ok;
+      close_settings_window(app);
+      return;
+    }
+    if (host_restart_selftest) {
+      skkui_restart_test_trace("select-quail");
+      host_restart_selftest_started = g_get_monotonic_time();
+      gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown),
+          engine_visible_position(sw, engine_choice_index(L"quail")));
+      skkui_restart_test_trace("apply");
+      on_apply_clicked(NULL, sw);
+      skkui_restart_test_trace("poll-start");
+      g_timeout_add(400, skkui_host_restart_selftest_poll, sw);
+      return;
+    }
+    const gboolean ok = gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook)) == 6 &&
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->radio_half)) == !sw->text_baseline.width &&
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_pair)) == sw->text_baseline.auto_pair &&
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(sw->check_remap)) == sw->text_baseline.enabled &&
+        gtk_drop_down_get_selected(GTK_DROP_DOWN(sw->drop_layout)) == (guint)sw->text_baseline.layout;
+    printf("%s hidden-settings-six-tabs-and-file-controls\n", ok ? "PASS" : "FAIL");
+    printf("%s\n", gtk_label_get_text(GTK_LABEL(sw->remap_status)));
+    fflush(stdout);
+    app->settings_smoke_failed = !ok;
+    Settings read;
+    settings_read_from_widgets(sw, &read);
+    gboolean initial_ok = settings_equal(&read, &app->settings);
+    printf("%s hidden-settings-initial-widget-values\n", initial_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !initial_ok;
+    GtkWidget *rules_button = gtk_button_new(); g_object_ref_sink(rules_button);
+    g_object_set_data(G_OBJECT(rules_button), "text-action", GINT_TO_POINTER(3));
+    on_text_open(GTK_BUTTON(rules_button), sw); g_object_unref(rules_button);
+    RulesEditor *rules = g_object_get_data(G_OBJECT(sw->window), "rules-editor");
+    gboolean rules_ok = rules && gtk_widget_get_visible(rules->page) &&
+        gtk_notebook_get_current_page(GTK_NOTEBOOK(notebook)) == 4 &&
+        !gtk_widget_get_visible(sw->window);
+    printf("%s hidden-settings-rules-page-button\n", rules_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !rules_ok;
+    GtkWidget *editor_button = gtk_button_new(); g_object_ref_sink(editor_button);
+    g_object_set_data(G_OBJECT(editor_button), "text-action", GINT_TO_POINTER(2));
+    on_text_open(GTK_BUTTON(editor_button), sw); g_object_unref(editor_button);
+    KeymapEditor *editor = g_object_get_data(G_OBJECT(sw->window), "keymap-editor");
+    gboolean editor_ok = editor && gtk_widget_get_visible(editor->prefix.page) &&
+        gtk_notebook_get_current_page(GTK_NOTEBOOK(notebook)) == 5 &&
+        !gtk_widget_get_visible(sw->window);
+    printf("%s hidden-settings-keymap-page-button\n", editor_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !editor_ok;
 
-static void on_apply_clicked(GtkButton *button, gpointer user_data) {
-  (void)button;
-  SettingsWindow *sw = user_data;
-  Settings s;
-  settings_read_from_widgets(sw, &s);
-  /* Read before the app's copy is overwritten below. */
-  const gboolean engine_changed =
-      wcscmp(sw->app->settings.engine, s.engine) != 0;
-  const gboolean ok = settings_save(&s);
-  /* Reflect the just-applied values in the running app (pill color/
-   * visibility, poll cadence) regardless of whether persistence fully
-   * succeeded, so what the user just set is what they see immediately;
-   * the status label is honest about persistence separately. */
-  sw->app->settings = s;
-  app_sync_pill_visibility(sw->app);
-  if (sw->app->drawing_area) gtk_widget_queue_draw(sw->app->drawing_area);
-  /* Every other value here degrades honestly to "applies next time":
-   * until the restart the engine behaves as it did before, which is what
-   * the user was already living with.  A changed engine does not degrade
-   * that way.  The host resolves which runner to launch once, at startup
-   * (`ConfiguredEngineId' in windows/host/main.cpp), so a host that is
-   * already up keeps serving the old engine while this window reports
-   * the new one -- the user types, gets the previous engine's behaviour,
-   * and reads it as the setting having done nothing.  It cost a session
-   * to diagnose from the outside, so the engine restarts itself here
-   * rather than being advertised in a label that is easy to pass over. */
-  if (engine_changed) skkui_restart_engine_and_wait(sw);
-  /* The engine path owns the label from here: it says "starting", then
-   * reports the outcome of its own poll.  Overwriting it would claim
-   * success while the engine is still coming up -- the original bug. */
-  if (engine_changed && ok) return;
-  gtk_label_set_text(
-      GTK_LABEL(sw->status_label),
-      !ok ? "\xe4\xb8\x80\xe9\x83\xa8\xe3\x81\xae\xe8\xa8\xad\xe5\xae\x9a\xe3\x81\xae\xe4\xbf\x9d\xe5\xad\x98\xe3\x81\xab\xe5\xa4\xb1\xe6\x95\x97\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f"
-            /* 一部の設定の保存に失敗しました */
-      : engine_changed
-          ? "\xe3\x82\xa8\xe3\x83\xb3\xe3\x82\xb8\xe3\x83\xb3\xe3\x82\x92\xe5\x88\x87\xe6\x9b\xbf\xe3\x81\x88\xe3\x81\xa6\xe5\x86\x8d\xe8\xb5\xb7\xe5\x8b\x95\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\xe3\x80\x82\xe6\xac\xa1\xe3\x81\xae\xe5\x85\xa5\xe5\x8a\x9b\xe3\x81\x8b\xe3\x82\x89\xe6\x9c\x89\xe5\x8a\xb9\xe3\x81\xa7\xe3\x81\x99"
-            /* エンジンを切替えて再起動しました。次の入力から有効です */
-          : "\xe5\x8f\x8d\xe6\x98\xa0\xe3\x81\xab\xe3\x81\xaf IME \xe3\x81\xae\xe5\x88\x87\xe6\x9b\xbf\xef\xbc\x88\xe3\x81\xbe\xe3\x81\x9f\xe3\x81\xaf\xe3\x82\xa8\xe3\x83\xb3\xe3\x82\xb8\xe3\x83\xb3\xe5\x86\x8d\xe8\xb5\xb7\xe5\x8b\x95\xef\xbc\x89\xe3\x81\x8c\xe5\xbf\x85\xe8\xa6\x81\xe3\x81\xa7\xe3\x81\x99"
-            /* 反映には IME の切替（またはエンジン再起動）が必要です */);
-}
 
-/* windows/host/main.cpp's ServeClient() accepts a literal "SHUTDOWN"
- * request (trailing \n/\r are stripped before the comparison) from any
- * connected client, answers "OK", and tears the whole host + engine
- * child process down; the TSF DLL respawns the host lazily on its own
- * next keystroke with the (by then already-written) new registry
- * values -- see docs/design/sumi-indicator-settings.md's Architecture
- * section. This app does not need to orchestrate that respawn itself,
- * only request the shutdown. */
-static void on_restart_engine_clicked(GtkButton *button, gpointer user_data) {
-  (void)button;
-  SettingsWindow *sw = user_data;
-  char response[64];
-  pipe_client_transact(&sw->app->pipe, "SHUTDOWN\n", response, sizeof(response));
-  gtk_label_set_text(GTK_LABEL(sw->status_label),
-                     "\xe3\x82\xa8\xe3\x83\xb3\xe3\x82\xb8\xe3\x83\xb3\xe3\x81\xab\xe5\x86\x8d\xe8\xb5\xb7\xe5\x8b\x95\xe3\x82\x92\xe8\xa6\x81\xe6\xb1\x82\xe3\x81\x97\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f"
-                     /* エンジンに再起動を要求しました */);
-}
 
-static void close_settings_window(App *app) {
-  if (!app->settings_window) return;
-  const gboolean settings_only = app->settings_only;
-  GtkWidget *window = app->settings_window;
-  app->settings_window = NULL; /* clear before destroy: destroy may re-enter via close-request */
-  gtk_window_destroy(GTK_WINDOW(window));
-  if (settings_only && app->gtk_app) g_application_quit(G_APPLICATION(app->gtk_app));
-}
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown),
+        engine_visible_position(sw, engine_choice_index(L"lattice")));
+    gboolean pages_ok = strcmp(gtk_stack_get_visible_child_name(GTK_STACK(sw->engine_stack)), "1") == 0 &&
+        strcmp(gtk_stack_get_visible_child_name(GTK_STACK(sw->dictionary_stack)), "1") == 0;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown),
+        engine_visible_position(sw, engine_choice_index(L"ddskk")));
+    pages_ok &= strcmp(gtk_stack_get_visible_child_name(GTK_STACK(sw->engine_stack)), "0") == 0;
+    printf("%s hidden-settings-engine-page-switch\n", pages_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !pages_ok;
 
-static void on_close_clicked(GtkButton *button, gpointer user_data) {
-  (void)button;
-  SettingsWindow *sw = user_data;
-  close_settings_window(sw->app);
-}
+    /* Exercise the real dropdown, page callbacks and Apply persistence.
+     * The selftest uses a private registry and never switches a live IME. */
+    int quail_index = -1;
+    for (size_t i = 0; i < G_N_ELEMENTS(kEngineChoices); ++i)
+      if (wcscmp(kEngineChoices[i].id, L"quail") == 0) quail_index = (int)i;
+    gboolean quail_ok = quail_index >= 0;
+    if (quail_ok) {
+      guint position = engine_visible_position(sw, (guint)quail_index);
+      quail_ok = position < sw->engine_visible_count &&
+          sw->engine_visible[position] == (guint)quail_index;
+      gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown), position);
+      settings_read_from_widgets(sw, &read);
+      char page[32]; snprintf(page, sizeof(page), "%d", quail_index);
+      quail_ok &= wcscmp(read.engine, L"quail") == 0 &&
+          strcmp(gtk_stack_get_visible_child_name(GTK_STACK(sw->engine_stack)), page) == 0;
+      on_apply_clicked(NULL, sw);
+      settings_load(&read);
+      quail_ok &= wcscmp(read.engine, L"quail") == 0;
+      gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->engine_dropdown),
+          engine_visible_position(sw, engine_choice_index(L"ddskk")));
+      on_apply_clicked(NULL, sw);
+      settings_load(&read);
+      quail_ok &= wcscmp(read.engine, L"ddskk") == 0;
+    }
+    printf("%s hidden-settings-quail-select-apply-return\n", quail_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !quail_ok;
 
-static gboolean on_settings_close_request(GtkWindow *window, gpointer user_data) {
-  (void)window;
-  SettingsWindow *sw = user_data;
-  close_settings_window(sw->app);
-  return TRUE; /* handled: suppress the default close/destroy */
-}
+    Settings expected = app->settings;
+    expected.initial_kana_mode = 0;
+    expected.behavior_okuri_strictly = expected.behavior_delete_okuri_on_cancel = 1;
+    expected.behavior_add_katakana_cand = expected.behavior_learn_disabled = 1;
+    expected.mode_indicator = 0; expected.mode_indicator_ms = 60000;
+    expected.mode_indicator_scale = 125; expected.skkserv_enable = 0;
+    wcscpy(expected.skkserv_host, L"127.0.0.2"); expected.skkserv_port = 999;
+    wcscpy(expected.user_jisyo_path, L"private-test-jisyo"); expected.user_jisyo_batch = 25;
+    expected.idle_gc_ms = 1234; expected.dll_debug = 1;
+    expected.color_kana = 0x123456;
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->radio_latin), TRUE);
+    GtkWidget *checks[] = {sw->check_okuri_strictly, sw->check_delete_okuri_on_cancel,
+        sw->check_add_katakana_cand, sw->check_learn_disabled, sw->check_dll_debug};
+    for (size_t i = 0; i < G_N_ELEMENTS(checks); ++i)
+      gtk_check_button_set_active(GTK_CHECK_BUTTON(checks[i]), TRUE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_mode_indicator), FALSE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_skkserv_enable), FALSE);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_indicator_ms), 1000000);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_indicator_scale), 125);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_skkserv_port), 999);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_jisyo_batch), 25);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(sw->spin_idle_gc_ms), 1234);
+    gtk_editable_set_text(GTK_EDITABLE(sw->entry_skkserv_host), "127.0.0.2");
+    gtk_editable_set_text(GTK_EDITABLE(sw->entry_jisyo_path), "private-test-jisyo");
+    GdkRGBA color; packed_to_rgba(expected.color_kana, &color);
+    gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(sw->color_kana), &color);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->radio_half), TRUE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_pair), TRUE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->check_remap), FALSE);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(sw->drop_layout), 2);
+    on_apply_clicked(NULL, sw);
+    settings_load(&read);
+    TextSettings text; text_settings_load(&text);
+    gboolean apply_ok = settings_equal(&read, &expected) && text.width == 0 &&
+        text.auto_pair == 1 && text.enabled == 0 && text.layout == 2;
+    printf("%s hidden-settings-apply-all-tabs-and-range-validation\n", apply_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !apply_ok;
 
-static void open_settings_window(App *app) {
-  if (app->settings_window) {
-    gtk_window_present(GTK_WINDOW(app->settings_window));
-    return;
-  }
+    wchar_t private_rules[32768];
+    GetEnvironmentVariableW(L"NELISP_IME_INPUT_RULES", private_rules, 32768);
+    HANDLE locked = CreateFileW(private_rules, GENERIC_READ, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(sw->radio_half), FALSE);
+    on_apply_clicked(NULL, sw);
+    gboolean failure_ok = locked != INVALID_HANDLE_VALUE &&
+        strstr(gtk_label_get_text(GTK_LABEL(sw->status_label)), "\xe4\xbf\x9d\xe5\xad\x98") != NULL;
+    if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+    printf("%s hidden-settings-apply-failure-status\n", failure_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !failure_ok;
 
-  SettingsWindow *sw = g_new0(SettingsWindow, 1);
-  sw->app = app;
-
-  GtkWidget *window = app->settings_only && app->gtk_app
-                          ? gtk_application_window_new(app->gtk_app)
-                          : gtk_window_new();
-  sw->window = window;
-  app->settings_window = window;
-  gtk_window_set_title(GTK_WINDOW(window), "NeLisp IME \xe8\xa8\xad\xe5\xae\x9a" /* NeLisp IME 設定 */);
-  gtk_window_set_default_size(GTK_WINDOW(window), 480, 360);
-  g_object_set_data_full(G_OBJECT(window), "sw", sw, g_free);
-  g_signal_connect(window, "close-request", G_CALLBACK(on_settings_close_request), sw);
-
-  GtkWidget *root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_window_set_child(GTK_WINDOW(window), root_box);
-
-  GtkWidget *notebook = gtk_notebook_new();
-  gtk_widget_set_vexpand(notebook, TRUE);
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_tab_behavior(sw),
-                           gtk_label_new("\xe5\x8b\x95\xe4\xbd\x9c" /* 動作 */));
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_tab_display(sw),
-                           gtk_label_new("\xe8\xa1\xa8\xe7\xa4\xba" /* 表示 */));
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_tab_dictionary(sw),
-                           gtk_label_new("\xe8\xbe\x9e\xe6\x9b\xb8" /* 辞書 */));
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_tab_maintenance(sw),
-                           gtk_label_new("\xe8\xaa\xbf\xe6\x95\xb4" /* 調整 */));
-  gtk_box_append(GTK_BOX(root_box), notebook);
-
-  sw->status_label = gtk_label_new("");
-  gtk_widget_set_margin_start(sw->status_label, 12);
-  gtk_widget_set_margin_end(sw->status_label, 12);
-  gtk_label_set_wrap(GTK_LABEL(sw->status_label), TRUE);
-  gtk_box_append(GTK_BOX(root_box), sw->status_label);
-
-  GtkWidget *button_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-  gtk_widget_set_halign(button_box, GTK_ALIGN_END);
-  gtk_widget_set_margin_top(button_box, 6);
-  gtk_widget_set_margin_bottom(button_box, 12);
-  gtk_widget_set_margin_start(button_box, 12);
-  gtk_widget_set_margin_end(button_box, 12);
-
-  GtkWidget *restart_button = gtk_button_new_with_label(
-      "\xe3\x82\xa8\xe3\x83\xb3\xe3\x82\xb8\xe3\x83\xb3\xe5\x86\x8d\xe8\xb5\xb7\xe5\x8b\x95" /* エンジン再起動 */);
-  g_signal_connect(restart_button, "clicked", G_CALLBACK(on_restart_engine_clicked), sw);
-  GtkWidget *apply_button = gtk_button_new_with_label("\xe9\x81\xa9\xe7\x94\xa8" /* 適用 */);
-  g_signal_connect(apply_button, "clicked", G_CALLBACK(on_apply_clicked), sw);
-  GtkWidget *close_button = gtk_button_new_with_label("\xe9\x96\x89\xe3\x81\x98\xe3\x82\x8b" /* 閉じる */);
-  g_signal_connect(close_button, "clicked", G_CALLBACK(on_close_clicked), sw);
-
-  gtk_box_append(GTK_BOX(button_box), restart_button);
-  gtk_box_append(GTK_BOX(button_box), apply_button);
-  gtk_box_append(GTK_BOX(button_box), close_button);
-  gtk_box_append(GTK_BOX(root_box), button_box);
-
-  gtk_window_present(GTK_WINDOW(window));
+    /* Closing during an asynchronous restart must release its window ref
+     * before the next poll, without dereferencing a destroyed child widget. */
+    gpointer alive = sw->window;
+    g_object_add_weak_pointer(G_OBJECT(sw->window), &alive);
+    RestartPoll *pending = g_new0(RestartPoll, 1);
+    pending->sw = sw;
+    pending->window = g_object_ref(sw->window);
+    g_timeout_add(SKKUI_RESTART_POLL_MS, (GSourceFunc)skkui_callback_address(5), pending);
+    close_settings_window(app);
+    g_usleep(450000);
+    while (g_main_context_iteration(NULL, FALSE)) {}
+    gboolean close_ok = alive == NULL;
+    if (alive) g_object_remove_weak_pointer(G_OBJECT(alive), &alive);
+    printf("%s hidden-settings-close-during-restart\n", close_ok ? "PASS" : "FAIL");
+    app->settings_smoke_failed |= !close_ok;
+    fflush(stdout);
 }
 
 static void on_right_click_released(GtkGestureClick *gesture, int n_press, double x,
@@ -1460,6 +1394,83 @@ static void on_right_click_released(GtkGestureClick *gesture, int n_press, doubl
   App *app = (App *)user_data;
   gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   open_settings_window(app);
+}
+
+/* Win32 transport primitive. Queue GTK work on its main context rather
+ * than reentering widget construction inside a synchronous SendMessage. */
+int rules_selftest(void);
+int rules_apply_selftest(void);
+int rules_parse_selftest(void);
+static gboolean initial_editor;
+static gboolean queued_editor;
+static UINT editor_request;
+static gboolean initial_rules;
+static gboolean queued_rules;
+static UINT rules_request;
+static HWND settings_endpoint;
+static UINT settings_request;
+static UINT state_request;
+static guint state_idle_id;
+
+static gboolean resident_state_idle(gpointer data) {
+  state_idle_id = 0;
+  if (candidate_profile) candidate_counters.idle_reads++;
+  app_read_state_mirror(data);
+  return G_SOURCE_REMOVE;
+}
+static gboolean resident_open_queued;
+static gboolean resident_open_idle(gpointer data) {
+  resident_open_queued = FALSE;
+  open_settings_window(data);
+  if (queued_rules) rules_show(((App *)data)->settings_window);
+  queued_rules = FALSE;
+  if (queued_editor) editor_show(((App *)data)->settings_window);
+  queued_editor = FALSE;
+  return G_SOURCE_REMOVE;
+}
+static LRESULT CALLBACK settings_endpoint_proc(HWND hwnd, UINT message,
+                                               WPARAM wp, LPARAM lp) {
+  if (message == state_request && state_request != 0) {
+    if (candidate_profile) candidate_counters.notifications++;
+    App *app = (App *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!app || (app->settings_only && !candidate_profile)) return 0;
+    if (!state_idle_id) state_idle_id = g_idle_add(resident_state_idle, app);
+    return 1;
+  }
+  if ((message == settings_request && settings_request != 0) ||
+      (message == rules_request && rules_request != 0) ||
+      (message == editor_request && editor_request != 0)) {
+    App *app = (App *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!app) return 0;
+    if (message == rules_request) queued_rules = TRUE;
+    if (message == editor_request) queued_editor = TRUE;
+    if (!resident_open_queued) {
+      resident_open_queued = TRUE;
+      g_idle_add(resident_open_idle, app);
+    }
+    return 1;
+  }
+  return DefWindowProcW(hwnd, message, wp, lp);
+}
+static void resident_settings_start(App *app) {
+  if (settings_endpoint) return;
+  const wchar_t *cls = L"NeLispSumiSettingsV1";
+  WNDCLASSW wc = {0};
+  wc.lpfnWndProc = settings_endpoint_proc;
+  wc.hInstance = GetModuleHandleW(NULL);
+  wc.lpszClassName = cls;
+  if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+  wchar_t identity[512];
+  settings_registry_path(identity, 512);
+  settings_request = RegisterWindowMessageW(L"NativeIME.Sumi.ShowSettings.v1");
+  rules_request = RegisterWindowMessageW(L"NativeIME.Sumi.ShowRules.v1");
+  editor_request = RegisterWindowMessageW(L"NativeIME.Sumi.ShowEditor.v1");
+  state_request = RegisterWindowMessageW(L"NativeIME.Sumi.StateChanged.v1");
+  if (!settings_request || !rules_request || !editor_request) return;
+  settings_endpoint = CreateWindowExW(0, cls, identity, 0, 0, 0, 0, 0,
+                                      HWND_MESSAGE, NULL, wc.hInstance, NULL);
+  if (settings_endpoint)
+    SetWindowLongPtrW(settings_endpoint, GWLP_USERDATA, (LONG_PTR)app);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1477,7 +1488,18 @@ static void on_right_click_released(GtkGestureClick *gesture, int n_press, doubl
 #define SKKUI_STATE_MIRROR_INTERVAL_MS 16
 static gboolean on_poll_tick(gpointer user_data);
 
+static void app_reconcile_registration_window(App *app) {
+  if (!registration_focus.registration || app->candidate_window == NULL) return;
+  GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(app->candidate_window));
+  if (surface == NULL || !GDK_IS_WIN32_SURFACE(surface)) return;
+  registration_focus_reconcile(&registration_focus,
+      gdk_win32_surface_get_handle(surface), GetForegroundWindow(), GetTickCount64());
+}
+
 static void schedule_poll(App *app) {
+  /* Also runs when mirror/reply dedup skips layout. No GTK rebuild or native
+   * raise occurs unless the verified editor returns or its popup is hidden. */
+  app_reconcile_registration_window(app);
   const guint interval = app->state_line != NULL
       ? SKKUI_STATE_MIRROR_INTERVAL_MS
       : (app->settings.mode_indicator ? SKKUI_POLL_INTERVAL_MS
@@ -1602,28 +1624,51 @@ static void build_pill(App *app) {
   gtk_widget_add_css_class(app->candidate_box, "card");
   gtk_window_set_child(GTK_WINDOW(app->candidate_window), app->candidate_box);
   g_signal_connect(app->candidate_window, "realize", G_CALLBACK(on_candidate_realize), NULL);
-  /* Pay GTK/Win32 surface creation at resident startup, not on the first
-   * Space conversion.  Showing an already-realized tool window then only
-   * rebuilds/measures its few labels and calls SetWindowPos. */
+  /* Pay GTK/Win32 surface and bounded row creation at resident startup.
+   * First conversion then updates the already-realized visual popup. */
   gtk_widget_realize(app->candidate_window);
   gtk_widget_set_visible(app->candidate_window, FALSE);
+  candidate_rows_init(app);
 }
 
+#include "candidate-profile.inc"
+
 static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
+  skkui_restart_test_trace("activate");
   App *app = (App *)user_data;
   app->gtk_app = gtk_app;
 
+  if (candidate_profile) {
+    if (app->window) return;
+    resident_settings_start(app);
+    build_pill(app);
+    candidate_profile_start(app);
+    return;
+  }
+
+  skkui_restart_test_trace("load-settings");
   settings_load(&app->settings);
+  skkui_restart_test_trace("settings-loaded");
+  resident_settings_start(app);
+  skkui_restart_test_trace("endpoint-started");
 
   if (app->settings_only) {
     /* --settings: a short-lived launcher for a future Start-menu
      * shortcut (task brief). No pill, no STATUS polling -- just the
      * settings window, and the process exits when it is closed (see
      * close_settings_window()). */
+    skkui_restart_test_trace("open-settings");
     open_settings_window(app);
+    skkui_restart_test_trace("settings-opened");
+    if (initial_rules) rules_show(app->settings_window);
+    if (initial_editor) editor_show(app->settings_window);
     return;
   }
 
+  if (app->window) {
+    app_sync_pill_visibility(app);
+    return;
+  }
   build_pill(app);
   app_sync_pill_visibility(app);
   app_read_state_mirror(app);
@@ -1636,20 +1681,68 @@ int main(int argc, char **argv) {
    * settings_selftest() docstring for the DDSKK_SETTINGS_KEY safety
    * guard this requires the caller to set. */
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--editor-selftest") == 0) return editor_selftest();
+    if (strcmp(argv[i], "--editor-apply-selftest") == 0) return editor_apply_selftest();
+    if (strcmp(argv[i], "--rules-selftest") == 0) return rules_selftest();
+    if (strcmp(argv[i], "--rules-apply-selftest") == 0) return rules_apply_selftest();
+    if (strcmp(argv[i], "--rules-parse-selftest") == 0) return rules_parse_selftest();
+    if (strcmp(argv[i], "--text-settings-selftest") == 0) return text_settings_selftest();
     if (strcmp(argv[i], "--settings-selftest") == 0) return settings_selftest();
   }
 
   gboolean settings_only = FALSE;
+  gboolean settings_smoke = FALSE;
+  gboolean profile_requested = FALSE;
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--editor") == 0) initial_editor = settings_only = TRUE;
+    if (strcmp(argv[i], "--rules") == 0) initial_rules = settings_only = TRUE;
     if (strcmp(argv[i], "--settings") == 0) settings_only = TRUE;
+    if (strcmp(argv[i], "--settings-window-selftest") == 0) settings_only = settings_smoke = TRUE;
+    if (strcmp(argv[i], "--settings-methods-selftest") == 0)
+      method_catalog_selftest = settings_only = settings_smoke = TRUE;
+    if (strcmp(argv[i], "--settings-method-apply-selftest") == 0)
+      method_apply_selftest = settings_only = settings_smoke = TRUE;
+    if (strcmp(argv[i], "--settings-host-restart-selftest") == 0) {
+      wchar_t identity[512];
+      const char *pipe = getenv("DDSKK_PIPE_NAME");
+      settings_registry_path(identity, G_N_ELEMENTS(identity));
+      if (wcsstr(identity, L"Software\\NativeIME-Tests\\") != identity ||
+          !pipe || strcmp(pipe, "\\\\.\\pipe\\ddskk-ime-v1") == 0) return 2;
+      host_restart_selftest = settings_only = settings_smoke = TRUE;
+      skkui_restart_test_trace("parsed");
+    }
+    if (strcmp(argv[i], "--candidate-profile") == 0) profile_requested = TRUE;
   }
 
+  if (initial_rules || initial_editor) {
+    wchar_t identity[512]; settings_registry_path(identity,512);
+    HWND endpoint = FindWindowExW(HWND_MESSAGE,NULL,L"NeLispSumiSettingsV1",identity);
+    DWORD_PTR ack=0;
+    UINT request=RegisterWindowMessageW(initial_editor ? L"NativeIME.Sumi.ShowEditor.v1" : L"NativeIME.Sumi.ShowRules.v1");
+    if (endpoint && request && SendMessageTimeoutW(endpoint,request,0,0,
+        SMTO_ABORTIFHUNG,500,&ack) && ack==1) return 0;
+  }
   App app;
   memset(&app, 0, sizeof(app));
   pipe_client_init(&app.pipe);
   app.mode = MODE_UNREACHABLE;
   app.previous_base = MODE_HIRAGANA;
   app.have_state = FALSE;
+  if (settings_smoke || profile_requested) {
+    wchar_t key[512]; settings_registry_path(key, 512);
+    if (wcsncmp(key, L"Software\\NativeIME-Tests\\", 25) != 0 ||
+        !getenv("NELISP_IME_INPUT_RULES") || !*getenv("NELISP_IME_INPUT_RULES") ||
+        !getenv("NELISP_IME_KEYMAP_FILE") || !*getenv("NELISP_IME_KEYMAP_FILE")) {
+      fprintf(stderr, "Hidden window selftest requires a private NativeIME-Tests key and both file overrides\n");
+      return 1;
+    }
+  }
+  app.settings_smoke = settings_smoke;
+  CandidateProfile profile = {0};
+  if (profile_requested) {
+    if (!candidate_profile_private_identity()) return 2;
+    candidate_profile = &profile;
+  }
   app.settings_only = settings_only;
   settings_defaults(&app.settings); /* overwritten by settings_load() in on_activate() */
   app.label_font = pango_font_description_from_string("Sans 14");
@@ -1683,7 +1776,10 @@ int main(int argc, char **argv) {
    * verify/verify.ps1 sets this so it can test a freshly built exe
    * without disturbing whatever pill/settings instances a developer
    * already has open. */
-  const gboolean allow_multiple = getenv("DDSKK_ALLOW_MULTIPLE_INSTANCES") != NULL;
+  wchar_t identity[512];
+  settings_registry_path(identity, 512);
+  const gboolean allow_multiple = getenv("DDSKK_ALLOW_MULTIPLE_INSTANCES") != NULL ||
+      wcscmp(identity, L"Software\\NativeIME") != 0;
   GtkApplication *gtk_app = gtk_application_new(
       "dev.nelisp-skk-ime.sumi-ui",
       (settings_only || allow_multiple) ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS);
@@ -1692,12 +1788,18 @@ int main(int argc, char **argv) {
    * line itself and aborts on options it does not know ("--settings は
    * 不明なオプションです"). Everything we accept was consumed above. */
   const int status = g_application_run(G_APPLICATION(gtk_app), 1, argv);
+  if (state_idle_id) { g_source_remove(state_idle_id); state_idle_id = 0; }
+  if (settings_endpoint) DestroyWindow(settings_endpoint);
+  if (app.state_sequence) UnmapViewOfFile((const void *)app.state_sequence);
+  if (app.state_map) CloseHandle(app.state_map);
+  memset(candidate_rows, 0, sizeof(candidate_rows));
   g_object_unref(gtk_app);
   pango_font_description_free(app.label_font);
   pipe_client_disconnect(&app.pipe);
   g_free(app.registration_reading);
   g_free(app.registration_text);
   g_free(app.registration_pending);
+  g_free(app.last_state_reply);
   g_ptr_array_free(app.candidates, TRUE);
-  return status;
+  return app.settings_smoke_failed || profile.failed ? 1 : status;
 }

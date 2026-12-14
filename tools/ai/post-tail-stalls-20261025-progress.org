@@ -1,0 +1,16 @@
+#+TITLE: Post-tail-fix remaining stall audit 2026-10-25
+
+* S1 Remaining conversion and commit stalls
+** S1.1 Capture installed identities and distinguish new paths from prior findings
+evidence: target/post-tail-stalls-20261025/components.json sha256=595591a8f5796ea29fb4d5c44b7c54f7fd4516ba8fa9ea73ad79040393422c22
+evidence: target/post-tail-stalls-20261025/source-inventory.json sha256=f3e07adcfdf44bfb8abcabe8c4a18c490c3a0a845bbac9241e4740428fa1cbfb
+** S1.2 Measure repeated conversion, GC and session-switch tails with semantic controls
+evidence: target/post-tail-stalls-20261025/sessions/summary.json sha256=02b6abf10cb6d0495af2aad4f1a73811c0a2e0170629e7aadcb5f332e6ad19d7
+evidence: target/post-tail-stalls-20261025/sessions/minimal-cancel.json sha256=eb119c0ed407b51a9d62d705bdcd7411962208941690029c8a14f40e6832ee88
+evidence: target/post-tail-stalls-20261025/cancel-verifier-exits.json sha256=8f341803d8dbd071a5a603ed7cb93b96e1415549ebaa12e95489c5bba9d00d17
+cmd: python windows/test-host/test-session-tail-audit.py --verify-cancel target/post-tail-stalls-20261025/sessions/minimal-cancel.json
+** S1.3 Exercise end-to-end commit and learning backlog with bounded private fixtures
+evidence: target/post-tail-stalls-20261025/learning/combined-receipt.json sha256=7dc7804c0f4fe806f7ed01f7ce20f8c16d657677440538d4d664130b5fed9fc9
+evidence: target/post-tail-stalls-20261025/learning/fixture-preservation.json sha256=507cbf188a1cdd0bbca234dadf614b6542e34160ace3cf6796a7dba3c6a14134
+evidence: target/post-tail-stalls-20261025/learning-verifier-exits.json sha256=0d3d3016d89a9b1224abfb559738c5cfce33221ddd6f2ee0062180dc86aff624
+cmd: python windows/test-host/test-learning-tail-audit.py --verify target/post-tail-stalls-20261025/learning/combined-receipt.json

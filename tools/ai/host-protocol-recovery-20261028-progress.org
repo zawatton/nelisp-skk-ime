@@ -1,0 +1,9 @@
+#+TITLE: Recover corrupted engine protocol without stalling new registration
+
+* S1 Owned engine protocol recovery
+** S1.1 Calibrate actual Dispatch and learning-fence old-path failures
+evidence: target/host-protocol-recovery-20261028/backend-receipt.json sha256=7a0e2d12fac5a462540e8b1740ddb07b658a4b4ceeadf7caca5727974de002ee
+** S1.2 Qualify owned-child retirement, learning safety and genuine engine compatibility
+evidence: target/host-protocol-recovery-20261028/receipt.json sha256=ce4f352c3bc1f2c73e3d946ebd4134d544304569ab335c1fecedf0a0055c937b
+** S1.3 Verify adopted fresh-word registration timing and visibility in GUI Emacs
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/engine-open2-negotiation-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['registration_applied'] and r['visible_on_emacs'] and not r['owner_above_visible_popup'], 'Actual fresh registration remains broken'"

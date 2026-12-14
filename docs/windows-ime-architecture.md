@@ -111,8 +111,49 @@ else `ddskk`:
 
 Both runners speak the same line protocol, so nothing below `StartChild()` —
 the dictionary relay, idle GC, the named-pipe server — can tell them apart.
-The host exports `NELISP_IME_ENGINE` to the framework runner so it starts on
-the configured engine; `ENGINE SET` still switches at runtime.
+The host supplies `NELISP_IME_ENGINE` in each child's private environment.
+`ENGINE SWITCH <id>` returns `OK SWITCHING <id>` immediately and prepares
+the appropriate runner in the background. `ENGINE RELOAD` returns
+`OK RELOADING` and prepares a fresh process for the active engine. The old
+child serves transactions until the replacement answers `ENGINE CURRENT`.
+Publication holds the engine mutex between transactions, waits up to five
+seconds for composing sessions, and resets owned sessions when it swaps.
+The old process stops afterwards. `ENGINE SET` remains a compatibility alias
+for selection; selecting the already active engine is an immediate no-op.
+
+The host watches the registry Engine value and automatically replaces dead
+children, with exponential retry back-off from one to thirty seconds. Its
+job object owns all children so killing the host also kills warming processes.
+Dictionary relay, idle GC and the state mirror always use the active child.
+
+`ENGINE CURRENT` reads the host's published engine identity under the switch
+mutex. It never dispatches a request to the child: DDSKK treats an unscoped
+request as a legacy session, so relaying repeated management polls forced full
+checkpoint switches around application keys. Replacement readiness resets a
+temporary session and closes it and the management-created legacy checkpoint
+before publication, leaving only sessions owned by connected clients.
+
+Lifecycle events append to `%LOCALAPPDATA%\DDSKK\host.log`, or the file selected
+by `DDSKK_HOST_LOG`. The active file rotates at 1 MiB to one `.1` backup.
+Child starts identify the pid, engine and runner; exits identify the exit code,
+uptime and whether shutdown/retirement was expected. Switch, reload, respawn,
+publication and host stop reasons are recorded separately. Private tests use
+their own data/log directory. Optional `DDSKK_HOST_DEBUG` traces distinguish
+engine mutex waiting from child dispatch, dictionary relay and total request
+time, and include child CPU/working-set/page-fault measurements.
+
+Each DLL watches the settings key on a background waiter and applies changes
+at the next idle key or focus event. Engine identity remains fixed during a
+composition. Failed connections trigger throttled host startup, at most once
+per five seconds, followed by the existing session resynchronization.
+
+`NATIVEIME_REGISTRY_KEY` overrides the HKCU-relative key path in the DLL and
+host, including per-engine settings and dictionary configuration. Windows
+tests use a unique `Software\NativeIME-test-<uuid>` key, private pipe and user
+dictionary. The harness requires explicit executable/repository paths and
+creates/deletes its own settings key; it never derives defaults from the
+installed IME. `windows/test-host/test-hot-swap.ps1` exercises switching,
+reload, child recovery and registry notifications on one connection.
 
 An engine whose runner is not present in the deployed repository falls back to
 DDSKK with a line on stderr. This is not defensive tidiness: the settings
@@ -120,6 +161,7 @@ window once offered an engine the running stack could not serve, and selecting
 it left the user with no conversion at all. An engine that cannot be launched
 degrades to the one that always can.
 
-Measured cold start, real host on a private pipe: DDSKK 4.9 s to first
-response, the framework runner on `lattice` 3.4 s. Both answer subsequent keys
-in well under 100 ms.
+Cold runtime loading can take tens of seconds and has a separate readiness
+budget in the engine E2E. Timing a management response alone does not establish
+keyboard readiness: the stress harness sends real scoped keys to the active
+child throughout replacement preparation and retains its one-second bound.

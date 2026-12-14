@@ -1,0 +1,17 @@
+#+TITLE: Preserve registration reading and single-step candidate navigation
+
+* S1 Registration reading
+** S1.1 Reproduce the missing reading at the registration transition
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('../nelisp-skk-ime.wt-registration-navigation-20261028/target/registration-navigation/receipt.json').read_text(encoding='utf-8')); assert r['native_cases']['baseline_exit'][:2] == [1,1]"
+** S1.2 Validate a scoped correction preserving reading and committed text
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('../nelisp-skk-ime.wt-registration-navigation-20261028/target/registration-navigation/receipt.json').read_text(encoding='utf-8')); assert r['native_cases']['candidate_exit'][:2] == [0,0] and r['final_results']['registration'].startswith('6 checkpoints PASS'); d=json.loads(pathlib.Path('target/registration-navigation-20261028/deployment.json').read_text(encoding='utf-8')); assert d['exit_code']==0 and d['other_pointers_unchanged']"
+** S1.3 Verify actual Emacs registration reading and cancellation
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/registration-navigation-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['reading_visible'] and r['cancel_restores_reading'] and r['registration_user_confirmed'], 'Actual registration reading remains unqualified'"
+
+* S2 Candidate navigation
+** S2.1 Calibrate the old multi-candidate jump beyond the menu boundary
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('../nelisp-skk-ime.wt-registration-navigation-20261028/target/registration-navigation/receipt.json').read_text(encoding='utf-8')); assert r['native_cases']['baseline_exit'][2:] == [1,1]"
+** S2.2 Verify Space and arrows advance one candidate and page keys page
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('../nelisp-skk-ime.wt-registration-navigation-20261028/target/registration-navigation/receipt.json').read_text(encoding='utf-8')); assert r['native_cases']['candidate_exit'][2:] == [0,0] and r['final_results']['navigation'].startswith('8 checkpoints PASS'); d=json.loads(pathlib.Path('target/registration-navigation-20261028/deployment.json').read_text(encoding='utf-8')); assert d['exit_code']==0 and d['other_pointers_unchanged']"
+** S2.3 Verify actual single-step navigation and explicit paging
+cmd: python -c "import json,pathlib; r=json.loads(pathlib.Path('target/registration-navigation-20261028/actual-e2e.json').read_text(encoding='utf-8')); assert r['single_step'] and r['explicit_paging'] and r['navigation_user_confirmed'], 'Actual candidate navigation remains unqualified'"

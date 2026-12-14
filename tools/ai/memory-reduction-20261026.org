@@ -1,0 +1,129 @@
+#+TITLE: NeLisp IME memory reduction implementation
+
+* Implementation
+The dedicated HP2 policy executable and the d45 general runtime are active
+in the Windows IME. The source-tree nelisp-ime SDK selects the same installed
+runtime through a validated local Windows pin. This is local adoption;
+unresolved broad gates and elapsed-use limits remain below.
+
+The runtime is based on 3f82929d3 with explicitly recorded local changes.
+It preserves the full Lisp runtime and genuine GNU provider sources.
+The native policy executable contains only the canonical bounded HP2 rules.
+
+- Runtime executable SHA256: d45a25886e3f2fc4a5d9fd5f96e70e3dad3ed020706d27a1a6ccaba1855b059b.
+- Build manifest: ../nelisp.wt-memory-frame-20261026/target/frame-commit/run-dirty-candidate/runtime.json.
+- Reviewed source integration: target/memory-reduction-20261026/core-source-integration.json.
+- Progress criteria: tools/ai/memory-reduction-20261026-progress.org.
+
+The Windows frame stack reserves its existing stable capacity, commits an
+initial 8 KiB and commits before growth or captured-prefix installation.
+Allocation failure now propagates through the reviewed evaluator callers
+with their original ownership and error conventions.
+
+Windows GC discards page-aligned interiors of coalesced free runs. Pages
+remain committed and readable; freed payload must be reconstructed before
+reuse. A collection-local flag distinguishes newly dead blocks from old
+free runs. Unchanged runs are retried every 64 collections; cold relinking
+retains unconditional discard. Allocation checks, poisoning and worker
+guards remain intact. No persistent payload stamps or allocator cache
+were added. Non-Windows GC source remains unchanged.
+
+* Measurements
+The matched post-build old/new comparison uses the same host, native HP2
+policy, repository, private fixtures and normal GC. Earlier measurements
+showed order bias and remain preserved. These results demonstrate memory
+reduction; they do not establish an overall speedup.
+
+| Measurement | Previous runtime | Candidate |
+|-------------+------------------+-----------|
+| Repeated conversion final working set | 281866240 bytes | 125194240 bytes |
+| Short conversion median, 400 samples | 8.19 ms | 9.23 ms |
+| Heavy candidate STATUS median, 10 samples | 48.12 ms | 49.50 ms |
+| COMPACT, one sample | 157.62 ms | 154.47 ms |
+
+The short-conversion increase is approximately 1 ms. Resident working set
+and private commitment are different measurements; neither is a count of
+live Lisp objects. Intern-table commitment and cold-image slack remain
+separate possible follow-up owners.
+
+Receipts: target/memory-reduction-20261026/final-memory-latency-comparison.json
+and final-gc100.json. The latter covers 100 actual collections, live roots,
+freed-space reuse and a cold-image round trip, with a 50221056-byte resident
+drop. The source-derived native witness also verifies dirty-flag reset
+across live neighbors and a genuine failing original-path control.
+
+* Qualification
+- 21 focused frame/failure/Windows-GC ERT cases pass.
+- Windows native bringup and 23 boot-library checks pass.
+- Closure VM 24 cases, the GNU switch corpus and all eight feature lines pass.
+- Four native GC/root preservation smokes and demand-commit memory checks pass.
+- Six private conversion/session/maintenance scenarios pass with cleanup.
+- Installed shim/core with the private runtime commits identical text,
+  length 4 and FNV ff967fc1db82d9bd. This is software TSF evidence.
+- 10000 ordered real TSF keys produce length 5000 and FNV
+  435f646fa1f20b1d. KEYLAT median 0.029 ms, p95 0.046 ms and maximum
+  1.336 ms meet the unchanged 5/10/25 ms limits.
+- The private pipe soak completes 100000 requests with 32 clients and
+  20 protocol/resource/shutdown controls. It measures host resources and
+  ENGINE CURRENT traffic, not elapsed-day stability or runtime heap size.
+- Explicit-runtime nelisp-ime SDK smoke passes all 10 protocol requests.
+- Default SDK selection also passes all 10 requests with selection
+  windows-pin; 15 runtime-selection tests pass and the original resolver
+  fails the new controls.
+- Final consumer checks pass: learning 168, genuine navigation 100 and
+  buffer-local bridge 32. Each learning case verifies native policy on
+  initial start and restart; all private processes close.
+- Five interrupted-publication recovery points pass, preserving all
+  acknowledged learning rows with zero duplicates and zero process leftovers.
+
+* Adoption and independent consumers
+Seven stable idle samples and exact image/pipe-owner authentication precede
+public SHUTDOWN and observed clean exit. The singleton publication guard
+protects registry changes. The immutable runtime triple matches the build
+manifest; only EngineExecutable, HostPolicyExecutable and
+HostPolicyBundleManifest change. Previous pointers and files remain valid.
+Full local source hashes and build provenance are embedded in
+target/memory-reduction-20261026/runtime-adoption.json; the installed
+runtime revision explicitly identifies the local memory build.
+
+All five registry policy groups remain enabled. Actual native authoritative
+use is observed for sources, cache, publication and learning; restart is
+covered privately. Native unavailable-or-stale memo misses deliberately
+retain the immediate native decision and are not incompatible-bundle errors.
+Deployment now clears inherited group/shadow environment overrides so the
+registered settings remain authoritative.
+
+Healthy Anvil processes hold the shared ../nelisp/target/nelisp.exe open.
+Its executable and startup companions remain unchanged; Anvil was not
+stopped. The SDK instead reads target/nelisp-runtime-selection.json in its
+own checkout, validates the executable and both companions by SHA256, and
+uses the installed d45 runtime. Existing explicit environment overrides
+retain priority. Linux/macOS ignore this Windows pin. The generated pin
+is ignored by Git; no machine-specific path is hard-coded in source.
+
+The pin's prior absence and new hash are recorded in sdk-pin-adoption.json.
+Removing only that unchanged pin restores the tested legacy SDK selection.
+The Windows IME rollback manifest independently restores its three previous
+registry pointers. The already-3f skkserv is raw COFF AOT output, launched
+directly; neither changed generator file is in its recorded build inputs,
+so this change needs no server rebuild or repointing.
+
+* Existing failures and publication limits
+Namespace inventory and byte compilation already fail on clean 3f; parity
+is skipped with the available host Emacs 31.1. The combined frame candidate
+was compared against that clean baseline without changing either result.
+The final focused checks do not turn those broad gates green.
+
+Strict empty-text CANCEL remains red on both old and new runtimes. Its
+failing commands remain in current-3f-stalls-20261025-progress.org and
+post-tail-stalls-20261025-progress.org. The optional optimization guard
+and existing locals checks also remain visibly unresolved.
+
+Physical Word behavior and 24-hour/seven-day elapsed-use gates are not
+claimed. The five-point private recovery test uses the same candidate
+runtime for native and policy modes; it cannot prove cross-runtime
+automatic rollback. Production selection must retain the verified
+previous runtime and exact rollback pointers.
+
+The image retains lazy provider paths into the recorded source worktree.
+That worktree must remain available; this build is not a portable package.

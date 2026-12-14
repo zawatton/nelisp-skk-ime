@@ -1,0 +1,102 @@
+#+TITLE: Typing-only latency in GUI Emacs 31.1
+
+* Confirmed registration outcome
+- The adopted host retires corrupt owned-child protocol streams and seals outstanding learning producers before replacement fencing. Valid semantic errors and normal paths remain compatible.
+- Host39824/runtime31876 now run the reviewed host89b1; Emacs10980 and Sumi4512 continued.
+- User confirmed the registration popup displays correctly. The actual fresh-reading capture measured Space to provider registration204ms and first observed native visibility270.5ms at100ms sampling. It was visible while Emacs was foreground, with no observed owner-above-popup condition.
+- Initial source of the old corrupted response stream is unconfirmed. The protocol recovery defect has calibrated old-negative/new-positive controls.
+
+* Remaining typing problem
+- User explicitly reports heaviness only during character input.
+- Selected input context is org-mode,511980characters, Evil insert. No buffer name/content was retrieved.
+- A two-second process sample after the report measured Emacs6.9percent of one core, host4.5percent, Sumi1.5percent and runtime0percent. This does not measure the reported typing burst itself.
+- Emacs working set was about1440MiB, with11core DLL versions loaded. Current native source has no static strong dictionary-index cache; DLL pinning alone does not establish retained index memory. No memory cause is claimed.
+- GC threshold is512MiB, percentage0.6, prior GC count196. These user settings have not been changed.
+- CPU profiling is not running, but an existing stored CPU profile has one entry. It must remain intact.
+
+* Scoped source audit
+- Current index checksum copying happens during worker mapping, not ordinary keys. Registry Clients telemetry is excluded from dirty fingerprints, though subtree notifications can still wake background fingerprint work.
+- Inline PREEDIT/CLEAR and post-command paths can each call inline-update. Pixel geometry is calculated before cached-caret comparison. This is a candidate, not a fresh measurement.
+- Profile targets: nelisp-ime-emacs--inline-filter, nelisp-ime-emacs--inline-line, nelisp-ime-emacs--inline-update, window-absolute-pixel-position, nelisp-ime-emacs--coalesce-commit and org-self-insert-command.
+
+* Prepared measurement
+- Privacy-filtered CPU helper131lines SHA2565fc25828fe1f3064e2ecd7c152cb470aef8765220a1dd9412ea3d216667c4be5.
+- Private GNU31tests cover actual30second timer, cleanup, PID guard, redacted function objects, stored-profile preservation and safe profiler preemption. Native subr trampoline generation is suppressed only while adding/removing owned profiling advice; the initial private compilation-overhead failure is retained.
+- A preserve-stored option keeps builtin CPU/memory log objects exactly identical. Hidden raw samples cause refusal and are retained separately. No input text, arguments, buffers or unresolved function bodies are serialized.
+- The helper is copied to target/emacs-typing-20261028/probe.el but has not been loaded or started in the user GUI. User readiness is pending for a30second capture containing10–20seconds of normal typing in the same buffer.
+
+* Anvil recovery
+The registered connector closed. Existing-only MCP access was verified through target/anvil-existing-mcp.py against running broker42860, including a real discovery call and missing-endpoint refusal. No shared server was started/stopped. Context APIs remain unavailable, with actual discovery count0; scoped source inspection was used.
+
+* Actual CPU capture
+- User authorized the capture after readiness. PID10980 recorded39 org-self-insert-command invocations in30.004837seconds; GC count0 and GC elapsed0. CPU raw sample weight5 across5records, primarily a timer save-buffer path. CPU weights are samples, not wall durations; this does not identify the typing stall.
+- Output: target/emacs-typing-20261028/typing-20261028-171201.json, SHA256 f325e785e4f8bd04ae52acfc672c044f0ee15db9ef26f904c80126731375abce.
+- Automatic cleanup verified: owned active flagnil, profiler notrunning, ownprecommandhook absent; existing storedCPUlog still1entry.
+- First start attempt failed at Elisp reading because a generated Windows outputpath retained backslashes; no form was evaluated. Corrected paths before the successful single capture.
+- Next measurement requires wall durations. Coalescer read-event fallback can wait50ms, but is an existing GNU31 compatibility path; retain until actual durations and regression controls justify a change.
+
+* Wall timing capture and limits
+- Reviewed target-only wall helper SHA2560e7328d48e772784770ac1f04d126b6875cd12a39fbf3419007facd1b7130790; private GNU31 controls measured known30ms delay37.34ms and actual50ms read-event62.03ms, with30second automatic cleanup, bounded samples, nonlocal exits and privacy sentinel controls passing. Receipt SHA25693dc1b9421c809f3ff186e27ead0f5a4014eb1011f99e308053717f811c7edfd.
+- Actual wall-20261028-172259.json ran30.006645seconds with0dropped entries. Only968 inline-after-change calls appeared, total8.461ms/max0.129ms; no command or async inline-filter/line/update calls appeared. This capture does not establish actual input occurred and cannot rule out any typing cause. User timing confirmation is pending.
+- Cleanup independently verified inactive,0ownedadvices, noownedpre/posthooks, storedCPUlog1entry unchanged. No production code, settings or user buffer contents were modified.
+- User clarified the heavy phase is Japanese input/conversion.
+
+* Refined symptom: Enter confirmation
+- Candidate display is now fast. User reports intermittent lag between Enter confirmation and committed text appearing. Treat this as the active target rather than a general candidate-lookup delay.
+- Current local commit calls ApplyLocalState before queuing dictionary learning. Inline final insertion uses ITfInsertAtSelection with TF_IAS_NO_DEFAULT_COMPOSITION. Elisp post-insert coalescing may enter read-event with50ms fallback; this is a candidate requiring actual timing, not an established cause.
+- Requested a ready candidate in Emacs for a bounded Enter-focused capture. No implementation change is justified by the earlier unqualified wall capture.
+
+* Saving stalls
+- User also reports a freeze during Saving/Wrote messages for the journal. Existing actual CPU samples establish timer save-some-buffers to save-buffer, synchronous vc-after-save/vc-git-state/process-file/call-process, write-region and timestamp searches; they do not establish wall durations.
+- Journal metadata only:512602characters, unmodified at inspection, org-mode with VC active. Before-save local timestamp plus global timestamp/review and tangle scanning; after-save local diff-hl/flycheck plus global VCS/modeline and deferred Vulpea scheduling. The journal body was not read, edited or saved by this investigation.
+- Actual auto-save--timer identity verified in idle timer list: save-some-buffers after5idle seconds, while configured auto-save-visited-interval is3000. Init enables the mode before setting the variable; plain setq does not invoke the custom setter that updates the existing timer.
+- Private GNU31 reproduction confirmed old order yields5seconds and setting before enabling yields3000seconds. Initial batch assertion needed cl-lib; rerun with explicit require passed both assertions. Live timer/settings remain unchanged while measuring saving cost.
+- Add saving timings to the same bounded Enter capture: save-some-buffers/save-buffer/basic-save-buffer/write-region, timestamp/review/tangle, vc-after-save/vc-git-state/process-file/call-process, diff-hl/flycheck/modeline and Vulpea. Preserve actual automatic-save policy during diagnosis.
+- Read-only external reproduction of GNU31 vc-git-state's file-scoped status command, with optional index locks disabled, took83.9837ms(exit0). Only output byte counts were retained. This is one subprocess outside Emacs, not total save duration. Artifact: target/emacs-typing-20261028/save-git-timing.json.
+- GNU31 basic-save-buffer directly calls vc-after-save before after-save-hook, so removing an after-save hook would not remove that cost. diff-hl adds a distinct Git diff operation while normally reusing VC state. vc-checkin-hook is a commit hook and is not a safe ordinary-save deferral replacement.
+- Focused readonly worker uses the explicitly selected inherited gpt-6.1-sol. The earlier Enter-path worker reported selected-model capacity failure; no model substitution or production edit occurred.
+
+* Enter/save combined capture
+- Actual combined-20261028-184818/wall.json:30.00797seconds,0dropped,7 org-self-insert-command calls and36 inline-filter calls. Geometry49calls, total300.469ms, mean6.132ms/max11.491ms; inline-update49calls mean6.445ms. Inclusive wrapper totals overlap and must not be summed.
+- Coalesce8calls, total1.498ms/max1.319ms; read-event2calls max0.018ms. No50ms fallback wait observed in this capture; retain compatibility behavior.
+- One call-process measured143.632ms, but neither save-some-buffers nor save-buffer/VC/save hooks appeared, so that call cannot be attributed to saving from these aggregates. Two write-region calls are not sufficient to establish a visited-file save.
+- Wall SHA256f02108e7edbff50f87202efeb1be41f1a7bbebec18b77a4d01a80220b5e8368b. Native lease restored both originally absent registry keys,101records/dropped0, but its45second observation ended before Enter:0ENTERrecords. Native and wall windows were poorly aligned; native confirmation latency remains unqualified.
+- All owned hooks/advices removed, profiler off/storedCPU1entry. User symptom confirmation requested.
+- At subsequent read-only inspection selected buffer was the journal,513032characters and modified; file mtime18:51:18 was after the wall capture ended18:49:11. Start a90second metadata-only wall capture of natural saving, using the same reviewed helper and retiming only its owned stop timer. Do not execute a save or change the existing5second save policy.
+- natural-save-20261028-185236.json elapsed90.006795seconds,0dropped, but no command/save/VC hooks. Three call-process operations averaged113.896ms/max114.316ms; origin unqualified. At later inspection journal was unmodified and current-idle-time about229seconds, so a natural save had occurred outside the profiling window. Repeating time-based starts after user readiness is ineffective.
+- All owned profiling state cleaned after90seconds. Next diagnostic improvement: arm a buffer-local, bounded hook to start the existing wall probe synchronously at the next actual journal change, before the normal5second idle save. It must not edit/read content or force saving, and expires without leaving hooks if no edit occurs.
+- Reviewed arming helper83lines SHA25692f7921199ad8152090b2dfd39f8ca3c95b9198eec97634e2a6be056b9594ae0,8/8privateGNU31 controls. Atomic synchronous setup suppresses quit only during tiny installation; original binding/currentbuffer/point restored. Next-change starts90seconds, untriggered arm expires600seconds; generation/token ownership prevents unrelated capture cleanup.
+- Installed arming hook at19:01:44 on existing journal buffer, PID10980. Result armed/32targets/ownedhook present/text-modified-tick unchanged/modified flag unchanged. Output target/emacs-typing-20261028/armed-save-20261028-190144.json, active-arm.txt points to it. No save initiated. Helper/receipt/deployment metadata retained alongside output.
+- Additional candidate: active30second my-eat-dev-health-check timer invokes my-eat-dev-alive-p and synchronous emacsclient call-process. This matches the periodic external waits, but attribution remains unmeasured. Include eat-dev/mcp-worker health checks and alive predicates in32targets; no health check called or service changed by this investigation.
+
+* Periodic health wait confirmed
+- Initial600second arm deployed19:01:44 expired19:11:44, before the user reported input at about19:34; no capture output exists. This was a measurement readiness-window error, not evidence of no user input. Owned hooks/advices cleaned. User informed and apology given.
+- Re-armed at19:37:40 with a14400second wait limit, retaining90second active capture and32targets; modified tick/flag unchanged. Existing reviewed expiry function is reused by retiming only its owned arm timer. Output pointer remains active-arm.txt; deployment details arm-deployment-4h.json.
+- Health-only actual GUI capture health-20261028-193557.json,35.006928seconds,0dropped: my-eat-dev-health-check113.108ms, its my-eat-dev-alive-p113.062ms, nested call-process112.752ms. SHA2566d6d3bdbebed0a1ff60779afaa0de0ad35f0fd3643b5a16c4123f40d3af9803d. These inclusive timings establish the periodic blocking path; they do not establish total saving cost or the source of every Enter delay.
+- A scoped asynchronous health-check candidate is being prepared with private GNU31 lifecycle/ownership controls. Manual alive predicate/spawn and the inactive MCP health path remain outside the edit scope. No full init load, daemon restart or journal save is authorized by this diagnostic change.
+
+* Async health correction adopted
+- Candidate SHA256f0c738b98b1768f043159721158387ce57a842f4cb73209aec4d5aae7688702b. Private GNU31 and independent root focused8/8 controls pass, including old synchronous-path negative control, process ownership/no overlap, timeout/stale callbacks, timer-stop invalidation, atomic setup and case-insensitive child ALTERNATE_EDITOR removal.
+- Exact init baseline16c47fdd93e4de983c72c539782c4a66de82a159b582799129bcdb42aac74f6d backed up; only the health function region plus supporting definitions changed. CRLF formatting retained10940lines, full expected semantic-content hash verified, check-parens passed. Installed init SHA25635d1607f52655b6af8078dafcee90418ae4e07a8209ab9fb07580d3e5f184b48.
+- Definitions-only live load; existing30second timer identity and all Emacs process IDs unchanged. No daemon/Sumi/host restart or journal save. Existing manual alive/spawn preserved; the rare guarded respawn branch retains its old synchronous check.
+- Actual35second postcapture observed one healthy periodic check34.871ms versus113.108ms before; nested make-process34.588ms remains. Response completion0.036ms, synchronous call-process/alive-p count0. These are one invocation per capture, not a percentile performance claim.
+- Final runtime healthy/no owned probe or timeout/no active wall capture/no owned advice; stored CPU profile still1entry. Evidence health-async/actual-verification.json SHA2566a2ce647a26a78c722eb23756ddd37c47e62a758229e84e227641d524fe02150.
+- Re-armed next-change save capture after health profiling,4hour wait/90second active/32targets. active-arm.txt and arm-deployment-after-health.json identify current output. Save policy remains5idle seconds, total saving cost and user-confirmed Enter smoothness still pending.
+
+* User-requested GUI restart
+- Restart requested explicitly. Verified0modified file buffers, then scheduled existing restart-emacs workflow with a second unsaved-edit guard. Cancelled owned diagnostics before shutdown; no forced termination or journal save performed by the investigation.
+- Old GUI10980 exited; new GUI35660 is GNU31.1 with initialization complete, async health definition and IME mode enabled. Native startup took tens of seconds; no duplicate manual launch was issued while initialization continued.
+- Restored reviewed diagnostic definitions and armed the existing journal buffer under new PID35660:4hour wait/90second capture, text tick and modified flag unchanged. Current active-arm.txt points to armed-save-restarted output; arm-deployment-after-restart.json records ownership.
+- First rearm expression had a misplaced let delimiter and returned void-variable b before installing hooks; corrected multiline expression succeeded. No user text or saving state changed.
+
+* Actual natural saving captured after restart
+- The next-edit capture completed successfully in GUI35660:90.011098seconds,0dropped/missingtargets. Retained as target/emacs-typing-20261028/actual-save-before.json SHA2564e1889a5a299548aa1d1b4294f49def69cc30a854a53a42b189a3086a9efe3c8.
+- One natural save: save-some-buffers511.713ms, save-buffer491.853ms, basic-save-buffer489.203ms. Nested synchronous VC140.422ms/Gitstate139.809ms; diff-hl282.583ms;3process-file calls417.726ms inclusive. Do not add nested totals together.
+- Timestamp calledtwice15.737ms total; review8.661ms. Async health3invocations mean14.297ms/max16.981ms, with make-process mean14.089ms. This warmed sample further supports the earlier health correction but does not qualify all Enter delays.
+- Preparing a scoped existing diff-hl-update-async option change for measured282.6ms difference highlighting. Keep native l-key work isolated in a separate C++ lane; no journal content changes or save-policy changes.
+
+* Existing diff-hl async option rejected
+- Genuine installed provider/GNU31/native Git integration in a private generated fixture: sync caller647.828ms, async return0.170ms but main loop blocked until624.698ms completion (one iteration,0timer ticks). Final hunk overlays matched. Fast return alone failed the real responsiveness acceptance.
+- First test incorrectly required timer callbacks to run in main thread; corrected test measured actual caller event-loop iterations while worker alive, which remained RED. This is a controlled scheduling finding rather than complete live-GUI after-save qualification.
+- No global or buffer-local option change adopted; init SHA35d1607f52655b6af8078dafcee90418ae4e07a8209ab9fb07580d3e5f184b48 preserved. Receipt SHA25646219b3e70bd6c41ba98ece951c8f25ddf425697583dbced16b4e7de0813cebd retained under diff-hl-async-rejected. Source guards unchanged; with-editor runtime test was not reached after responsiveness failure.
+- S2.2 now remains a failing cmd against save-correction.json rather than pending; criteria count unchanged. A genuine asynchronous process/provider design requires further review. The new l-mode command remains the active implementation priority.

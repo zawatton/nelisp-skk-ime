@@ -1,0 +1,9 @@
+#+TITLE: Preserve Evil and unconfirmed input across application focus changes
+
+* S1 Focus transition correctness
+** S1.1 Reproduce unwanted Evil or input-state changes on focus return
+evidence: target/focus-evil-20261028/coordinator-old.log sha256=e874f4bfc1d404849a4bbf2fad57456f2af2d017fcb391b0680d89200c6d651b
+** S1.2 Repair focus policy with old-path controls and focused regressions
+cmd: python -c 'import json; d=json.load(open("target/focus-evil-20261028/qualification.json")); assert d["focused_status"] == "PASS" and d["old_negative_control"] == "PASS" and d["test_counts"]["new"] == 12, d'
+** S1.3 Verify and adopt the reviewed focus policy without losing input
+evidence: target/focus-evil-20261028/qualification.json sha256=e959048b5b3195d5de5b8228d1fbd9ee5b692b42ccf038fffa963f969cdea554

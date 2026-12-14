@@ -1,0 +1,50 @@
+#+TITLE: Conversion and candidate fastpath rollout, 2026-10-25
+
+* Changes
+
+- Dictionary server: visit all eight slots per callback, rotate the starting slot, and share a 32-frame per-client budget across buffered and newly received requests. A full-capacity admission sweep counts as the callback's single pass.
+- Additional candidates: bounded host-side SERVER-WAIT and generation/cookie-checked completion messages replace ordinary 50 ms polling. Legacy hosts and transient failures retain bounded backoff; edit refusal and exhaustion deadlines retain their recovery timers.
+- Provider UIBehavior: selection, finalize and abort run asynchronously. New engines navigate genuine DDSKK controls atomically and publish one final state. Old engines use bounded background traversal; indices above 255 remain supported through that path. Queued terminal actions wait for earlier TSF edits.
+- First conversion: two disposable genuine-provider conversions prepare lazy paths before readiness, using synthetic search and disabled learning. Session, search, command and regexp state are restored. DDSKK_ENGINE_COLD_PREPARE=0 provides a diagnostic control.
+
+* Measurements and limits
+
+All times are milliseconds. Server measurements used local public dictionaries and no external backends.
+
+| Measurement | Before | After | Samples |
+|-----------+--------+-------+---------|
+| Private server, fresh connection median / p95 | 95.163 / 110.375 | 14.303 / 17.422 | 120 each |
+| Private server, persistent median / p95 | 126.449 / 129.060 | 15.559 / 18.395 | 120 each |
+| Installed server, fresh median / p95 | recorded baseline above | 12.336 / 17.777 | 120 |
+| Installed server, persistent median / p95 | recorded baseline above | 15.165 / 17.932 | 120 |
+| Final first conversion, paired runs | 499.386; 335.733 | 38.879; 43.813 | 2 pairs |
+
+All 240 private baseline/fixed responses were identical. All 240 installed replies matched the pre-cutover installed replies for the same six readings. Eight simultaneous idle connections increased measured one-core server CPU from 0.312% to 1.562% over five seconds; accounting resolution was 15.625 ms. This is not a zero-cost scheduling change.
+
+Cold preparation shifts first-use work into startup. Final paired readiness medians were 5164.531 and 5198.050 ms; startup varied substantially, so no general total-startup speedup is claimed. Earlier four-pair measurements showed the same conversion improvement with a larger readiness cost.
+
+Candidate tests establish nonblocking callbacks, ordering and publication through real private TSF objects. They do not measure Word or Sumi pixels, physical first paint, or a new live candidate-display latency distribution. Healthy Sumi's existing 16 ms mirror/render loop was not changed.
+
+* Validation
+
+- Maintained-source native build and six CTest suites: PASS, 13.74 seconds. Includes 243 local-conversion checks, 14 atomic and 14 legacy UIBehavior cases, five initial/enrichment cases, and the 12-case Word display-attribute regression.
+- Restoring the old synchronous selection loop fails the gated callback test at the intended assertion. Old dictionary scheduler fails three of five focused scheduling checks; the new scheduler passes all five.
+- Server request framing: 426 checks. Eight-client flood: 2816 exact ordered replies, subsequent persistent requests and 20 UI heartbeats. Offline Google fixture: 54 checks without external traffic.
+- Host compatibility covers old host/new engine and new host/old engine. Eight bounded waiters do not block ordinary STATUS requests; excess waiters back off. Shutdown wakes waiting clients.
+- Preparation invariants: 28 checks including injected failure and active-owner skip, with no learning or user-dictionary query during preparation.
+- A private software TSF host loaded the installed shim and actual installed core, host, runtime and snapshot. Input/selection/commit produced 哉消える, ended composition, and matched the expected four-character document and FNV receipt.
+- The live host passed six non-learning session requests including candidate-index 1 selection. Live user-dictionary hash and all unselected settings remained unchanged.
+
+* Deployment and preservation
+
+The deployed runtime remains d815f9c4. Host and core were installed in immutable versioned directories with rollback manifests; existing applications switch cores at idle. Only two files changed in the 634-file frozen engine tree. Its earlier difference from the maintained seed was limited to comments and blank lines, verified before copying.
+
+Twelve of sixteen earlier uncommitted IME source files remain byte-identical; the other four received the reviewed owned changes. All nine earlier dictionary-server files remain byte-identical. Unrelated untracked files and prior work were preserved. No commit or push was performed for this performance slice.
+
+The server rollout encountered startup identity and asynchronous process-exit/file-lock checks. The previous executable was restored, the verified process exit was awaited, and the subsequent cutover and actual installed queries passed. Configuration was preserved throughout.
+
+Evidence and deployment receipts: target/conversion-fastpath-20261025/ in this repository and target/server-scheduling-20261025/ in emacs-skkserv. These generated artifacts are local; the ledgers bind source and evidence hashes. Worklogs are in Anvil DB.
+
+* Development loop improvement
+
+The focused scheduler regression extracts only the real enclosing AOT DSL definitions. It takes 0.523 seconds wall time versus the measured 2.725-second native build plus 2.280-second smoke, about 9.6 times less iteration time. It retains the negative control and supplements native end-to-end validation.

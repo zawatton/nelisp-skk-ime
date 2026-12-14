@@ -1,0 +1,9 @@
+#+TITLE: Reduce repeated inline caret geometry during input
+
+* S1 Caret batching correctness and performance
+** S1.1 Reproduce redundant geometry with a calibrated old-path control
+evidence: target/caret-batch-20261028/coordinator-old-negative.log sha256=d8b7bc71174c8a3c29c3a3a3e5eb81715ffd48d3ebb677beb72b7ec7ba22efbd
+** S1.2 Reduce geometry with passing input and inline regression tests
+cmd: python -c 'import json; d=json.load(open("target/caret-batch-20261028/qualification.json")); assert d["focused_status"] == "PASS" and d["old_negative_control"] == "PASS" and d["test_counts"]["focused"] == 7, d'
+** S1.3 Qualify the adopted GNU Emacs 31.1 helper end-to-end
+evidence: target/caret-batch-20261028/qualification.json sha256=968e7acb015703b452048119faf50fc08f4421040e75ebfd2164208d730e4713

@@ -1,0 +1,11 @@
+#+TITLE: Installed NeLisp memory audit
+
+* S1 Read-only memory attribution
+** S1.1 Capture process identities and committed versus resident memory
+evidence: target/memory-audit-20261025/processes.json sha256=a997b5492d22c849fc61da2bfb0ada4e83a85179a82892c5f080df145edb446c
+** S1.2 Attribute virtual reservations and inspect retained-state measurements
+evidence: target/memory-audit-20261025/memory-map.json sha256=dd2023ba8b41d8a2a4ecbee7c055afda6387fb4ca49c60e8b2b2c9c95bafec6f
+evidence: target/current-3f-stalls-20261025/session-summary.json sha256=d09b92da4de350883ed166a4203338d54dbacf1bdf9fc674f198f9b8b62138c9
+** S1.3 Confirm live component identities and report end-to-end limitations
+#+NOTE: Read-only end-to-end process attribution, not an input-to-pixel test or a memory-reduction implementation. All seven process start times and executable paths matched after sampling. Existing timeout and CANCEL failures remain in the separate stall ledger.
+evidence: target/memory-audit-20261025/after.json sha256=2184b032c6e72f3b0ab554587de87c1d5357ed45192d9b53d188c521f8fe2191

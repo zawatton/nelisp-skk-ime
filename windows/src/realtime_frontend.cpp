@@ -2,7 +2,9 @@
 // GPL-3.0-or-later
 
 #include "realtime_frontend.h"
+#include "input_rule_mode.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <string_view>
@@ -74,7 +76,54 @@ bool IsConsonant(char value) {
          value != 'u' && value != 'e' && value != 'o' && value != 'n';
 }
 
+const wchar_t* DefaultSymbol(char key) {
+  switch (key) {
+    case '.': return L"。";
+    case ',': return L"、";
+    case '-': return L"ー";
+    case '[': return L"「";
+    case ']': return L"」";
+    default: return nullptr;
+  }
+}
+
+bool KanaReading(const std::wstring& text) {
+  return !text.empty() && std::all_of(text.begin(), text.end(), [](wchar_t ch) {
+    return (ch >= 0x3041 && ch <= 0x3096) || (ch >= 0x309d && ch <= 0x309f) ||
+           (ch >= 0x30a1 && ch <= 0x30fa) ||
+           (ch >= 0x30fc && ch <= 0x30fe);
+  });
+}
+
 }  // namespace
+
+bool RealtimeFrontend::TrySetRulesForReading(const std::vector<RomajiRule>& rules) {
+  if (rules == installed_rules_) return true;
+  // A late mapping may certify an already typed reading. Replay with its
+  // exact rules first; never change the reading to make a cache hit possible.
+  auto replay = *this;
+  replay.SetRules(rules);
+  if (replay.text_ != text_ || replay.pending_ != pending_ ||
+      replay.preedit_ != preedit_ || replay.okuri_started_ != okuri_started_ ||
+      replay.okuri_letter_ != okuri_letter_ || replay.katakana_ != katakana_ ||
+      replay.latin_ != latin_ || replay.wide_latin_ != wide_latin_) return false;
+  *this = std::move(replay);
+  return true;
+}
+
+void RealtimeFrontend::SetRules(const std::vector<RomajiRule>& rules) {
+  if (rules == installed_rules_) return;
+  installed_rules_ = rules;
+  rules_.clear();
+  prefixes_.clear();
+  for (const auto& rule : rules) {
+    if (!rule.key.empty() && rule.key[0] == 1) continue;
+    rules_[rule.key] = rule;
+    for (size_t length = 1; length <= rule.key.size(); ++length)
+      prefixes_.emplace(rule.key.substr(0, length));
+  }
+  if (preedit_) RebuildPreedit();
+}
 
 std::wstring RealtimeFrontend::Katakana(const std::wstring& text) {
   std::wstring result = text;
@@ -102,18 +151,55 @@ std::optional<EngineState> RealtimeFrontend::Feed(char32_t key) {
   return FeedAscii(static_cast<char>(key), true);
 }
 
-std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record) {
+std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record, unsigned steps) {
+  // A custom carry rule can re-enter the same prefix without consuming input.
+  // Yield to the provider instead of recursing forever on the TSF thread.
+  if (steps == 32) return std::nullopt;
+  // Lowercase l confirms the current reading before switching to Latin.
+  // It is a mode command even inside a romaji prefix, never a small-kana key.
+  // Once already in ASCII Latin it belongs literally to the application.
+  if (record && key == 'l') {
+    if (latin_) return std::nullopt;
+    if (okuri_started_) CancelOkuri();
+    auto confirmed = Commit();
+    SetInputMode(L"latin");
+    if (confirmed) {
+      confirmed->mode = L"latin";
+      return confirmed;
+    }
+    return Snapshot();
+  }
   const bool upper = key >= 'A' && key <= 'Z';
   const char lower = static_cast<char>(std::tolower(static_cast<unsigned char>(key)));
 
   if (record) raw_keys_.push_back(static_cast<char32_t>(key));
-  if (!continuous_preedit_ && !preedit_ && pending_.empty() && key == 'L') {
+  // DDSKK punctuation can trigger auto-start conversion while a reading is
+  // open. Its configurable policy belongs to the provider, not this parser.
+  // Retain the triggering key for the complete provider handoff.
+  if (!continuous_preedit_ && preedit_ && record &&
+      std::ispunct(static_cast<unsigned char>(key))) {
+    const auto rule = rules_.find(pending_ + key);
+    const auto builtin = rules_.empty() ? DefaultSymbol(key) : nullptr;
+    // Kana-valued symbols (notably the prolonged vowel mark) are reading
+    // atoms. ASCII punctuation alone does not imply a word boundary.
+    const bool reading_atom = rule != rules_.end()
+        ? rule->second.command.empty() && KanaReading(rule->second.hiragana)
+        : builtin && KanaReading(builtin);
+    if (!reading_atom) return std::nullopt;
+  }
+  if (key == 127 && preedit_ && okuri_started_) {
+    if (!pending_.empty()) pending_.clear();
+    else if (!text_.empty() && text_.back() != L'*') text_.pop_back();
+    return Snapshot();
+  }
+  const bool mode_command = InputRuleAllowsModeCommand(rules_, key);
+  if (mode_command && !continuous_preedit_ && !preedit_ && pending_.empty() && key == 'L') {
     wide_latin_ = true;
     latin_ = false;
     raw_keys_.clear();
     return Snapshot();
   }
-  if (!continuous_preedit_ && !preedit_ && pending_.empty() && key == 'l') {
+  if (mode_command && !continuous_preedit_ && !preedit_ && pending_.empty() && key == 'l') {
     latin_ = true;
     wide_latin_ = false;
     raw_keys_.clear();
@@ -128,7 +214,7 @@ std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record) {
     raw_keys_.clear();
     return state;
   }
-  if (!continuous_preedit_ && !preedit_ && pending_.empty() &&
+  if (mode_command && !continuous_preedit_ && !preedit_ && pending_.empty() &&
       (key == 'q' || key == 'Q')) {
     katakana_ = !katakana_;
     if (record) raw_keys_.clear();
@@ -136,29 +222,56 @@ std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record) {
   }
   if (continuous_preedit_ && !preedit_) {
     preedit_ = true;
-  } else if (upper && !preedit_) {
+  } else if (upper && !preedit_ &&
+             !prefixes_.contains(pending_ + key)) {
     preedit_ = true;
   } else if (!continuous_preedit_ && upper && preedit_ &&
+             !prefixes_.contains(pending_ + key) &&
              !okuri_started_ && !text_.empty()) {
     text_ += L'*';
     okuri_started_ = true;
+    okuri_letter_ = lower;
   }
 
-  if (lower < 'a' || lower > 'z') {
+  if (!rules_.empty()) {
+    std::string next = pending_ + key;
+    if (!prefixes_.contains(next)) next = pending_ + lower;
+    auto exact = rules_.find(next);
+    bool has_children = false;
+    for (const auto& [rule_key, unused] : rules_) {
+      (void)unused;
+      if (rule_key.size() > next.size() && rule_key.starts_with(next)) {
+        has_children = true;
+        break;
+      }
+    }
+    if (exact != rules_.end() && !has_children) {
+      if (!exact->second.command.empty()) return std::nullopt;
+      text_ += katakana_ ? exact->second.katakana : exact->second.hiragana;
+      pending_ = exact->second.carry;
+    } else if (prefixes_.contains(next)) {
+      pending_ = std::move(next);
+    } else if (next.size() > 1) {
+      const auto complete = rules_.find(pending_);
+      if (complete != rules_.end() && complete->second.command.empty()) {
+        text_ += katakana_ ? complete->second.katakana : complete->second.hiragana;
+        pending_ = complete->second.carry;
+      } else {
+        text_.append(pending_.begin(), pending_.end());
+        pending_.clear();
+      }
+      return FeedAscii(key, false, steps + 1);
+    } else {
+      text_.push_back(static_cast<wchar_t>(static_cast<unsigned char>(key)));
+      pending_.clear();
+    }
+  } else if (lower < 'a' || lower > 'z') {
     if (!pending_.empty()) {
       text_.append(pending_.begin(), pending_.end());
       pending_.clear();
     }
-    switch (key) {
-      case '.': text_ += L"。"; break;
-      case ',': text_ += L"、"; break;
-      case '-': text_ += L"ー"; break;
-      case '[': text_ += L"「"; break;
-      case ']': text_ += L"」"; break;
-      default:
-        text_.push_back(static_cast<wchar_t>(static_cast<unsigned char>(key)));
-        break;
-    }
+    if (const auto symbol = DefaultSymbol(key)) text_ += symbol;
+    else text_.push_back(static_cast<wchar_t>(static_cast<unsigned char>(key)));
   } else {
     std::string next = pending_ + lower;
     if (next.size() == 2 && next[0] == next[1] && IsConsonant(next[0])) {
@@ -175,7 +288,7 @@ std::optional<EngineState> RealtimeFrontend::FeedAscii(char key, bool record) {
     } else if (next.size() > 1 && next[0] == 'n') {
       text_ += katakana_ ? L"ン" : L"ん";
       pending_.clear();
-      return FeedAscii(lower, false);
+      return FeedAscii(lower, false, steps + 1);
     } else {
       text_.push_back(static_cast<wchar_t>(static_cast<unsigned char>(next[0])));
       pending_ = next.substr(1);
@@ -194,6 +307,7 @@ void RealtimeFrontend::RebuildPreedit() {
   const std::u32string keys = raw_keys_;
   preedit_ = false;
   okuri_started_ = false;
+  okuri_letter_ = 0;
   text_.clear();
   pending_.clear();
   raw_keys_.clear();
@@ -232,6 +346,14 @@ std::optional<EngineState> RealtimeFrontend::Quit() {
 }
 
 EngineState RealtimeFrontend::RestorePreedit() const { return Snapshot(); }
+EngineState RealtimeFrontend::CancelOkuri() {
+  const auto marker = text_.find(L'*');
+  if (marker != text_.npos) text_.erase(marker, 1);
+  okuri_started_ = false; okuri_letter_ = 0;
+  for (size_t n = 1; n < raw_keys_.size(); ++n)
+    if (raw_keys_[n] >= U'A' && raw_keys_[n] <= U'Z') raw_keys_[n] += U'a' - U'A';
+  return Snapshot();
+}
 
 std::optional<EngineState> RealtimeFrontend::ToKatakana() {
   if (!preedit_) return std::nullopt;
@@ -251,6 +373,23 @@ std::optional<EngineState> RealtimeFrontend::CommitKatakana() {
   return state;
 }
 
+bool RealtimeFrontend::CanCommitKatakanaReading() const {
+  if (!preedit_ || continuous_preedit_ || okuri_started_ ||
+      !pending_.empty() || text_.empty() ||
+      !InputRuleAllowsModeCommand(rules_, 'q')) return false;
+  const auto command = rules_.find("q");
+  if (command != rules_.end() && command->second.command != L"skk-toggle-kana" &&
+      command->second.command != L"skk-toggle-characters") return false;
+  bool hiragana = false;
+  for (wchar_t value : text_) {
+    if (value >= L'ぁ' && value <= L'ん') hiragana = true;
+    else if (value != L'ー') return false;
+  }
+  // DDSKK chooses the conversion from the reading's character class, not
+  // the input mode. Custom/mixed text and vu contraction stay with DDSKK.
+  return hiragana;
+}
+
 EngineState RealtimeFrontend::ToHiragana() {
   if (preedit_) text_ = Katakana(text_);  // normalized below when needed
   for (wchar_t& value : text_) {
@@ -265,6 +404,7 @@ EngineState RealtimeFrontend::ToHiragana() {
 void RealtimeFrontend::Reset() {
   preedit_ = false;
   okuri_started_ = false;
+  okuri_letter_ = 0;
   text_.clear();
   pending_.clear();
   raw_keys_.clear();

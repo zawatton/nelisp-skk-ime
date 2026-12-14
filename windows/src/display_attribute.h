@@ -39,3 +39,5 @@ class DisplayAttributeInfo final : public ITfDisplayAttributeInfo {
 };
 
 DisplayAttributeInfo* CreateDisplayAttributeInfo(REFGUID guid);
+// Remove only this IME's transient TSF attributes, preserving host formatting.
+HRESULT ClearImeDisplayAttributes(TfEditCookie edit_cookie, ITfRange* range);

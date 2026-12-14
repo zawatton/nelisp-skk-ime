@@ -1,0 +1,35 @@
+#+TITLE: Conversion and candidate-display stall investigation
+
+* S1 Measure the current installed path
+
+** S1.1 Installed component identities and relevant configuration are recorded
+evidence: target/perf-investigation-20261025-113510/configuration.json sha256=58991835cc4139b7a8fb8fccf677df107cd99a0fb778beea44f36b77058345c0
+evidence: target/perf-investigation-20261025-113510/components.json sha256=0b95c79f06e1b340524f323540038a66a4472b983b261160c9ca43492872a4bd
+
+** S1.2 Cold and warm conversion/candidate timings include counts and distributions
+#+NOTE: Public dictionary only; cold single observations distinguished from warm distributions. Warm engine80/40, direct-server120 per mode, trace-on/off and candidate counts are recorded.
+evidence: target/perf-investigation-20261025-113510/findings.json sha256=eb7476723f6a87f24856c76276553339f7bf15146546a324f0f5aece3c5ebe0f
+evidence: target/perf-investigation-20261025-113510/measurements/pipe-summary-trace0.json sha256=557ce07907e6549084da56569df842d4b5861ecdf7f43d1402bd25e19ad68455
+
+** S1.3 End-to-end trace records observed boundaries and explicitly identifies gaps
+#+NOTE: Actual installed components run through private software TSF; publication is measured, live Word/Sumi paint is explicitly unobserved. Provider keydown results include harness cadence and do not test UI-click callbacks.
+evidence: target/perf-investigation-20261025-113510/measurements/tsf-summary.json sha256=89ecf2efb72aa2759959444f329007bf348b7850e57501040aaa47d327519a44
+evidence: tools/ai/conversion-stalls-20261025.org sha256=41d168c6158838bb6a7a6f6718d2e72cc94e524eb514517c158dbf679332b22f
+
+* S2 Explain the measured stalls
+
+** S2.1 Trace or profile costs map to concrete source locations
+evidence: tools/ai/conversion-stalls-20261025.org sha256=41d168c6158838bb6a7a6f6718d2e72cc94e524eb514517c158dbf679332b22f
+evidence: target/perf-investigation-20261025-113510/measurements/control-build.json sha256=07890347c1daad4f99fda551d6c57bd9ca74c7ba49b1a88669603a4a2c2c796c
+
+** S2.2 A bounded control distinguishes measurement overhead from actual work
+#+NOTE: One-slot versus eight-slot source control keeps timer/TCP/compiler/dictionary fixed and preserves all replies/order. One-send VERSION/first-byte and trace-off/learning-free controls exclude misleading metric interpretations. Variant is diagnostic-only.
+evidence: target/perf-investigation-20261025-113510/measurements/scheduling.diff sha256=d346ad44132b15428ccaa2546e2cac437cd34a6c6af836b1048ac28d9369a393
+evidence: target/perf-investigation-20261025-113510/measurements/server-0444ee85/result.json sha256=2ba8717328276eac53d883cad0804bc6ee2f0331297143c6d09f800d13f1f8b1
+evidence: target/perf-investigation-20261025-113510/measurements/server-firstbyte-control-summary.json sha256=d894904a93a01487b03e93d18e6b8a0e40381d60c7d92c73d57c5933547edab2
+
+** S2.3 Evidence-backed report ranks bottlenecks and actionable next steps
+#+NOTE: Investigation complete; no production performance changes, commit or push. All private processes and12 private keys cleaned; original live identities retained. Report identifies production-regression work required before adopting the experimental change.
+evidence: tools/ai/conversion-stalls-20261025.org sha256=41d168c6158838bb6a7a6f6718d2e72cc94e524eb514517c158dbf679332b22f
+evidence: target/perf-investigation-20261025-113510/measurements/artifact-index.json sha256=375f24dc8fbafc2bab611991f7d8f1b9a98e45794efa1eefcb9f35703cce328a
+evidence: target/perf-investigation-20261025-113510/measurements/private-processes-after.json sha256=a5338d955b09046ec0b16f3a9625b7955c763aae07dc722e474e6078745f932f

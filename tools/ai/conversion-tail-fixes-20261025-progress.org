@@ -1,0 +1,28 @@
+#+TITLE: Conversion tail fixes 2026-10-25
+
+* S1 Protocol and candidate navigation
+** S1.1 Long reply framing regression and boundary controls pass
+cmd: python -c "import json; from pathlib import Path; r=json.loads(Path('target/conversion-tail-fixes-20261025/large-reply-boundary-fixed.json').read_text(encoding='utf-8')); assert all(c['mode']=='candidate' and c['receivedCandidates']==c['count'] and not c['nextStatusPrefix'].startswith('ERR') and c['statusMatches'] for c in r['cases']), 'Long provider reply framing remains broken'"
+evidence: target/conversion-tail-fixes-20261025/integrated-framing-direct/result.json sha256=d774dd6cfea5655de09873f2f259a074ce41337e86e07bb98a09c88fc2bdbc3d
+evidence: target/conversion-tail-fixes-20261025/prepared-oversize/result.json sha256=3b263c84fc480be928626e3b9e9ee2dd325b6c2738e141b3d778020269bc5c2c
+** S1.2 Bulk navigation preserves order, learning and cancellation with measured improvement
+evidence: target/conversion-tail-fixes-20261025/integrated-navigation-unit-final/result.json sha256=dceb0c5d42d18caa13cdf62aed6bc53bc4338c9d95539179ca8df6b32f800b5d
+evidence: target/conversion-tail-fixes-20261025/navigation/navigation-paired-seed/result.json sha256=64a9a800e1052d8dd0b0697b37b8b80effebfd5e020ac361c713f1794e641fb6
+evidence: target/conversion-tail-fixes-20261025/navigation/navigation-paired-new/result.json sha256=d44b5da7205ae2433d3b78197254b06875b9be913d2df2cc875833f06742126d
+evidence: target/conversion-tail-fixes-20261025/navigation/navigation-checkpoint-bench-final/stdout.log sha256=0da4d3a1df5d0aa91adc42b0226d0b205438caa2e48c5df576032e8ef233690a
+** S1.3 Private host end-to-end conversion accepts long replies and far selections
+evidence: target/conversion-tail-fixes-20261025/prepared-navigation/result.json sha256=92f471c5be6d67f9fee01b78c3013d9445cd173e8f3061e94f3d6da2f62699d5
+evidence: target/conversion-tail-fixes-20261025/integrated-framing-host/result.json sha256=806635cfa9991e15376c3584b7e504bc087180242a399833221fd5e80efb6bf4
+
+* S2 Dictionary concurrency and deployment
+** S2.1 Slow dictionary concurrency regression and source union checks pass
+evidence: target/conversion-tail-fixes-20261025/integrated-dictionary-host/result.json sha256=811332f505d3e80954a35af60ba4424d50fc9fbeb96954aaec70f7ed02cacc4f
+evidence: target/conversion-tail-fixes-20261025/integrated-client-controls.log sha256=cf3885ea1ae3b482fc915c6260a497b6d556b07d6c0ecd6d2fa266cafb3a420a
+** S2.2 Integrated native and engine regressions pass without deleting existing tests
+evidence: target/conversion-tail-fixes-20261025/integrated-validation.json sha256=61cd26985b2d59c1d89b4d721fac3df400c0e14c8cd62cdf1ceedd44c6411d0a
+evidence: target/conversion-tail-fixes-20261025/ctest.log sha256=82e3b2ed014af9a61004b497bcbcffc4083149e1decd8ab3898e7696d893747f
+evidence: target/conversion-tail-fixes-20261025/final-contract-replay.log sha256=de4f74af8c1152ec02ae3b96922ab36ddaa0f2c23792891885f982de4d266f85
+** S2.3 Installed component hashes and private TSF end-to-end checks pass
+evidence: target/conversion-tail-fixes-20261025/deployment-validation.json sha256=0552e9910a24d3f8e1482ae4069bcfa736aefd277d08d5061bc8c653961b473f
+evidence: target/conversion-tail-fixes-20261025/installed-tsf.log sha256=9a1ff9a7e3a5bd75c024552786efec2392c7a2a2c1839d0c84bfa343e5ecd05e
+cmd: python -c "import json,hashlib; from pathlib import Path; r=json.loads(Path('target/conversion-tail-fixes-20261025/deployment-validation.json').read_text()); assert r['passed'] and r['installed_tsf']['passed'] and r['snapshot_files_verified']==635; assert all(hashlib.sha256(Path(c['path']).read_bytes()).hexdigest()==c['sha256'] for c in r['installed_components'])"

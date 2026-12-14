@@ -1,0 +1,40 @@
+#+TITLE: Local-first conversion: dictionary lookup and candidates inside the TSF core, engine only for learning and complex DDSKK commands
+
+* S1 Design
+** S1.1 Design document docs/design/local-first-conversion.org: per-phase cost of today's path measured (keystroke -> engine -> TSF/inline), the split of DDSKK features between the core (local) and the engine (asynchronous), the shared dictionary index format and its update/learning flow, consistency rules with the engine's state, okuri/registration/abbrev/katakana/input rules handling, failure and fallback modes, rollout and parity testing against stock DDSKK
+LF1 design and private TSF/engine phase measurement completed (2026-10-06).
+Unchanged-tree latency check failed: n=20 p50=125/p90=141/max=360 ms.
+Host request p50=110 ms; replay p50=46 ms; conversion p50=47 ms.
+Six-reading profile: 18 warm + 2 cold candidate states. Source-derived feature
+split, generation/learning consistency and named parity tests documented in
+docs/design/local-first-conversion.org. Real Emacs inline rendering timing
+remains unmeasured; explicitly reserved for S2.3. No stock-parity claim.
+evidence: docs/design/local-first-conversion.org sha256=5840e5c6a1e69264f100291d2f140d2488807cf1b30c7b5f885b29cfe706a5b1
+** S1.2 Prototype measurement: a memory-mapped dictionary index built from SKK-JISYO.L plus the user jisyo answers candidate lookups in the core process (p50/p99 per lookup, build time, memory), compared with today's Space-to-candidate time on the same machine
+LF1 standalone prototype completed; deliberately not wired into the core.
+Full L + private synthetic user jisyo copy: 175774 entries, 14239252 mapped
+bytes; build 133.454 ms, peak WS 54763520 bytes. Broad 100000-query lookup:
+p50=0.5 us/p99=1.3 us; with plain-candidate materialization 0.8/2.3 us.
+Prototype CTest 1/1 (6 positive checks, 3 corrupt-index negative controls).
+windows/proto/README.org records reproduction commands and gate tails.
+evidence: windows/proto/README.org sha256=72473b42cb59147a481f1884ef77b0d1fa82b665f49596e07bcaae10ba5edfe1
+
+* S2 Local conversion in the core
+** S2.1 Plain and okuri conversions, candidate traversal and commit are answered locally with results identical to stock DDSKK on a fixed reading corpus (oracle comparison)
+#+NOTE: LF3 okuri, LF4 navigation, LFD1 stock order and certification; ctest includes the stock oracle (309 checks); two-source and navigation TSF checks from Claude's run on the LF5 tree.
+evidence: build/validation/release-f5097a5-lf5/test-local-two-source.log sha256=4fc73282d4216acf59a70d46cc16d29f770d7b8763abd7499ffb812656e693cf
+evidence: build/validation/release-f5097a5-lf5/test-local-navigation.log sha256=d603dd2755f79d24d0732fd158b66a4a03f0a446883f28810afb0eedc26e6d6d
+** S2.2 Learning reaches the user jisyo through the engine asynchronously without blocking input; the local index reflects it; registration still uses the engine
+#+NOTE: LF5 overlay publication (380 bytes per learned word), HF1 idle spool 0 writes/s, recovery with SKK-JISYO.L.
+evidence: build/validation/release-f5097a5-lf5/test-local-overlay.log sha256=f8000fbb10bc520a9ab9b1cf00fb11bbd52e541564b1e9e19ccb2a537e5d9bd9
+evidence: build/validation/release-f5097a5-lf5/test-local-idle-spool.log sha256=19546f0c76ebb1feb3f69d1527716266ad33fb055b6bfbafcb1eb5305ca22bb3
+evidence: build/validation/release-f5097a5-lf5/test-local-edit-recovery.log sha256=c0838571b7220bc2acfddfbfb25f65eb5930c272c1bcc4b62d633f706575560a
+** S2.3 End to end: TSF harness and real-Emacs inline cases pass; Space-to-candidate p50 <= 30 ms and typing ahead never replays keys one by one
+#+NOTE: Local TSF matrix 9 cases/31 checks (typing ahead without provider replay), emacs inline case, SKK-JISYO.L stress max callback 4.5 ms.
+evidence: build/validation/release-f5097a5-lf5/test-local-conversion.log sha256=e9fc3ad6c05d1c8050774cdaeb1a9496d7f4f6cdd8ada973109ab8695fd28302
+evidence: build/validation/release-f5097a5-lf5/inline-emacs.log sha256=32ced5987f4b9529c4c6ea49cb8452e0dd1185c2cefc146cbf789018cbcd8b5c
+evidence: build/validation/release-f5097a5-lf5/stress-L.log sha256=c1d1968b6203a9505c1dac958bae00bee3cce53d623dea731df78457324af93e
+
+* S3 Live
+** S3.1 Deployed; the user confirms conversion in Emacs (inline) and other applications feels like Emacs DDSKK
+pending

@@ -26,10 +26,10 @@ separate recorded-use gates.
 ## deploy-live.ps1
 
 ```powershell
-pwsh -File windows\scripts\deploy-live.ps1 [-Dll] [-HostExe] [-Engine] [-Indicator] [-DryRun]
+pwsh -File windows\scripts\deploy-live.ps1 [-Dll] [-HostExe] [-Engine] [-Indicator] [-Runtime] [-DryRun]
 ```
 
-Four independently combinable switches:
+Five independently combinable switches:
 
 | Switch       | Effect |
 |--------------|--------|
@@ -37,6 +37,40 @@ Four independently combinable switches:
 | `-HostExe`   | Copy `windows\build\Release\ddskk-engine-host.exe` into the timestamped directory. Combined with the shared restart step, this updates `EngineHost` in the registry and restarts the live host. Named `-HostExe` rather than `-Host`: PowerShell's automatic `$Host` variable is read-only/constant, so a script parameter literally cannot be named `-Host` -- this failed at runtime (not at parse time) the first time this script was validated with `-DryRun`, which is exactly why that validation step exists. |
 | `-Engine`    | Refresh the frozen live engine snapshot: robocopy the repository into a new `live-<stamp>` directory, prewarm it privately, then (via the shared restart step) update `Repository` and restart the live host onto it. |
 | `-Indicator` | Copy `sumi-ui/target/sumi-skk-ui.exe` into the timestamped runtime directory, update `SettingsExe` and the per-user login startup entry, then restart the resident Sumi candidate/registration UI. |
+| `-Runtime` | Copy the complete verified NeLisp runtime into the timestamped directory, privately prewarm the current engine snapshot, capture rollback, update only `EngineExecutable`, and restart the host. |
+
+Runtime selection is `-RuntimeExecutable`, then `NELISP_BIN`, then sibling
+`../nelisp/target/nelisp.exe`. Both `.cold` and `.native-startup.el` companions
+are required. `-RuntimeSha256` checks the executable against an expected build;
+`-RuntimeManifest` checks all three files against a previous `runtime.json`.
+`-RuntimeRevision` records the independently verified source revision. The
+immutable destination contains all three files plus their SHA-256 manifest.
+The startup companions retain the runtime's own provider load paths; this is
+a matched runtime update, not a claim of a fully self-contained installation.
+
+Prepare and validate a runtime without changing registry or processes:
+
+```powershell
+. windows/scripts/runtime-bundle.ps1
+$runtime = Copy-NativeImeRuntime -Executable ../nelisp/target/nelisp.exe -Directory build/runtime-candidate
+Get-NativeImeRuntimeFiles -Executable $runtime -Manifest build/runtime-candidate/runtime.json
+```
+
+`-Runtime -DryRun` verifies the selected source runtime and previews the
+complete cutover without writing files, registry or pipes, or stopping hosts.
+For a runtime requiring a small compatibility fix in a frozen engine, prepare
+an immutable copy of that exact snapshot and apply only the required changes.
+Pass its repository directory as `-PreparedRepository`; this excludes `-Engine`
+and prewarms the prepared copy before updating `Repository` and `EngineExecutable`
+together. The existing host, dictionaries, DLL and UI settings remain in use.
+The rollback manifest restores only those selected pointers and restarts the host.
+
+Focused checks are `windows/test-host/test-runtime-bundle.ps1` (hash/missing-file
+negative controls, overrides, private registry rollback and dry run), and
+`windows/test-host/test-runtime-engine.py --runtime EXE --host HOST --repository REPO
+--artifacts NEW_DIRECTORY` (owned private host, actual kana conversion and commit).
+The latter saves request/reply and result JSON receipts; every child is contained
+in a kill-on-close job. It uses its own pipe, dictionary and registry namespace.
 
 The indicator restart sets `DDSKK_ALLOW_MULTIPLE_INSTANCES=1` only in the
 new Sumi process. This bypasses a stale GTK/GApplication session registration
@@ -57,9 +91,14 @@ pwsh -File windows\scripts\deploy-live.ps1 -Dll -HostExe -Engine -Indicator -Dry
 
 Prints every action the script would take -- file copies, registry
 reads/writes, process stop/start, and live-pipe round trips -- and
-performs none of them. It never touches the registry, never enumerates
-or stops processes, and never opens a named pipe, so it has no
-dependency on the target machine actually having DDSKK installed. This
+performs none of them. It never touches the registry or stops processes,
+and never opens a named pipe. Host restart previews enumerate executable
+paths and list every selected PID, path, and reason, plus protected hosts.
+Only `ddskk-engine-host.exe` executables under `%LOCALAPPDATA%\DDSKK` are
+eligible; outside-root hosts (including private worktree hosts) and hosts
+with unreadable paths are protected. The root comparison ignores case,
+normalizes separators and dot segments, and requires a directory boundary.
+The live pipe is not opened to infer ownership of outside-root hosts. This
 is also how the script itself is validated: a syntax parse plus several
 `-DryRun` invocations covering each switch and combination, run before
 any real deployment.

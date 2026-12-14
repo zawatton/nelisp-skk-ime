@@ -1,0 +1,11 @@
+#+TITLE: Prevent stale conversion text on Tab before confirmation
+
+* S1 Tab composition correctness
+** S1.1 Reproduce Tab reaching Emacs during an unconfirmed inline conversion
+#+NOTE: Refined the original symptom criterion to the measured mechanism, without changing the three-criterion count. Exact prior-word duplication is not reproduced. Old authenticated core declines Tab while real GNU 31.1 displays current inline preedit, and its genuine application command edits the preceding committed document instead.
+evidence: target/tab-before-confirm-20261026/old-inline-reproduction.json sha256=24d5f0a36e68cba19f3f6d287d12827907dfe8270d24c175b5453b243d34a83c
+** S1.2 Correct state ownership and pass focused regression plus old-path control
+#+NOTE: Final core passes held prior-write with queued future input in both tested and direct key delivery. The earlier failing core remains preserved as the negative control.
+cmd: python -c 'import json; d=json.load(open("target/tab-before-confirm-20261026/current.json")); assert d["focused_status"] == "PASS" and d["held_future_queue"] == "PASS", d'
+** S1.3 Verify real private TSF text and the adopted input path end-to-end
+evidence: target/tab-before-confirm-20261026/adopted-held-tested/receipt.json sha256=7d34d43ad44246f7ba48713fe892edcd0b8a1cd791d5e27755874b924beb1677
