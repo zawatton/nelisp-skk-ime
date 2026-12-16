@@ -1605,7 +1605,35 @@ receive."
 Installed into `skk-search-prog-list'; DDSKK binds `skk-henkan-key' to the
 midasi before evaluating each element of that list."
   (let ((reply (ddskk-engine--server-request skk-henkan-key)))
-    (and reply (ddskk-engine--parse-server-reply reply))))
+    (and reply (ddskk-engine--drop-shadowed-candidates
+                (ddskk-engine--parse-server-reply reply)))))
+
+(defun ddskk-engine--candidate-word (candidate)
+  "Return CANDIDATE without its `;annotation' suffix."
+  (let ((index 0) (count (length candidate)))
+    (while (and (< index count) (/= (aref candidate index) ?\;))
+      (setq index (1+ index)))
+    (substring candidate 0 index)))
+
+(defun ddskk-engine--drop-shadowed-candidates (candidates)
+  "Remove CANDIDATES whose word is already offered, ignoring annotations.
+The personal dictionary stores a learned word without the shared
+dictionary's annotation, so `skk-nunion' (which compares with `equal')
+kept both \"委託\" and \"委託;任せる\".  The second SPC of a word's first
+conversion then showed the same word again, as if it had not advanced.
+Words already in `skk-henkan-list' and repeats inside CANDIDATES keep
+only their first occurrence."
+  (let ((seen (mapcar #'ddskk-engine--candidate-word
+                      (cl-remove-if-not #'stringp
+                                        (and (boundp 'skk-henkan-list)
+                                             skk-henkan-list))))
+        result)
+    (dolist (candidate candidates)
+      (let ((word (ddskk-engine--candidate-word candidate)))
+        (unless (member word seen)
+          (push word seen)
+          (push candidate result))))
+    (nreverse result)))
 
 ;; DDSKK's stock `skk-search-prog-list' references file/CDB/server search
 ;; functions that cannot run on this runtime (no buffer search primitive).
