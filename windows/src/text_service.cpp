@@ -573,9 +573,11 @@ LRESULT CALLBACK TextService::ProviderWindowProc(HWND window, UINT message,
     return 0;
   }
   if (message == WM_TIMER && wparam == 1 && service != nullptr) {
-    if (service->local_enabled_ && service->provider_pending_.load() &&
-        service->provider_deadline_ && GetTickCount64() >= service->provider_deadline_) {
-      if (service->provider_conversion_active_) service->RetainProviderConversion();
+    if (!service->provider_pending_.load()) {
+      KillTimer(window, 1);
+    } else if (service->provider_deadline_ && GetTickCount64() >= service->provider_deadline_) {
+      if (service->engine_id_ == "quail") service->RecoverFailedQuailRequest();
+      else if (service->provider_conversion_active_) service->RetainProviderConversion();
       else service->ResolveLocalFallback();
     }
     return 0;
@@ -671,10 +673,7 @@ bool TextService::BeginProviderConversion(const std::u32string& keys, bool regis
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
   provider_pending_.store(true, std::memory_order_release);
-  if (local_enabled_) {
-    provider_deadline_ = GetTickCount64() + kModeReplayTimeoutMs * (skip + 2);
-    SetTimer(provider_window_, 1, 50, nullptr);
-  }
+  ArmProviderDeadline(kModeReplayTimeoutMs * (skip + 2));
   const HWND destination = provider_window_;
   const bool retry_okuri = okuri_handoff_active_ && okuri_handoff_retry_;
   const auto dictionary_reading = realtime_frontend_.preview_reading();
@@ -822,10 +821,7 @@ bool TextService::BeginProviderControl(ddskk::EngineControl control,
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
   provider_pending_.store(true, std::memory_order_release);
-  if (local_enabled_) {
-    provider_deadline_ = GetTickCount64() + (registration_mode_ ? 10000 : 5000);
-    SetTimer(provider_window_, 1, 50, nullptr);
-  }
+  ArmProviderDeadline(registration_mode_ ? 10000 : 5000);
   const auto key_sequence = key_sequence_;
   TracePhase(L"engine-lookup-request", key_sequence, L"engine");
   const HWND destination = provider_window_;
@@ -1046,25 +1042,29 @@ bool TextService::BeginProviderKey(char32_t key, bool may_convert) {
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
   provider_pending_.store(true, std::memory_order_release);
-  if (local_enabled_) {
-    provider_deadline_ = GetTickCount64() + (registration_mode_ ? 10000 : 5000);
-    SetTimer(provider_window_, 1, 50, nullptr);
-  }
+  ArmProviderDeadline(registration_mode_ ? 10000 : 5000);
   const auto key_sequence = key_sequence_;
   TracePhase(L"engine-lookup-request", key_sequence, L"engine");
   const HWND destination = provider_window_;
   const bool registration = registration_mode_;
+  // DDSKK uses the raw Quail transport; q over an active reading can exceed
+  // the ordinary key budget. Keep its original response and following keys.
+  const bool quail_reading_q =
+      engine_id_ == "quail" && key == U'q' && provider_composition_active_;
+  const DWORD key_timeout_ms = registration || quail_reading_q ? kModeReplayTimeoutMs
+      : may_convert ? kConversionTimeoutMs : kInteractiveTimeoutMs;
   AddRef();
   try {
-    std::thread([this, key, may_convert, sequence, key_sequence, destination, registration] {
+    std::thread([this, key, key_timeout_ms, sequence, key_sequence, destination, registration] {
       TracePhase(L"engine-lookup-start", key_sequence, L"engine");
       DelayTestProvider();
       DelayRegistrationProvider(registration);
       std::optional<ddskk::EngineState> state;
       {
         std::lock_guard<std::mutex> lock(provider_engine_mutex_);
-        if (ApplyProviderSettings()) state = engine_.SendKey(key, registration ? kModeReplayTimeoutMs : may_convert ? kConversionTimeoutMs
-                                               : kInteractiveTimeoutMs);
+        if (sequence == provider_sequence_.load(std::memory_order_acquire) &&
+            ApplyProviderSettings() && sequence == provider_sequence_.load(std::memory_order_acquire))
+          state = engine_.SendKey(key, key_timeout_ms);
       }
       TracePhase(L"engine-lookup-end", key_sequence, L"engine", state ? S_OK : E_FAIL);
       auto* result = new (std::nothrow) ProviderResult{
@@ -1114,10 +1114,7 @@ bool TextService::BeginProviderKeys(const std::u32string& keys, bool sync) {
   const uint64_t sequence =
       provider_sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
   provider_pending_.store(true, std::memory_order_release);
-  if (local_enabled_) {
-    provider_deadline_ = GetTickCount64() + 5000;
-    SetTimer(provider_window_, 1, 50, nullptr);
-  }
+  ArmProviderDeadline(5000);
   const auto key_sequence = key_sequence_;
   TracePhase(L"engine-lookup-request", key_sequence, L"engine");
   const HWND destination = provider_window_;
@@ -1159,6 +1156,27 @@ bool TextService::BeginProviderKeys(const std::u32string& keys, bool sync) {
     return false;
   }
   return true;
+}
+
+void TextService::ArmProviderDeadline(ULONGLONG local_timeout) {
+  if (!local_enabled_ && engine_id_ != "quail") return;
+  // The I/O timeout cannot release a request whose result never reaches
+  // the TSF thread. Allow for Quail's longer mode-key budget.
+  provider_deadline_ = GetTickCount64() + (local_enabled_ ? local_timeout : 2 * kModeReplayTimeoutMs);
+  SetTimer(provider_window_, 1, 50, nullptr);
+}
+
+void TextService::RecoverFailedQuailRequest() {
+  // The provider may have applied the key before its reply failed.
+  // Discard the unconfirmed episode and let the application receive keys
+  // until the next explicit kana request starts a fresh session.
+  DebugLog(L"Quail provider abandoned pending=%d queued=%zu",
+           provider_pending_.load() ? 1 : 0, deferred_provider_keys_.size());
+  ForceCancelComposition(active_context_, false);
+  mode_before_close_kana_ = false;
+  engine_mode_before_close_ = L"latin";
+  if (requested_inline_mode_.epoch && provider_window_)
+    PostMessageW(provider_window_, kInlineMessage, 0, 0);
 }
 
 void TextService::ResolveLocalFallback() {
@@ -1313,6 +1331,10 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
     return;
   }
   if (!result->state) {
+    if (engine_id_ == "quail") {
+      RecoverFailedQuailRequest();
+      return;
+    }
     queued_candidate_index_ = -1; queued_candidate_terminal_.reset();
     engine_roundtrip_failed_ = true;
     CloseCandidateUi();
@@ -1478,6 +1500,9 @@ void TextService::ApplyProviderResult(ProviderResult* result) {
     return;
   } else if (local_enabled_) {
     ResolveLocalFallback();
+    return;
+  } else if (engine_id_ == "quail") {
+    RecoverFailedQuailRequest();
     return;
   }
   if (result->state->mode == L"candidate" && provider_conversion_started_ &&
@@ -1663,6 +1688,17 @@ void TextService::ConfirmationFinished(ITfContext* context, uint64_t generation,
   confirmation_anchor_ = end;
   if (end) end->AddRef();
   // The continuation is posted when TSF releases the commit session.
+}
+
+void TextService::StateSessionExecuted() {
+  --pending_state_edits_;
+  ScheduleConfirmationReplay();
+  if (pending_state_edits_ || provider_pending_.load()) return;
+  StartQueuedCandidateAction();
+  // FinishStateEdit runs while the session still counts as pending. Recheck
+  // a deferred mode request after TSF releases the final edit session.
+  if (requested_inline_mode_.epoch && provider_window_)
+    PostMessageW(provider_window_, kInlineMessage, 0, 0);
 }
 
 void TextService::RetryConfirmation() {
@@ -2107,6 +2143,10 @@ void TextService::ApplyKeyboardOpenChange() {
     local_conversion_.Reset();
     local_okuri_snapshot_ = {};
   realtime_frontend_.Reset();
+  } else if (!open && engine_id_ == "quail") {
+    if (provider_pending_.load() || pending_state_edits_ || engine_pending_ ||
+        registration_mode_ || composition_ || !deferred_provider_keys_.empty())
+      ForceCancelComposition(active_context_);
   } else if (!open &&
       (engine_pending_ || registration_mode_ || composition_ != nullptr)) {
     const auto state = engine_.Reset(kInteractiveTimeoutMs);
@@ -3338,6 +3378,12 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
     // switch leaves the old TSF context with a live composition/UI element;
     // Edge/Terminal tab changes then strand navigation in that old editor.
     if (abandoned) SettleContextComposition(active_context_);
+    else if (active_context_ && engine_id_ == "quail" && provider_pending_.load()) {
+      // Quail can be awaiting its first reply before a composition exists.
+      // Fence that reply before it can target the newly selected editor.
+      CancelPendingProvider();
+      engine_.MarkNeedsResync();
+    }
     if (active_context_ != nullptr) active_context_->Release();
     active_context_ = context;
     active_context_->AddRef();
@@ -4030,6 +4076,10 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
       scheduled = BeginProviderControl(ddskk::EngineControl::kConvert);
     else if (const auto codepoint = event_codepoint())
       scheduled = BeginProviderKey(*codepoint, *codepoint == U' ');
+    if (!scheduled && composing && (ctrl_g || wparam == VK_ESCAPE)) {
+      RecoverFailedQuailRequest();
+      scheduled = true;
+    }
     *eaten = scheduled ? TRUE : FALSE;
     debug_exit(*eaten);
     return S_OK;
@@ -4551,13 +4601,15 @@ void TextService::ResetAbandonedComposition() {
   registration_mode_ = false;
   engine_pending_ = false;
   provider_composition_active_ = false;
+  provider_candidate_state_.reset();
   deferred_provider_keys_.clear();
   engine_roundtrip_failed_ = false;
   published_composing_ = 0;
   QueuePublishedState(nullptr);
 }
 
-void TextService::ForceCancelComposition(ITfContext* context) {
+void TextService::ForceCancelComposition(ITfContext* context, bool kana) {
+  ++edit_generation_;
   local_conversion_.Reset();
   ClearInlineEpisode();
   // Cancel outstanding I/O without acquiring the transaction mutex. RESET
@@ -4612,10 +4664,12 @@ void TextService::ForceCancelComposition(ITfContext* context) {
   registration_mode_ = false;
   engine_pending_ = false;
   provider_composition_active_ = false;
+  provider_candidate_state_.reset();
   deferred_provider_keys_.clear();
   engine_roundtrip_failed_ = false;
-  kana_mode_ = true;
-  last_engine_mode_ = L"hiragana";
+  kana_mode_ = kana;
+  last_engine_mode_ = kana ? L"hiragana" : L"latin";
+  if (!kana) realtime_frontend_.SetInputMode(last_engine_mode_);
   published_composing_ = 0;
   QueuePublishedState(nullptr);
 }
@@ -5209,12 +5263,25 @@ void TextService::ApplyRequestedInlineMode() {
   if (requested_inline_mode_.epoch != inline_channel_.Epoch()) {
     requested_inline_mode_ = {}; return;
   }
+  // The raw-key Quail transport also carries DDSKK, but its input mode lives
+  // in the provider; ignoring the request there left Emacs's Evil normal
+  // state typing kana after Esc.
+  const bool quail = engine_id_ == "quail";
   if (!thread_manager_ || !keyboard_open_ || !ddskk_engine_ ||
-      engine_id_ != "ddskk" || pending_state_edits_ || engine_pending_ || registration_mode_ || composition_ ||
-      realtime_frontend_.composing() || provider_pending_.load()) return;
+      (engine_id_ != "ddskk" && !quail) || pending_state_edits_ || engine_pending_ ||
+      registration_mode_ || composition_ || realtime_frontend_.composing() ||
+      provider_pending_.load() || (quail && provider_composition_active_)) return;
   const auto request = std::move(requested_inline_mode_);
   requested_inline_mode_ = {};
   const auto mode = request.mode == L"latin" ? L"latin" : L"hiragana";
+  if (quail && last_engine_mode_ != mode) {
+    // Same provider sequence as the application open mode: Ctrl+J reaches
+    // hiragana from any idle mode, and "l" then selects Latin.
+    std::lock_guard<std::mutex> lock(provider_engine_mutex_);
+    engine_.MarkNeedsResync();
+    engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
+    if (request.mode == L"latin") engine_.SendKey(U'l', 1000);
+  }
   realtime_frontend_.SetInputMode(mode);
   kana_mode_ = request.mode != L"latin";
   last_engine_mode_ = mode;

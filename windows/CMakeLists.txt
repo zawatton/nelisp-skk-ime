@@ -161,6 +161,15 @@ add_test(NAME ddskk-candidate-action-legacy-test COMMAND powershell -NoProfile -
 add_test(NAME ddskk-candidate-enrichment-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
     -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
     -Executable $<TARGET_FILE:ddskk-candidate-action-test> enrichment)
+add_test(NAME ddskk-quail-q-deadline-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> quail-q-deadline)
+add_test(NAME ddskk-quail-quit-recovery-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> quail-quit-recovery)
+add_test(NAME ddskk-quail-watchdog-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> quail-watchdog)
 
 set(NATIVEIME_REGISTRATION_SERVICE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/text_service.cpp" CACHE FILEPATH "Registration/navigation witness service source")
 set(NATIVEIME_REGISTRATION_SOURCES ${NATIVEIME_CORE_SOURCES})

@@ -103,10 +103,7 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   HRESULT RequestEdit(ITfContext* context, ITfEditSession* edit, HRESULT* result,
                       const wchar_t* path = L"engine", uint64_t sequence = 0);
   void StateSessionCreated() { ++pending_state_edits_; }
-  void StateSessionExecuted() {
-    --pending_state_edits_; ScheduleConfirmationReplay();
-    if (!pending_state_edits_ && !provider_pending_.load()) StartQueuedCandidateAction();
-  }
+  void StateSessionExecuted();
   void ScheduleConfirmationReplay();
   void ResumeConfirmedKeys();
   void ConfirmationFinished(ITfContext* context, uint64_t generation, HRESULT result, ITfRange* end);
@@ -211,6 +208,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
                        HRESULT result = S_OK);
   DWORD MetadataStateFlags() const;
   void SettleIdleProviderState();
+  void ArmProviderDeadline(ULONGLONG local_timeout);
+  void RecoverFailedQuailRequest();
   void ReleaseFailedConfirmation();
   bool CommitNativeKatakana(ITfContext* context, bool replay = false);
   mutable uint64_t quiescence_trace_ = UINT64_MAX;
@@ -237,7 +236,7 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   // Ctrl+G.  Removes the document composition locally and makes the next
   // engine transaction start with RESET, so a wedged conversion cannot
   // leave the application trapped in IME-owned input.
-  void ForceCancelComposition(ITfContext* context);
+  void ForceCancelComposition(ITfContext* context, bool kana = true);
   // Finalize the old document's visible preedit as plain text (stripping
   // the ▽/▼ UI marker) before accepting input in a newly focused context.
   void SettleContextComposition(ITfContext* context);

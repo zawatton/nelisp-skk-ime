@@ -23,15 +23,26 @@ reasserts a mode during typing: C-j remains free to switch latin to kana."
   :type '(choice (const nil) function))
 (defvar nelisp-ime-emacs--open-mode-context nil)
 (defvar nelisp-ime-emacs--pending-open-mode nil)
+(defvar nelisp-ime-emacs--mode-hint nil
+  "Latest accepted native display base (a string) or nil.
+Display-only information mirrored to native clients; never a mode command.")
+(defvar nelisp-ime-emacs--evil-context-bit nil
+  "Last observed Evil context bit (0 or 1), or nil before the first check.")
+(declare-function nelisp-ime-emacs--clear-mode-hint "nelisp-ime-emacs")
 
 (defun nelisp-ime-emacs--send-open-mode ()
   ;; Every authenticated connection gets the request: one Emacs process can
   ;; host several text service instances (one per TSF thread), and only the
   ;; instance that handles the next key knows it.
   (when nelisp-ime-emacs--pending-open-mode
-    (let ((line (format "MODE %s\n" nelisp-ime-emacs--pending-open-mode))
-          sent)
+    (let* ((target (symbol-name nelisp-ime-emacs--pending-open-mode))
+           (line (format "MODE %s\n" target))
+           sent)
       (dolist (client (nelisp-ime-emacs--inline-authenticated-clients))
+        ;; Barrier: until this peer acknowledges the request, a MODE-STATE it
+        ;; sends may predate the request and is ignored.  Set before the write;
+        ;; a failed write disconnects the peer, which discards the property.
+        (process-put client 'mode-waiting target)
         (when (nelisp-ime-emacs--inline-send client line) (setq sent t)))
       (when sent (setq nelisp-ime-emacs--pending-open-mode nil)))))
 
@@ -47,6 +58,10 @@ reasserts a mode during typing: C-j remains free to switch latin to kana."
           (unless (memq mode '(nil kana latin))
             (error "IME open mode must be nil, kana or latin: %S" mode))
           (when (or force (not (equal context nelisp-ime-emacs--open-mode-context)))
+            ;; A new explicit request (forced opening, or an actual MODE to
+            ;; send) invalidates the accepted display hint.  A context change
+            ;; that requests no mode leaves the native display untouched.
+            (when (or force mode) (nelisp-ime-emacs--clear-mode-hint))
             (setq nelisp-ime-emacs--open-mode-context context
                   nelisp-ime-emacs--pending-open-mode mode)
             (nelisp-ime-emacs--send-open-mode)))))))
@@ -203,6 +218,8 @@ This accessor performs no native reads or palette recomputation."
   (when (and nelisp-ime-emacs-mode (bound-and-true-p evil-local-mode)
              (bound-and-true-p evil-state)
              (eq (current-buffer) (window-buffer (selected-window))))
+     ;; Context before any MODE request this entry produces.
+     (nelisp-ime-emacs--check-evil-context)
      (let ((open (and (memq evil-state nelisp-ime-emacs-open-states)
                      (run-hook-with-args-until-failure
                       'nelisp-ime-emacs-before-open-hook))))
@@ -240,6 +257,7 @@ This accessor performs no native reads or palette recomputation."
   (setq nelisp-ime-emacs--reconcile-timer nil)
   (when nelisp-ime-emacs-mode
     (setq nelisp-ime-emacs--selection (nelisp-ime-emacs--selected-context))
+    (nelisp-ime-emacs--check-evil-context)
     ;; Minibuffer entry/exit retains its existing behavior.
     (unless (minibufferp (cdr nelisp-ime-emacs--selection))
       (when (and (fboundp 'w32-get-ime-open-status)
@@ -538,7 +556,10 @@ An opener already inserted at point may also be up to two seconds old."
     (setq nelisp-ime-emacs--inline-client nil)
     (setq nelisp-ime-emacs--inline-client
           (car (nelisp-ime-emacs--inline-authenticated-clients)))
-    (nelisp-ime-emacs--inline-clear)))
+    (nelisp-ime-emacs--inline-clear))
+  ;; With no authenticated peer left the hint has no display to describe.
+  (unless (nelisp-ime-emacs--inline-authenticated-clients)
+    (nelisp-ime-emacs--clear-mode-hint)))
 
 (defun nelisp-ime-emacs--inline-disconnect (client)
   "Close CLIENT silently, including when its disconnect sentinel is delayed."
@@ -551,6 +572,110 @@ An opener already inserted at point may also be up to two seconds old."
   (condition-case nil
       (progn (process-send-string client text) t)
     (error (nelisp-ime-emacs--inline-disconnect client) nil)))
+
+(defconst nelisp-ime-emacs--evil-context-states '(normal visual motion operator)
+  "Evil states in which the native IME must not intercept mode-switch keys.
+Operator state reads the motion of an operator such as `d', so without
+it the IME took the second key of `dd' as kana input.")
+
+(defun nelisp-ime-emacs--evil-context-p ()
+  "Return t when the selected window's buffer is in an Evil command state.
+Only the active Evil local state counts: normal, visual, motion or operator.  A buffer
+whose Evil mode is off is ordinary Emacs and never suppresses."
+  (with-current-buffer (window-buffer (selected-window))
+    (and (bound-and-true-p evil-local-mode)
+         (bound-and-true-p evil-state)
+         (memq evil-state nelisp-ime-emacs--evil-context-states)
+         t)))
+
+(defconst nelisp-ime-emacs--mode-bases
+  '("hiragana" "katakana" "jisx0201" "latin" "wide-latin" "abbrev")
+  "Display bases a native client may report with MODE-STATE.")
+
+(defvar nelisp-ime-emacs--diagnostic-count 0
+  "Number of context diagnostics emitted since the inline server started.")
+(defconst nelisp-ime-emacs--diagnostic-limit 5
+  "Maximum context diagnostics emitted per inline server lifetime.")
+
+(defun nelisp-ime-emacs--diagnose (where error-data)
+  "Report a contained error from WHERE with a bounded message and count."
+  (when (< nelisp-ime-emacs--diagnostic-count nelisp-ime-emacs--diagnostic-limit)
+    (setq nelisp-ime-emacs--diagnostic-count
+          (1+ nelisp-ime-emacs--diagnostic-count))
+    (condition-case nil
+        (message "nelisp-ime-emacs: %s failed: %s" where
+                 (truncate-string-to-width (error-message-string error-data) 120))
+      (error nil))))
+
+(defun nelisp-ime-emacs--clear-mode-hint ()
+  "Forget the accepted display hint so no peer is mirrored a stale base."
+  (setq nelisp-ime-emacs--mode-hint nil)
+  (dolist (client nelisp-ime-emacs--inline-connections)
+    (when (processp client) (process-put client 'mode-mirror nil))))
+
+(defun nelisp-ime-emacs--note-evil-context ()
+  "Return the selected Evil context bit; a change invalidates the hint.
+The first observation only records the bit."
+  (let ((bit (if (nelisp-ime-emacs--evil-context-p) 1 0)))
+    (when (and nelisp-ime-emacs--evil-context-bit
+               (not (eql bit nelisp-ime-emacs--evil-context-bit)))
+      (nelisp-ime-emacs--clear-mode-hint))
+    (setq nelisp-ime-emacs--evil-context-bit bit)))
+
+(defun nelisp-ime-emacs--inline-capable-p (client capability)
+  "Return non-nil when CLIENT announced CAPABILITY (a string) in its HELLO.
+Released DLLs announce nothing and drop the connection on an unknown line,
+so EVIL and MODE-MIRROR go only to clients that announced them."
+  (and (member capability (process-get client 'capabilities)) t))
+
+(defun nelisp-ime-emacs--send-mode-mirror ()
+  "Send the accepted display hint to each authenticated peer once.
+MODE-MIRROR is display-only: it never opens the IME, sets a mode or touches
+a pending MODE request.  A failing peer is dropped without affecting others."
+  (when nelisp-ime-emacs--mode-hint
+    (let ((line (format "MODE-MIRROR %s\n" nelisp-ime-emacs--mode-hint)))
+      (dolist (client (nelisp-ime-emacs--inline-authenticated-clients))
+        (unless (or (not (nelisp-ime-emacs--inline-capable-p client "mode-mirror"))
+                    (equal (process-get client 'mode-mirror)
+                           nelisp-ime-emacs--mode-hint))
+          (when (nelisp-ime-emacs--inline-send client line)
+            (process-put client 'mode-mirror nelisp-ime-emacs--mode-hint)))))))
+
+(defun nelisp-ime-emacs--receive-mode-state (base)
+  "Accept BASE from a native client and mirror it, unless an Evil command
+state is selected, where the advisory report is dropped."
+  (condition-case error-data
+      (when (and (zerop (nelisp-ime-emacs--note-evil-context))
+                 (member base nelisp-ime-emacs--mode-bases))
+        (setq nelisp-ime-emacs--mode-hint base)
+        (nelisp-ime-emacs--send-mode-mirror))
+    (error (nelisp-ime-emacs--diagnose "MODE-STATE" error-data))))
+
+(defun nelisp-ime-emacs--send-evil-context ()
+  "Send the selected Evil context bit to every live authenticated client.
+The line is context information, not a mode command: it never opens the IME,
+reasserts a mode or touches a pending MODE request.  Each connection receives
+only changes (and its first value), so ordinary typing sends nothing."
+  (let* ((bit (nelisp-ime-emacs--note-evil-context))
+         (line (format "EVIL %d\n" bit)))
+    (dolist (client (nelisp-ime-emacs--inline-authenticated-clients))
+      (unless (or (not (nelisp-ime-emacs--inline-capable-p client "evil"))
+                  (eql (process-get client 'evil-context) bit))
+        (when (nelisp-ime-emacs--inline-send client line)
+          (process-put client 'evil-context bit))))))
+
+(defun nelisp-ime-emacs--check-evil-context ()
+  "Publish a changed Evil context after a command; contain errors."
+  (condition-case error-data (nelisp-ime-emacs--send-evil-context)
+    (error (nelisp-ime-emacs--diagnose "check-evil-context" error-data))))
+
+(defun nelisp-ime-emacs--release-evil-context ()
+  "Tell every live authenticated client that no Evil context applies."
+  (dolist (client (nelisp-ime-emacs--inline-authenticated-clients))
+    (unless (or (not (nelisp-ime-emacs--inline-capable-p client "evil"))
+                (eql (process-get client 'evil-context) 0))
+      (when (nelisp-ime-emacs--inline-send client "EVIL 0\n")
+        (process-put client 'evil-context 0)))))
 
 (defun nelisp-ime-emacs--inline-refresh (&rest _)
   "Refresh pairing and the overlay without querying caret geometry.
@@ -596,7 +721,7 @@ Return non-nil on success and contain hook errors."
     (when (cl-some (lambda (char) (> char #x10ffff)) line)
       (error "Invalid UTF-8 in inline preedit"))
     (if (not (process-get client 'authenticated))
-        (if (and (string-match "\\`HELLO 1 \\([0-9a-f]\\{32\\}\\) \\([0-9]+\\)\\'" line)
+        (if (and (string-match "\\`HELLO 1 \\([0-9a-f]\\{32\\}\\) \\([0-9]+\\)\\(\\(?: \\(?:evil\\|mode-mirror\\)\\)*\\)\\'" line)
                  (equal (match-string 1 line) nelisp-ime-emacs--inline-token)
                  (= (string-to-number (match-string 2 line)) (nelisp-ime-emacs--inline-pid)))
             (progn
@@ -606,18 +731,46 @@ Return non-nil on success and contain hook errors."
               ;; each other in a reconnect loop, and during every gap the IME
               ;; fell back to drawing its own composition over Emacs.
               (setq nelisp-ime-emacs--inline-client client)
+              ;; Optional words after the pid name protocol extensions the
+              ;; native client understands.  A client that names none only
+              ;; accepts MODE and CARET and closes the socket on anything else.
+              (process-put client 'capabilities
+                           (split-string (match-string 3 line) " " t))
               (process-put client 'authenticated t)
               (nelisp-ime-emacs--inline-clear)
               (nelisp-ime-emacs--inline-pair-clear)
+              (process-put client 'evil-context nil)
+              (process-put client 'mode-mirror nil)
+              (process-put client 'mode-waiting nil)
               (when (nelisp-ime-emacs--inline-send client "OK 1 pair\n")
+                ;; Context first, so a MODE request never meets a stale bit.
+                (nelisp-ime-emacs--send-evil-context)
                 (nelisp-ime-emacs--send-open-mode)
+                ;; Replay the accepted display only; it never reasserts a mode.
+                (nelisp-ime-emacs--send-mode-mirror)
                 (nelisp-ime-emacs--inline-update)))
           (error "Invalid inline preedit handshake"))
-      (unless (member line '("MODE-APPLIED latin" "MODE-APPLIED kana"))
+      (unless (or (member line '("MODE-APPLIED latin" "MODE-APPLIED kana"))
+                  (string-match-p "\\`MODE-STATE\\(?:[ \t\r]\\|\\'\\)" line))
         ;; The instance that draws is the one handling keys.
         (setq nelisp-ime-emacs--inline-client client))
       (cond
-       ((member line '("MODE-APPLIED latin" "MODE-APPLIED kana")) nil)
+       ((member line '("MODE-APPLIED latin" "MODE-APPLIED kana"))
+        ;; An acknowledgement only: it ends this peer's barrier when it names
+        ;; the awaited target, and is never mirrored or a drawing selection.
+        (when (equal (process-get client 'mode-waiting)
+                     (substring line (length "MODE-APPLIED ")))
+          (process-put client 'mode-waiting nil)))
+       ((string-match-p "\\`MODE-STATE\\(?:[ \t\r]\\|\\'\\)" line)
+        ;; MODE-STATE is advisory display information.  A malformed report is
+        ;; ignored: no disconnect, no drawing-client change, no state write.
+        ;; While this peer owes an acknowledgement of a newer MODE request the
+        ;; report may predate it, so it is ignored as well.
+        (when (and (not (process-get client 'mode-waiting))
+                   (string-match
+                    "\\`MODE-STATE \\(hiragana\\|katakana\\|jisx0201\\|latin\\|wide-latin\\|abbrev\\)\\'"
+                    line))
+          (nelisp-ime-emacs--receive-mode-state (match-string 1 line))))
        ((string-match-p "\\`PAIR\\(?:[ \t\r]\\|\\'\\)" line)
         ;; PAIR is advisory. A malformed request must not disconnect the
         ;; listener, advance the sequence, or erase a valid pending pair.
@@ -669,6 +822,9 @@ Return non-nil on success and contain hook errors."
   (process-put client 'sequence -1)
   (process-put client 'authenticated nil)
   (process-put client 'caret nil)
+  (process-put client 'evil-context nil)
+  (process-put client 'mode-mirror nil)
+  (process-put client 'mode-waiting nil)
   (push client nelisp-ime-emacs--inline-connections))
 
 (defun nelisp-ime-emacs--inline-write-discovery (directory)
@@ -686,6 +842,12 @@ Return non-nil on success and contain hook errors."
 
 (defun nelisp-ime-emacs--inline-stop ()
   "Close all inline connections and remove this instance's discovery."
+  ;; Release the suppression while the connections are still open.
+  (condition-case error-data (nelisp-ime-emacs--release-evil-context)
+    (error (nelisp-ime-emacs--diagnose "release-evil-context" error-data)))
+  (nelisp-ime-emacs--clear-mode-hint)
+  (setq nelisp-ime-emacs--evil-context-bit nil
+        nelisp-ime-emacs--diagnostic-count 0)
   (nelisp-ime-emacs--inline-pair-clear)
   (remove-hook 'after-change-functions #'nelisp-ime-emacs--inline-after-change)
   (remove-hook 'post-self-insert-hook #'nelisp-ime-emacs--inline-update)
@@ -727,7 +889,7 @@ Return non-nil on success and contain hook errors."
                 nelisp-ime-emacs--inline-server
                 (make-network-process
                  :name "nelisp-ime-inline" :server t :host "127.0.0.1" :family 'ipv4
-                 :service t :coding 'utf-8-unix :noquery t :no-delay t
+                 :service t :coding 'utf-8-unix :noquery t :nodelay t
                  :filter #'nelisp-ime-emacs--inline-filter
                  :sentinel #'nelisp-ime-emacs--inline-sentinel
                  :log #'nelisp-ime-emacs--inline-accept))
@@ -808,9 +970,11 @@ Return non-nil on success and contain hook errors."
                 (run-at-time nil nelisp-ime-emacs-poll-interval #'nelisp-ime-emacs--poll)))
         (nelisp-ime-emacs--check-settings)
         (nelisp-ime-emacs--inline-start)
+        (add-hook 'post-command-hook #'nelisp-ime-emacs--check-evil-context -50)
         (add-hook 'post-command-hook #'nelisp-ime-emacs--check-open-mode)
         (add-hook 'post-self-insert-hook #'nelisp-ime-emacs--coalesce-commit))
     (nelisp-ime-emacs--inline-stop)
+    (remove-hook 'post-command-hook #'nelisp-ime-emacs--check-evil-context)
     (remove-hook 'post-command-hook #'nelisp-ime-emacs--check-open-mode)
     (remove-hook 'post-self-insert-hook #'nelisp-ime-emacs--coalesce-commit)
     (setq nelisp-ime-emacs--open-mode-context nil nelisp-ime-emacs--pending-open-mode nil)

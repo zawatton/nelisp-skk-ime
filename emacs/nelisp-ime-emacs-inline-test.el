@@ -167,6 +167,28 @@ charge scheduling stalls or time spent in filters against that budget."
         (should-not (process-get client 'received))
         (should-not nelisp-ime-emacs--inline-client)))))
 
+(ert-deftest nelisp-ime-emacs-inline-context-lines-need-capability ()
+  "EVIL and MODE-MIRROR reach only a client whose HELLO announced them.
+A released DLL closes the socket on any line but MODE and CARET, so sending
+them to a plain HELLO client dropped inline preedit as soon as Evil changed."
+  (nelisp-ime-emacs-inline-test--with-server
+    (let ((plain (nelisp-ime-emacs-inline-test--client))
+          (capable (nelisp-ime-emacs-inline-test--client)))
+      (push plain test-clients) (push capable test-clients)
+      (nelisp-ime-emacs-inline-test--hello plain)
+      (process-send-string capable (format "HELLO 1 %s %d evil mode-mirror\n"
+                                           nelisp-ime-emacs--inline-token
+                                           (nelisp-ime-emacs--inline-pid)))
+      (nelisp-ime-emacs-inline-test--wait
+       (lambda () (string-match-p "EVIL [01]\n" (or (process-get capable 'received) ""))))
+      (let ((nelisp-ime-emacs--mode-hint "hiragana"))
+        (nelisp-ime-emacs--send-mode-mirror))
+      (nelisp-ime-emacs-inline-test--wait
+       (lambda () (string-match-p "MODE-MIRROR hiragana\n"
+                                  (or (process-get capable 'received) ""))))
+      (should (process-live-p plain))
+      (should-not (string-match-p "EVIL\\|MODE-MIRROR" (process-get plain 'received))))))
+
 (ert-deftest nelisp-ime-emacs-inline-s21-customization-lifecycle ()
   (nelisp-ime-emacs-inline-test--with-server
     (let ((setter (get 'nelisp-ime-emacs-inline-preedit 'custom-set))

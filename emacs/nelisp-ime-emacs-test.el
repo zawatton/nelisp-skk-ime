@@ -686,6 +686,7 @@
         (nelisp-ime-emacs--inline-client 'client) sent)
     (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
               ((symbol-function 'process-get) (lambda (&rest _) t))
+              ((symbol-function 'process-put) #'ignore)
               ((symbol-function 'nelisp-ime-emacs--inline-send)
                (lambda (_client text) (push text sent) t)))
       (nelisp-ime-emacs--request-open-mode t)
@@ -732,3 +733,19 @@
         (nelisp-ime-emacs--state-entry))
       (should (equal calls '(nil t)))
       (should-not nelisp-ime-emacs--pending-open-mode)))))
+
+(ert-deftest nelisp-ime-emacs-operator-state-is-command-context ()
+  "Operator-pending state is a command context, so `dd' reaches Evil."
+  (with-temp-buffer
+    (let ((window (selected-window)) (old (window-buffer (selected-window))))
+      (unwind-protect
+          (progn
+            (set-window-buffer window (current-buffer))
+            (setq-local evil-local-mode t)
+            (dolist (state '(normal visual motion operator))
+              (setq-local evil-state state)
+              (should (nelisp-ime-emacs--evil-context-p)))
+            (dolist (state '(insert replace emacs))
+              (setq-local evil-state state)
+              (should-not (nelisp-ime-emacs--evil-context-p))))
+        (set-window-buffer window old)))))
