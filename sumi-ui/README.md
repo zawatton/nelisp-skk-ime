@@ -221,8 +221,8 @@ injects keyboard input, operates another application or captures the desktop.
   -OutputDirectory target/candidate-poll
 ```
 
-The 44 bounded samples cover first show, warm index changes, equal/different
-length text, selecting the longest row, overflow, empty/cancel/hide/reopen,
+The 45 bounded samples cover first show, warm index changes, equal/different
+length text, selecting the longest row, overflow, emoji, empty/cancel/hide/reopen,
 registration and nested conversion, exact duplicates and a nine-update
 burst. The burst notification must produce one idle/read/apply. A repeated
 GApplication activation must reuse the same candidate window and row pool.
@@ -240,7 +240,9 @@ presentation or literal pixels visible in a foreground editor. No DwmFlush
 or input-blocking synchronization is added to the resident path. The
 independent hidden layout oracle verifies effective text/order, selection
 CSS, margins, alignment, resolved font descriptions and GTK natural sizes;
-it does not verify physical font rasterization.
+it does not verify physical font rasterization. Every visible row must also
+resolve without unknown glyphs, so a character with no font, such as an emoji
+that Pango's fallback misses, fails the probe.
 
 For paired measurements, preserve an instrumented original reconstruction
 source and compile both variants with `verify/build-candidate-variants.py`.

@@ -1622,6 +1622,24 @@ static void build_pill(App *app) {
                                GTK_WINDOW(app->window));
   app->candidate_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(app->candidate_box, "card");
+#ifdef G_OS_WIN32
+  /* Pango's per-character font fallback does not reach Segoe UI Emoji on
+   * Windows, so emoji candidates such as U+1F3F7 were drawn as hex boxes.
+   * Name the emoji font first: it covers emoji (in colour) plus digits,
+   * and every other character falls through to the Japanese UI font. */
+  {
+    GtkCssProvider *provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(
+        provider,
+        ".sumi-candidates label { font-family: \"Segoe UI Emoji\", "
+        "\"Yu Gothic UI\", \"Segoe UI\", sans-serif; }");
+    gtk_style_context_add_provider_for_display(
+        gtk_widget_get_display(app->candidate_window),
+        GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+    gtk_widget_add_css_class(app->candidate_box, "sumi-candidates");
+  }
+#endif
   gtk_window_set_child(GTK_WINDOW(app->candidate_window), app->candidate_box);
   g_signal_connect(app->candidate_window, "realize", G_CALLBACK(on_candidate_realize), NULL);
   /* Pay GTK/Win32 surface and bounded row creation at resident startup.

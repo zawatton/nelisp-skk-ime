@@ -58,6 +58,8 @@ static gboolean candidate_profile_semantics(App *app) {
   GtkWidget *oracle = gtk_window_new();
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(box, "card");
+  /* Same font rule as the real list; glyph coverage is checked below. */
+  gtk_widget_add_css_class(box, "sumi-candidates");
   gtk_window_set_child(GTK_WINDOW(oracle), box);
   if (app->registration_active) {
     const char *text = app->registration_text;
@@ -104,6 +106,8 @@ static gboolean candidate_profile_semantics(App *app) {
     ok &= pango_font_description_equal(
         pango_context_get_font_description(gtk_widget_get_pango_context(actual)),
         pango_context_get_font_description(gtk_widget_get_pango_context(expected)));
+    /* A character without a font is drawn as a box with its hex code. */
+    ok &= pango_layout_get_unknown_glyphs_count(gtk_label_get_layout(GTK_LABEL(actual))) == 0;
     actual = candidate_profile_next_visible(gtk_widget_get_next_sibling(actual));
   }
   ok &= actual == NULL;
@@ -282,6 +286,8 @@ static void candidate_profile_start(App *app) {
   candidate_profile_add(app, "different_length_content", "STATE candidate 0 - - - 0 0065e500672c,005f8c0088dc,006587005b5700611f005ea600306e0095770030440050190088dc -");
   candidate_profile_add(app, "longest_selected", "STATE candidate 0 - - - 2 0065e500672c,005f8c0088dc,006587005b5700611f005ea600306e0095770030440050190088dc -");
   candidate_profile_add(app, "nine_plus_cap", "STATE candidate 0 - - - 8 000061,000062,000063,000064,000065,000066,000067,000068,000069,00006a,00006b -");
+  /* U+1F3F7 U+FE0F, U+1F600 and U+1F4DD beside a Japanese word. */
+  candidate_profile_add(app, "emoji_content", "STATE candidate 0 - - - 0 01f3f700fe0f,01f600,01f4dd,0065e500672c -");
   candidate_profile_add(app, "empty_candidate_hide", "STATE candidate 0 - - - -1 - -");
   candidate_profile_add(app, "cancel_hide", "STATE hiragana 0 - - - -1 - -");
   g_snprintf(line, sizeof(line), "STATE candidate 0 - - - 1 %s -", list);

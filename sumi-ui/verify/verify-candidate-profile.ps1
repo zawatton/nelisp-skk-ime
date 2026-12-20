@@ -73,9 +73,9 @@ try {
   $summaryLine = @($lines | Where-Object { $_.StartsWith('CANDIDATE_SUMMARY ') })
   if ($summaryLine.Count -ne 1) { throw 'Missing candidate summary' }
   $summary = $summaryLine[0].Substring(18) | ConvertFrom-Json
-  if ($summary.pid -ne $ownedPid -or $samples.Count -ne 44 -or $summary.samples -ne 44) { throw 'Owned PID or fixture count mismatch' }
+  if ($summary.pid -ne $ownedPid -or $samples.Count -ne 45 -or $summary.samples -ne 45) { throw 'Owned PID or fixture count mismatch' }
   if ($summary.semantic_failures -ne 0 -or @($samples | Where-Object { !$_.semantic }).Count) { throw 'Candidate semantic/layout/font contract failed' }
-  foreach ($case in @('cold_first_show','warm_index','same_length_content','different_length_content','longest_selected','nine_plus_cap','candidate_after_hide','registration','registration_nested','candidate_after_registration','rapid_coalescing')) {
+  foreach ($case in @('cold_first_show','warm_index','same_length_content','different_length_content','longest_selected','nine_plus_cap','emoji_content','candidate_after_hide','registration','registration_nested','candidate_after_registration','rapid_coalescing')) {
     if (@($samples | Where-Object { $_.case -eq $case -and $_.after_paint -and $_.frame_us -ge $_.apply_us -and $_.apply_to_layout_us -ge 0 -and $_.layout_to_after_paint_us -ge 0 }).Count -eq 0) { throw "Missing actual GTK layout/after-paint sample: $case" }
   }
   $noop = @($samples | Where-Object case -eq 'exact_noop')[0]
