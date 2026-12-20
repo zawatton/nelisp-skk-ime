@@ -117,6 +117,32 @@ visible-window/compositor readiness rather than an instrumented GTK
 `after-paint` timestamp. Exact timings and gate tails are in
 `tools/ai/sumi-settings-nelisp-progress.org`.
 
+## Popup color themes (Display tab)
+
+`indicator/theme-settings.{c,h}` is a UI-only helper called from the authored
+`settings-window.el` (`build_tab_display`, `on_apply_clicked`). It includes the
+shared `windows/src/mode_theme.h` (build.el adds that include path) and never
+duplicates palettes or registry names. The display tab shows preset (DDSKK
+default / CorvusSKK), appearance (自動/ライト/ダーク), the edited variant, and
+text/background/border color buttons with previews for seven modes, plus a
+reset for the selected preset+variant. The five old color buttons remain
+initialized (hidden) so the generated Settings reader and the old `ModeColor*`
+DWORDs are unchanged; no struct layout changed. Registry values: `ModeTheme`,
+`ModeAppearance` and `ModeColor.<theme>.<light|dark>.<mode>.<component>`.
+Edits survive preset/variant switches, 適用 saves, 閉じる writes nothing and
+reset deletes only the affected override names. See
+`docs/design/sumi-indicator-settings.md` for defaults; CorvusSKK dark is this
+project's own theme, not an upstream standard.
+
+```powershell
+./sumi-ui/verify/verify-themes.ps1
+```
+
+It runs `--theme-self-test` (never-shown windows) and
+`--settings-theme-window-selftest` (the real settings window and Apply
+handler). Both require a private `Software\NativeIME-Tests\*` key, never
+change the OS light/dark preference and remove their registry key.
+
 The 入力規則 tab's editor button opens an embedded rules page. `sumi-skk-ui.exe
 --rules` selects the same page: it first requests the resident endpoint
 (`NativeIME.Sumi.ShowRules.v1`, scoped by the registry identity), then opens

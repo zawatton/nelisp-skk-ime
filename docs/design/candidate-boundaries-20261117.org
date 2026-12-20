@@ -1,0 +1,60 @@
+#+TITLE: Candidate dictionary and viewport boundaries
+
+* Dictionary completion
+
+DDSKK advances its search program list after a miss. An unresolved server
+cache lookup must therefore not be converted into a definitive miss while
+advancing past the last personal candidate. The host returns the reserved
+=DICTIONARY-REPLY PENDING DICTIONARY= before dispatching the inner command.
+EngineClient retries only that exact proof of non-dispatch, using the same
+envelope and the original transaction deadline. A transport failure, malformed
+reply or unrelated error cannot authorize replay. The explicit unsupported
+=ERR REQUEST= reply retains compatibility with older hosts.
+
+Candidate-advance controls carry the reading captured from the realtime
+frontend before the worker starts. Other controls and backends keep their
+existing two-argument behavior. This does not change the host's network
+timeouts or allow an unlimited wait. Near the shared deadline, unresolved
+preflight returns a logical pending error without resetting the session.
+
+* Viewport and native geometry
+
+The visible page follows the global selected index, with at most nine rows.
+Available monitor work height limits page capacity before measurement;
+measured rows can reduce it further. Registration remains a compact line.
+The row cache and repeated-state suppression remain in place.
+
+GTK sizes are logical; monitor work rectangles and HWND rectangles are device
+pixels. Measure the toplevel, including CSS, and do not cap its width below
+its minimum before measuring height. GTK negotiates window size; native
+placement follows after layout. Immediate SetWindowPos can feed an old fixed
+height into Win32 GDK's configured-size preference and prevent shrinking.
+The window-owned pending placement coalesces updates, balances frame-clock
+updates, checks current minimum/default size, and clamps the actual native
+rectangle after CSS settles. Hide and destruction cancel pending placement.
+The observer retains NOACTIVATE, TOOLWINDOW and TOPMOST without taking focus.
+
+The TSF candidate UI provider also accepts validated SetPageIndex maps,
+preserves them across selection-only changes, and rebuilds them when candidate
+content changes. This keeps provider paging consistent with the selected item.
+
+* Verification
+
+- Release-active candidate API assertions include a genuine unchanged-source
+  red baseline and the corrected provider.
+- Genuine DDSKK tests cover personal-to-file dictionary ordering, a server
+  lookup queued behind four supported 110ms responses, cancellation, eight
+  waiters plus overflow, generation changes and interpreter responsiveness.
+  No server timeout was increased to construct the regression.
+- The fixture records raw STATE3 replies and exact v1 states from its private
+  production mirror, accepting a seqlock snapshot only when its candidate
+  index/list match the corresponding EngineState.
+- The private =--candidate-paging-selftest= retains synthetic boundary cases.
+  =NATIVEIME_TEST_CANDIDATE_REPLAY= additionally requires exactly 24 bounded
+  genuine mirror lines and exercises normal/constrained work areas through
+  the production parser, real GTK widgets and actual HWND geometry.
+- Tests run on an owned private desktop, with an 8GiB job limit and complete
+  descendant cleanup. They do not synthesize input into a user's application.
+
+Release-specific results are recorded by
+=tools/ai/color-themes-20261117-progress.org= and =target/color-themes/=.

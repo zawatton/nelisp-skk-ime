@@ -1,0 +1,33 @@
+#+TITLE: Selectable mode popup color themes
+
+* Behavior
+
+- Default theme is DDSKK and appearance follows the Windows app light/dark preference.
+- DDSKK uses upstream foreground colors and the shared gray/light or dark-slate-gray background.
+- Corvus light uses upstream per-mode backgrounds, white text and a black border.
+- Corvus dark is a project-provided derivative, using DDSKK dark text on darkened Corvus hue backgrounds. Abbrev uses a lighter blue for contrast.
+- Halfwidth kana and fullwidth katakana are independent. Corvus Abbrev is an extension because upstream has no separate popup palette for it.
+- Theme and appearance can be selected in Display settings. Users can edit text, background and border for each mode and each theme/appearance, preview their edits and reset one variant.
+- Changes are staged until Apply. Closing without applying does not write settings. Existing engine, policy, keymap and legacy color values remain intact.
+
+* Storage and shared contract
+
+- ModeTheme: REG_SZ ddskk or corvus; ModeAppearance: REG_SZ auto, light or dark.
+- Override: DWORD COLORREF named ModeColor.<theme>.<light|dark>.<mode>.<text|background|border>.
+- Mode tokens: hiragana, katakana, jisx0201, latin, wide-latin, abbrev, closed.
+- Pure C/C++ mode_theme.h is shared by the native resolver and the GTK settings editor, avoiding duplicated preset tables.
+- Auto follows AppsUseLightTheme. Native setting/theme notifications repaint visible popup windows and invalidate the taskbar palette.
+- New theme slots take precedence over obsolete five-slot background settings; their stored values are retained.
+
+* Verification and deployment
+
+- Progress criteria: tools/ai/color-themes-20261117-progress.org, initially six defined criteria.
+- Verify exact RGB/COLORREF values, scope/type validation, independent slots, persistence, OS appearance resolution, actual GTK save/reopen/cancel/reset and native popup/taskbar results in isolated scopes.
+- Preserve the deployed six-mode/Evil feedback baseline. No live OS preference changes, foreground automation or process-name termination.
+- Produce a reviewed Release candidate and read-only preflight before requesting the repository-required per-release deployment approval and a fresh all-client idle assertion.
+
+* Upstream references
+
+- https://github.com/skk-dev/ddskk/blob/master/skk-vars.el
+- https://github.com/skk-dev/ddskk/blob/master/skk-show-mode.el
+- https://github.com/nathancorvussolis/corvusskk/blob/a7f1cf083ba7c9f0866e7dd4decb3e91c8f18794/imcrvtip/ConfigTip.cpp#L77-L90

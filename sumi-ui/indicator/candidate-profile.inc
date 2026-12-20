@@ -91,19 +91,27 @@ static gboolean candidate_profile_semantics(App *app) {
     gtk_box_append(GTK_BOX(box), row);
     g_free(before); g_free(line);
   }
-  for (guint i = 0; i < MIN(app->candidates->len, 9); ++i) {
-    char *line = g_strdup_printf(i == (guint)app->candidate_index ? "▶ %u. %s" : "   %u. %s",
-        i + 1, (char *)g_ptr_array_index(app->candidates, i));
+  /* The page containing the selection, at the capacity the renderer chose for
+   * this monitor (profile fixtures use a large work area, so normally 9). */
+  CandidateViewport view;
+  candidate_viewport_compute(&view, app->candidates->len, app->candidate_index,
+                             candidate_view_last.capacity);
+  for (guint i = 0; i < view.shown; ++i) {
+    const gboolean selected = (int)i == view.selected_row;
+    char *line = g_strdup_printf(selected ? "▶ %u. %s" : "   %u. %s",
+        i + 1, (char *)g_ptr_array_index(app->candidates, view.first + i));
     GtkWidget *row = gtk_label_new(line); g_free(line);
     gtk_label_set_xalign(GTK_LABEL(row), 0.0f);
     gtk_widget_set_margin_start(row, 10); gtk_widget_set_margin_end(row, 14);
     gtk_widget_set_margin_top(row, 3); gtk_widget_set_margin_bottom(row, 3);
-    if (i == (guint)app->candidate_index) gtk_widget_add_css_class(row, "heading");
+    if (selected) gtk_widget_add_css_class(row, "heading");
     candidate_row_marker_font(row);
     gtk_box_append(GTK_BOX(box), row);
   }
-  if (app->candidates->len > 9) {
-    GtkWidget *row = gtk_label_new("…");
+  if (view.pages > 1) {
+    char indicator[96];
+    candidate_viewport_indicator(&view, indicator, sizeof(indicator));
+    GtkWidget *row = gtk_label_new(indicator);
     gtk_label_set_xalign(GTK_LABEL(row), 0.0f); gtk_widget_set_margin_start(row, 10);
     gtk_box_append(GTK_BOX(box), row);
   }

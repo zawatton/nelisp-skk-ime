@@ -106,6 +106,46 @@ work, not rendered as dead controls.
 | SKK(英数)色                | `ModeColorLatin`     | DWORD | 1E5AA8   | ValueColorAC       |
 | Abbrev色                   | `ModeColorAbbrev`    | DWORD | —        | —                  |
 
+#### Popup color themes (Display tab)
+
+The five single-color rows above are no longer shown; their controls stay
+initialized so the existing `ModeColor*` DWORDs are read and written back
+unchanged. The Display tab instead offers: preset (DDSKK default /
+CorvusSKK), appearance (自動 follows the Windows app light/dark preference,
+ライト, ダーク), the variant being edited (ライト/ダーク), and for seven modes
+(ひらがな, カタカナ, 半角カナ, 英数, 全角英数, Abbrev, IME オフ) separate text,
+background and border color buttons with a live preview. A reset button
+returns only the selected preset's selected variant to defaults.
+
+| Value           | Type | Default      | Meaning |
+|-----------------|------|--------------|---------|
+| `ModeTheme`     | SZ   | `ddskk`      | `ddskk` or `corvus` |
+| `ModeAppearance`| SZ   | `auto`       | `auto`, `light` or `dark` |
+| `ModeColor.<theme>.<light\|dark>.<mode>.<text\|background\|border>` | DWORD COLORREF `0x00BBGGRR` | built-in palette | optional per-slot override |
+
+`<mode>` is `hiragana`, `katakana`, `jisx0201`, `latin`, `wide-latin`,
+`abbrev` or `closed`. Palettes and value names come from
+`windows/src/mode_theme.h` (single source; the UI never duplicates them).
+Switching preset or variant keeps unsaved edits; 適用 saves, 閉じる writes
+nothing. Reset clears the override flag of that variant's slots and 適用
+deletes only those value names. An invalid stored value (wrong type, above
+`0xFFFFFF`, unknown selector name) shows the default for that one slot or
+selector with a visible notice and is removed/repaired on the next 適用
+without touching other slots or unrelated settings.
+
+Defaults, for reference. DDSKK light background `#BEBEBE`, dark `#2F4F4F`;
+text light/dark: hiragana `#8B3E2F`/`#FFC0CB`, katakana `#228B22`/`#00FF00`,
+half-width kana `#8A2BE2`/`#D8BFD8`, Latin `#8B8B83`/`#BEBEBE`, wide Latin
+`#FFD700`, Abbrev `#4169E1`, closed `#8B8B83`/`#BEBEBE`; border
+`#808080`/`#BEBEBE`. CorvusSKK light matches upstream: white text, black
+border, backgrounds hiragana `#C00000`, katakana `#00C000`, half-width kana
+`#8000C0`, Latin `#0080C0`, wide Latin `#0000C0`, closed `#808080`, plus
+Abbrev `#4169E1` as an extension. CorvusSKK dark is **this project's own
+theme, derived from DDSKK dark; it is not an upstream CorvusSKK standard**:
+DDSKK-dark text (Abbrev `#8FAFFF` for readability), backgrounds hiragana
+`#4A202A`, katakana `#103810`, half-width kana `#342042`, Latin `#163042`,
+wide Latin `#19284A`, Abbrev `#121A36`, closed `#262626`, border `#606060`.
+
 ### Tab 辞書 (dictionary)
 
 | Setting                       | Registry value              | Type  | Default   | CorvusSKK analog   |

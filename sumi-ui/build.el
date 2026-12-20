@@ -205,6 +205,7 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
          (settings-obj (expand-file-name "settings.o" sumi-ui-target-dir))
          (main-obj (expand-file-name "main.o" sumi-ui-target-dir))
          (text-obj (expand-file-name "text-settings.o" sumi-ui-target-dir))
+         (theme-obj (expand-file-name "theme-settings.o" sumi-ui-target-dir))
          (exe (expand-file-name "sumi-skk-ui.exe" sumi-ui-target-dir))
          (gtk-cflags (sumi-ui-pkg-config-flags "--cflags" "gtk4"))
          (pango-cflags (sumi-ui-pkg-config-flags "--cflags" "pangocairo"))
@@ -247,10 +248,15 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
           (insert ";\n"))))
     (sumi-ui-compile-c "text-settings" text-obj
                        (append all-cflags (list (concat "-I" sumi-ui-target-dir))))
+    ;; The popup theme UI includes the shared pure palette header from the
+    ;; native sources (mode_theme.h); palettes are never duplicated here.
+    (sumi-ui-compile-c "theme-settings" theme-obj
+                       (append all-cflags
+                               (list (concat "-I" (expand-file-name "../windows/src" sumi-ui-root)))))
     (sumi-ui-compile-c "main" main-obj all-cflags)
     (let ((linked (sumi-ui-link
                    (list main-obj mode-logic-obj registry-obj widgets-obj
-                         colors-obj window-obj logic-obj text-logic-obj rules-logic-obj rules-window-obj rules-test-obj editor-logic-obj editor-window-obj editor-capture-obj editor-native-obj editor-test-obj pipe-client-obj settings-obj text-obj)
+                         colors-obj window-obj logic-obj text-logic-obj rules-logic-obj rules-window-obj rules-test-obj editor-logic-obj editor-window-obj editor-capture-obj editor-native-obj editor-test-obj pipe-client-obj settings-obj text-obj theme-obj)
                    exe
                    ;; advapi32 for settings.c's RegGetValueW/RegSetKeyValueW/
                    ;; RegDeleteTreeW (Phase 3) -- not pulled in transitively

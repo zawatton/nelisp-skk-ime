@@ -23,12 +23,12 @@ try {
   $out = Join-Path $dir 'stdout.log'
   $err = Join-Path $dir 'stderr.log'
   $proc = Start-Process -FilePath ([IO.Path]::GetFullPath($IndicatorExe)) -ArgumentList '--settings-window-selftest' -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  $null = $proc.Handle
   if (-not $proc.WaitForExit(30000)) { throw 'hidden window selftest timed out' }
-  $proc.Refresh()
   $lines = @(Get-Content -LiteralPath $out)
   $lines | ForEach-Object { Write-Host $_ }
   Get-Content -LiteralPath $err | ForEach-Object { Write-Host $_ }
-  if ($proc.ExitCode -ne 0 -or -not ($lines -contains 'PASS hidden-settings-six-tabs-and-file-controls')) { throw 'hidden settings controls failed' }
+  if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0 -or -not ($lines -contains 'PASS hidden-settings-six-tabs-and-file-controls')) { throw 'hidden settings controls failed' }
   if (-not ($lines -contains 'Status: error') -or -not ($lines -contains 'Errors: line 3: unknown option') -or -not ($lines -contains 'line 4: invalid key')) { throw 'read-only remapper status failed' }
   Write-Host 'PASS read-only-status-and-multisz-errors'
   foreach ($check in @('keymap-page-button','rules-page-button','initial-widget-values','engine-page-switch','quail-select-apply-return','apply-all-tabs-and-range-validation','apply-failure-status','close-during-restart')) {

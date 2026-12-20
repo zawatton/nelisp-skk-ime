@@ -235,16 +235,22 @@
        (if (= _done 0) (ptr-write-u64 sw 168 (extern-call gtk_spin_button_new_with_range (:f64 50.0) (:f64 300.0) (:f64 5.0))) 0)
        (if (= _done 0) (extern-call gtk_spin_button_set_value (ptr-read-u64 sw 168) (:f64 (i64-to-f64 (ptr-read-u32 (+ (ptr-read-u64 sw 0) 1096) 560)))) 0)
        (if (= _done 0) (extern-call grid_add_row grid (let ((_old row)) (setq row (+ row 1)) _old) (data-addr sn_str_17) (ptr-read-u64 sw 168)) 0)
+       ;; The five legacy color buttons stay initialized because
+       ;; settings_read_from_widgets still reads them (old ModeColor* DWORDs
+       ;; are preserved), but they are no longer shown.  The theme helper
+       ;; keeps them alive and invisible; its section replaces the rows.
        (if (= _done 0) (ptr-write-u64 sw 176 (extern-call make_color_button (ptr-read-u64 (+ (ptr-read-u64 sw 0) 1096) 568))) 0)
-       (if (= _done 0) (extern-call grid_add_row grid (let ((_old row)) (setq row (+ row 1)) _old) (data-addr sn_str_18) (ptr-read-u64 sw 176)) 0)
+       (if (= _done 0) (extern-call theme_settings_adopt_legacy (ptr-read-u64 sw 8) (ptr-read-u64 sw 176)) 0)
        (if (= _done 0) (ptr-write-u64 sw 184 (extern-call make_color_button (ptr-read-u64 (+ (ptr-read-u64 sw 0) 1096) 576))) 0)
-       (if (= _done 0) (extern-call grid_add_row grid (let ((_old row)) (setq row (+ row 1)) _old) (data-addr sn_str_19) (ptr-read-u64 sw 184)) 0)
+       (if (= _done 0) (extern-call theme_settings_adopt_legacy (ptr-read-u64 sw 8) (ptr-read-u64 sw 184)) 0)
        (if (= _done 0) (ptr-write-u64 sw 192 (extern-call make_color_button (ptr-read-u64 (+ (ptr-read-u64 sw 0) 1096) 584))) 0)
-       (if (= _done 0) (extern-call grid_add_row grid (let ((_old row)) (setq row (+ row 1)) _old) (data-addr sn_str_20) (ptr-read-u64 sw 192)) 0)
+       (if (= _done 0) (extern-call theme_settings_adopt_legacy (ptr-read-u64 sw 8) (ptr-read-u64 sw 192)) 0)
        (if (= _done 0) (ptr-write-u64 sw 200 (extern-call make_color_button (ptr-read-u64 (+ (ptr-read-u64 sw 0) 1096) 592))) 0)
-       (if (= _done 0) (extern-call grid_add_row grid (let ((_old row)) (setq row (+ row 1)) _old) (data-addr sn_str_21) (ptr-read-u64 sw 200)) 0)
+       (if (= _done 0) (extern-call theme_settings_adopt_legacy (ptr-read-u64 sw 8) (ptr-read-u64 sw 200)) 0)
        (if (= _done 0) (ptr-write-u64 sw 208 (extern-call make_color_button (ptr-read-u64 (+ (ptr-read-u64 sw 0) 1096) 600))) 0)
-       (if (= _done 0) (extern-call grid_add_row grid (let ((_old row)) (setq row (+ row 1)) _old) (data-addr sn_str_22) (ptr-read-u64 sw 208)) 0)
+       (if (= _done 0) (extern-call theme_settings_adopt_legacy (ptr-read-u64 sw 8) (ptr-read-u64 sw 208)) 0)
+       ;; Popup color theme section (preset, appearance, per-mode colors).
+       (if (= _done 0) (setq row (extern-call theme_settings_build (ptr-read-u64 sw 8) grid row)) 0)
        (if (= _done 0) (progn (setq _result grid) (setq _done 1)) 0))
 
      _result))
@@ -521,7 +527,7 @@
      (extern-call skkui_close_host_handles previous lease)
      _result))
  (defun on_apply_clicked (button user_data)
-   (let ((_done 0) (_result 0) (sw 0) (s (extern-call g_malloc0 1672)) (previous (extern-call g_malloc0 1672)) (engine_changed 0) (text (extern-call g_malloc0 16)) (files_ok 0) (ok 0))
+   (let ((_done 0) (_result 0) (sw 0) (s (extern-call g_malloc0 1672)) (previous (extern-call g_malloc0 1672)) (engine_changed 0) (text (extern-call g_malloc0 16)) (files_ok 0) (theme_ok 1) (ok 0))
      (progn
        (if (= _done 0) (setq sw user_data) 0)
        (if (= _done 0) (extern-call settings_read_from_widgets sw (+ s 0)) 0)
@@ -529,7 +535,9 @@
        (if (= _done 0) (setq engine_changed (/= (extern-call wcscmp previous s) 0)) 0)
        (if (= _done 0) (progn (ptr-write-u32 text 0 (= (extern-call gtk_check_button_get_active (ptr-read-u64 sw 288)) 0)) (ptr-write-u32 text 4 (extern-call gtk_check_button_get_active (ptr-read-u64 sw 296))) (ptr-write-u32 text 8 (extern-call gtk_check_button_get_active (ptr-read-u64 sw 304))) (ptr-write-u32 text 12 (extern-call gtk_drop_down_get_selected (ptr-read-u64 sw 312)))) 0)
        (if (= _done 0) (setq files_ok (extern-call text_settings_save (+ text 0) (+ sw 272))) 0)
-       (if (= _done 0) (setq ok (and (extern-call settings_save (+ s 0)) files_ok)) 0)
+       ;; Theme overrides are saved here only; Close never reaches this.
+       (if (= _done 0) (setq theme_ok (extern-call theme_settings_apply (ptr-read-u64 sw 8))) 0)
+       (if (= _done 0) (setq ok (and (and (extern-call settings_save (+ s 0)) files_ok) theme_ok)) 0)
        (if (= _done 0) (extern-call on_text_status 0 sw) 0)
        (if (= _done 0) (extern-call memcpy (+ (ptr-read-u64 sw 0) 1096) (+ s 0) 1672) 0)
        (if (= _done 0) (extern-call app_sync_pill_visibility (ptr-read-u64 sw 0)) 0)
@@ -590,7 +598,7 @@
        (if (= _done 0) (ptr-write-u64 sw 8 window) 0)
        (if (= _done 0) (ptr-write-u64 app 48 window) 0)
        (if (= _done 0) (extern-call skkui_set_settings_title window) 0)
-       (if (= _done 0) (extern-call gtk_window_set_default_size window 480 360) 0)
+       (if (= _done 0) (extern-call gtk_window_set_default_size window 680 620) 0)
        (if (= _done 0) (extern-call g_object_set_data_full window (data-addr sn_str_70) sw (extern-call skkui_callback_address 6)) 0)
        (if (= _done 0) (extern-call g_signal_connect_data window (data-addr sn_str_71) (extern-call skkui_callback_address 7) sw 0 0) 0)
        (if (= _done 0) (setq root_box (extern-call gtk_box_new 1 0)) 0)
