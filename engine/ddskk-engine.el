@@ -179,6 +179,27 @@ Answers nil without loading anything unless the reading actually asks for
 
 (load "vendor/ddskk/skk.el")
 
+;; A key with no rom-kana rule (< > = ~ | _ + } ` in kana mode) falls
+;; through `skk-kana-input' to `skk-emulate-original-map', which re-runs the
+;; key under Emacs's global map: `self-insert-command' for every printable
+;; character.  The standalone host has no command loop, so `key-binding' is
+;; nil there, `skk-command-key-sequence' finds no key and the character was
+;; silently dropped.  Reproduce the global map's answer for printable
+;; characters and defer to DDSKK for everything else.
+(unless (fboundp 'ddskk-engine--emulate-original-map)
+  (defalias 'ddskk-engine--emulate-original-map
+    (symbol-function 'skk-emulate-original-map)))
+(defun skk-emulate-original-map (arg)
+  (if (and (characterp last-command-event)
+           (>= last-command-event 32)
+           (/= last-command-event 127))
+      (progn
+        (setq this-command 'self-insert-command)
+        (self-insert-command (cond ((integerp arg) arg)
+                                   ((consp arg) (car arg))
+                                   (t 1))))
+    (ddskk-engine--emulate-original-map arg)))
+
 ;; When DDSKK restores candidate zero, deleting the candidate moves its
 ;; end marker to the start before the reading is inserted. Our numeric
 ;; henkan positions above do not move. Emulate that one marker adjustment
