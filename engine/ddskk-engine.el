@@ -30,6 +30,39 @@
 (load "vendor/ddskk/skk-macs.el")
 (load "vendor/ddskk/skk-emacs.el")
 
+;; DDSKK's `skk-nunion' compares every pair of candidates with a regexp.
+;; Merging about 240 shared-dictionary candidates took over ten seconds on
+;; this runtime, so the host retired the engine in the middle of a conversion.
+;; Override it after `skk-macs.el' with a hash-table version.
+(defun skk-nunion (x y)
+  "Return the union of X and Y, appending new elements of Y to X destructively.
+Same result as DDSKK's version, which runs a regexp against every pair:
+an element of Y is dropped when X holds an `equal' one, or an annotated
+one whose word, ignoring the `;annotation', is the same."
+  (cond
+   ((null x) y)
+   ((null y) x)
+   (t
+    (let ((whole (make-hash-table :test 'equal))
+          (words (make-hash-table :test 'equal))
+          (tail nil) (cell x))
+      (while (and cell (car cell))
+        (let* ((e (car cell)) (end (and (stringp e) (string-search ";" e))))
+          (puthash e t whole)
+          (when end (puthash (substring e 0 end) t words)))
+        (setq tail cell cell (cdr cell)))
+      (dolist (e y)
+        (let ((end (and (stringp e) (string-search ";" e))))
+          (unless (or (gethash e whole)
+                      (and (stringp e)
+                           (gethash (if end (substring e 0 end) e) words)))
+            (let ((new (list e)))
+              (if tail (setcdr tail new) (setq x new))
+              (setq tail new))
+            (puthash e t whole)
+            (when end (puthash (substring e 0 end) t words)))))
+      x))))
+
 ;; `skk-macs.el' defines this via `encode-coding-string' inside
 ;; `ignore-errors', which signals on this runtime and therefore silently
 ;; yields nil for every character.  `skk.el' builds all four minor-mode
