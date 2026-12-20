@@ -372,12 +372,10 @@ after repeated confirmations of the same word."
   (cons item (ddskk-user-jisyo--remove-equal item list)))
 
 (defun ddskk-user-jisyo--index-of (string char)
-  "Return the index of the first occurrence of CHAR in STRING, or nil."
-  (let ((count (length string)) (index 0) (found nil))
-    (while (and (not found) (< index count))
-      (when (= (aref string index) char) (setq found index))
-      (setq index (1+ index)))
-    found))
+  "Return the index of the first occurrence of CHAR in STRING, or nil.
+Uses the runtime's native `string-search': an interpreted per-character
+loop here dominated engine start-up (see `ddskk-user-jisyo--parse-into-table')."
+  (string-search (char-to-string char) string))
 
 ;; --- Okuri-ari / okuri-nasi classification -----------------------------
 
@@ -426,30 +424,46 @@ and whitespace-only fields cannot be inserted or learned as words."
               (apply #'string (nreverse chars)))
           candidate)))))
 
-(defun ddskk-user-jisyo--clean-candidates (candidates)
-  "Filter CANDIDATES, preserving their order and substantive text."
+(defun ddskk-user-jisyo--plainly-visible-p (candidate)
+  "Return non-nil when CANDIDATE's first character is substantive.
+Such a candidate is visible, so `ddskk-user-jisyo--clean-candidate'
+returns it unchanged whenever it also carries no CR/LF."
+  (and (> (length candidate) 0)
+       (let ((ch (aref candidate 0)))
+         (not (or (<= ch 32) (and (>= ch 127) (<= ch 159))
+                  (memq ch '(160 5760 8192 8193 8194 8195 8196 8197
+                             8198 8199 8200 8201 8202 8232 8233 8239
+                             8287 12288 65279)))))))
+
+(defun ddskk-user-jisyo--clean-candidates (candidates &optional no-eol)
+  "Filter CANDIDATES, preserving their order and substantive text.
+NO-EOL asserts that no candidate contains CR or LF; a candidate whose
+first character is substantive is then kept as is without the
+per-character scan, which is the common case when loading the file."
   (let (out)
     (dolist (candidate candidates)
-      (let ((clean (ddskk-user-jisyo--clean-candidate candidate)))
-        (unless (equal clean candidate) (setq ddskk-user-jisyo--load-dirty t))
-        (when clean (push clean out))))
+      (if (and no-eol (stringp candidate)
+               (ddskk-user-jisyo--plainly-visible-p candidate))
+          (push candidate out)
+        (let ((clean (ddskk-user-jisyo--clean-candidate candidate)))
+          (unless (equal clean candidate) (setq ddskk-user-jisyo--load-dirty t))
+          (when clean (push clean out)))))
     (nreverse out)))
 
 (defun ddskk-user-jisyo--split-fields (string)
   "Split STRING on `/' into a list of fields, dropping empty fields.
-SKK-JISYO candidate fields never contain `/' themselves, so a manual
-scan (mirroring `ddskk-engine--parse-server-reply's style in
-`ddskk-engine.el') is enough -- no regex engine needed."
-  (let ((count (length string)) (fields nil) (start 0) (index 0))
-    (while (< index count)
-      (when (= (aref string index) ?/)
-        (when (> index start) (push (substring string start index) fields))
-        (setq start (1+ index)))
-      (setq index (1+ index)))
+SKK-JISYO candidate fields never contain `/' themselves, so a literal
+search is enough -- no regex engine needed.  The search is the runtime's
+native `string-search'; an interpreted per-character scan here cost
+seconds per engine start on a few-thousand-line dictionary."
+  (let ((count (length string)) (fields nil) (start 0) index)
+    (while (setq index (string-search "/" string start))
+      (when (> index start) (push (substring string start index) fields))
+      (setq start (1+ index)))
     (when (> count start) (push (substring string start count) fields))
     (nreverse fields)))
 
-(defun ddskk-user-jisyo--plain-candidates (fields)
+(defun ddskk-user-jisyo--plain-candidates (fields &optional no-eol)
   "Return the ordinary FIELDS prefix before the first okuri-ranking block.
 A block starts with a field beginning with `['; stock plain lookup ignores
 the remaining suffix. Ranking blocks are retained separately in
@@ -462,7 +476,7 @@ the remaining suffix. Ranking blocks are retained separately in
        (skipping nil)
        ((and (> (length field) 0) (= (aref field 0) ?\[)) (setq skipping t))
        (t (push field out))))
-    (ddskk-user-jisyo--clean-candidates (nreverse out))))
+    (ddskk-user-jisyo--clean-candidates (nreverse out) no-eol)))
 
 (defun ddskk-user-jisyo--parse-line (line &optional section)
   "Parse one SKK-JISYO entry LINE into (MIDASI . CANDIDATES), or nil.
@@ -477,13 +491,17 @@ malformed file."
         (let ((midasi (substring line 0 space))
               (rest (substring line (1+ space))))
           (when (and (> (length rest) 0) (= (aref rest 0) ?/))
-            (when (string-match "//" rest) (setq ddskk-user-jisyo--load-dirty t))
+            ;; Literal searches: one `string-match' per line alone cost
+            ;; ~0.75 ms on this runtime, seconds over a whole dictionary.
+            (when (string-search "//" rest) (setq ddskk-user-jisyo--load-dirty t))
             (let* ((fields (ddskk-user-jisyo--split-fields rest))
+                   (no-eol (not (or (string-search "\n" rest)
+                                    (string-search "\r" rest))))
                    (mode (or section (gethash midasi ddskk-user-jisyo--sections)
                              (if (ddskk-user-jisyo--okuri-ari-p midasi) 'ari 'nasi)))
                    (candidates (if (eq mode 'ari)
-                                   (ddskk-user-jisyo--plain-candidates fields)
-                                 (ddskk-user-jisyo--clean-candidates fields))))
+                                   (ddskk-user-jisyo--plain-candidates fields no-eol)
+                                 (ddskk-user-jisyo--clean-candidates fields no-eol))))
               (puthash midasi mode ddskk-user-jisyo--sections)
               (puthash midasi (and (eq mode 'ari) (ddskk-user-jisyo--blocks fields))
                        ddskk-user-jisyo--okuri-blocks)
@@ -495,30 +513,29 @@ TABLE maps MIDASI -> CANDIDATES, in file order (so a freshly loaded
 file already reflects whatever priority order it was last saved in).
 FIRST-KEY-WINS selects stock linear lookup's first matching base entry.
 The default keeps chronological last-record semantics for journal replay."
-  (let ((len (length text)) (pos 0) (section nil)
+  (let ((section nil)
         (seen (and first-key-wins (make-hash-table :test 'equal))))
-    (when (string-match "\r" text) (setq ddskk-user-jisyo--load-dirty t))
-    (while (< pos len)
-      (let ((nl pos))
-        (while (and (< nl len) (/= (aref text nl) ?\n))
-          (setq nl (1+ nl)))
-        (let ((end nl))
-          (while (and (> end pos) (= (aref text (1- end)) ?\r))
-            (setq end (1- end)))
-          (let* ((line (substring text pos end))
-                 (_ (cond ((equal line ";; okuri-ari entries.") (setq section 'ari))
-                          ((equal line ";; okuri-nasi entries.") (setq section 'nasi))))
-                 (space (and seen (ddskk-user-jisyo--index-of line ?\s)))
-                 (key (and space (substring line 0 space)))
-                 ;; Skip before parsing: parse-line also updates okuri blocks.
-                 (parsed (unless (and key (gethash key seen))
-                           (ddskk-user-jisyo--parse-line line section))))
-            (when parsed
-              (when seen (puthash (car parsed) t seen))
-              (if (cdr parsed)
-                  (puthash (car parsed) (cdr parsed) table)
-                (remhash (car parsed) table)))))
-        (setq pos (1+ nl))))))
+    (when (string-search "\r" text) (setq ddskk-user-jisyo--load-dirty t))
+    ;; Native line splitting; an interpreted scan for each newline was the
+    ;; largest single cost of engine start-up.  A trailing newline yields
+    ;; a final empty line, which parses to nil like any blank line.
+    (dolist (raw (split-string text "\n"))
+      (let ((end (length raw)))
+        (while (and (> end 0) (= (aref raw (1- end)) ?\r))
+          (setq end (1- end)))
+        (let* ((line (if (= end (length raw)) raw (substring raw 0 end)))
+               (_ (cond ((equal line ";; okuri-ari entries.") (setq section 'ari))
+                        ((equal line ";; okuri-nasi entries.") (setq section 'nasi))))
+               (space (and seen (ddskk-user-jisyo--index-of line ?\s)))
+               (key (and space (substring line 0 space)))
+               ;; Skip before parsing: parse-line also updates okuri blocks.
+               (parsed (unless (and key (gethash key seen))
+                         (ddskk-user-jisyo--parse-line line section))))
+          (when parsed
+            (when seen (puthash (car parsed) t seen))
+            (if (cdr parsed)
+                (puthash (car parsed) (cdr parsed) table)
+              (remhash (car parsed) table))))))))
 
 ;; --- Load / Save ------------------------------------------------------
 
