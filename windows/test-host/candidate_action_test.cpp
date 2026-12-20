@@ -1,9 +1,11 @@
 // Direct ITfCandidateListUIElementBehavior calls against production TextService,
 // a private TSF document, and a gated pipe peer. No foreground input or Word.
+#include "inline_fake_server.h"
 #define wmain UnusedCandidateHarnessMain
 #include "tsf_host.cpp"
 #undef wmain
 #include "../src/text_service.h"
+#include <algorithm>
 #include <functional>
 #include <stdexcept>
 #include <mutex>
@@ -78,6 +80,7 @@ class Peer {
   unsigned Steps() const { return steps_; }
   unsigned Commits() const { return commits_; }
   unsigned Quits() const { return quits_; }
+  unsigned Cancels() const { return cancels_; }
   int Index() const { return index_; }
   void Count(unsigned count) { count_ = count; }
   // Delay applied after a KEY request has been received and before its reply.
@@ -90,7 +93,9 @@ class Peer {
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 8192, 8192, 0, nullptr);
     SetEvent(ready_);
     if (pipe_ == INVALID_HANDLE_VALUE) return;
-    if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return;
+    // Serve a later client too: abandoning a request legitimately drops the connection.
+    while (!stopping_) {
+    if (!ConnectNamedPipe(pipe_, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) break;
     while (!stopping_) {
       char bytes[8192]{}; DWORD size = 0;
       if (!ReadFile(pipe_, bytes, sizeof(bytes), &size, nullptr)) break;
@@ -114,7 +119,7 @@ class Peer {
       } else if (request.starts_with("CONTROL CONVERT")) { ++steps_; ++index_; }
       else if (request.starts_with("CONTROL PREVIOUS")) { ++steps_; --index_; }
       else if (request.starts_with("CONTROL COMMIT")) commit = true;
-      else if (request.starts_with("CONTROL CANCEL")) cancel = true;
+      else if (request.starts_with("CONTROL CANCEL")) { cancel = true; ++cancels_; }
       else if (request.starts_with("CONTROL QUIT")) { ++quits_; response = "ERR STATE"; }
       else if (request.starts_with("OPEN 2")) response = "ERR REQUEST";
       else if (request.starts_with("ENGINE SET ")) {
@@ -149,7 +154,9 @@ class Peer {
       DWORD written = 0;
       if (!WriteFile(pipe_, response.data(), static_cast<DWORD>(response.size()), &written, nullptr)) break;
     }
-    DisconnectNamedPipe(pipe_); CloseHandle(pipe_); pipe_ = INVALID_HANDLE_VALUE;
+    DisconnectNamedPipe(pipe_);
+    }
+    CloseHandle(pipe_); pipe_ = INVALID_HANDLE_VALUE;
   }
   bool legacy_;
   std::wstring name_;
@@ -157,7 +164,7 @@ class Peer {
   std::atomic<HANDLE> pipe_{INVALID_HANDLE_VALUE};
   std::thread worker_;
   std::atomic<bool> stopping_{false}, gate_{false}, gate_expired_{false};
-  std::atomic<unsigned> requests_{0}, atomic_{0}, steps_{0}, commits_{0}, keys_{0}, quits_{0};
+  std::atomic<unsigned> requests_{0}, atomic_{0}, steps_{0}, commits_{0}, keys_{0}, quits_{0}, cancels_{0};
   std::atomic<DWORD> key_delay_ms_{0};
   std::atomic<int> last_key_{0};
   std::wstring typed_;
@@ -196,6 +203,17 @@ struct CandidateActionRegression {
     Check(service->ApplyLocalState(context, state), "Initial Quail state edit");
     service->provider_composition_active_ = preedit;
   }
+  // Modal-context fixtures: the production inline channel against a fake server.
+  static void StartInline(TextService* service) {
+    service->inline_enabled_ = true;
+    service->inline_channel_.Start(service->provider_window_, WM_APP + 93);  // kInlineMessage
+  }
+  static uint64_t InlineEpoch(TextService* service) { return service->inline_channel_.Epoch(); }
+  static ModalContext Context(TextService* service) { return service->inline_channel_.Context(); }
+  static bool InFlight(TextService* service) { return service->ImeWorkInFlight(); }
+  static bool KanaMode(TextService* service) { return service->kana_mode_; }
+  static bool ProviderPending(TextService* service) { return service->provider_pending_.load(); }
+  static void StopInline(TextService* service) { service->inline_channel_.Stop(); }
   static bool BeginKey(TextService* service, char32_t key) {
     service->provider_composition_active_ = true;  // reading is open when the key arrives
     return service->BeginProviderKey(key);
@@ -244,6 +262,7 @@ int wmain(int argc, wchar_t** argv) {
   const bool quail_q = argc > 1 && std::wstring(argv[1]) == L"quail-q-deadline";
   const bool quail_quit = argc > 1 && std::wstring(argv[1]) == L"quail-quit-recovery";
   const bool quail_watchdog = argc > 1 && std::wstring(argv[1]) == L"quail-watchdog";
+  const bool modal_context = argc > 1 && std::wstring(argv[1]) == L"modal-context";
   ITfThreadMgr* manager = nullptr; ITfDocumentMgr* document = nullptr; ITfContext* context = nullptr;
   DocumentStore* store = nullptr; TextService* service = nullptr; CandidateUI* ui = nullptr;
   HWND window = nullptr; TfClientId id = TF_CLIENTID_NULL; bool activated = false; int result = 1;
@@ -262,8 +281,8 @@ int wmain(int argc, wchar_t** argv) {
     Check(document->CreateContext(id, 0, static_cast<ITextStoreACP*>(store), &context, &cookie), "CreateContext");
     Check(document->Push(context), "Push");
     service = new TextService();
-    if (quail_q || quail_quit || quail_watchdog)
-      CandidateActionRegression::AttachQuail(service, manager, id, context, !quail_watchdog);
+    if (quail_q || quail_quit || quail_watchdog || modal_context)
+      CandidateActionRegression::AttachQuail(service, manager, id, context, !(quail_watchdog || modal_context));
     else { CandidateActionRegression::Attach(service, manager, id, context); ui = CandidateActionRegression::UI(service); }
     if (quail_q) {
       Require(store->BufferSnapshot() == L"▽か", "Quail reading fixture not published");
@@ -326,6 +345,140 @@ int wmain(int argc, wchar_t** argv) {
       Require(!Key(service, context, 'Y'), "Late worker reclaimed input");
       CandidateActionRegression::Detach(service); service->Release(); service = nullptr;
       std::puts("PASS Quail watchdog releases input before a late worker exits");
+      result = 0;
+    } else if (modal_context) {
+      wchar_t temp[MAX_PATH]{}; GetTempPathW(MAX_PATH, temp);
+      const auto directory = std::filesystem::path(temp) / (L"modal-context-test-" + std::to_wstring(GetCurrentProcessId()));
+      int failures = 0;
+      {
+        FakeInlineServer server(directory);
+        CandidateActionRegression::StartInline(service);
+        PumpUntil([&] { return server.Authenticated() >= 1 && CandidateActionRegression::InlineEpoch(service) != 0; });
+        const auto context_of = [&](const std::string& name) {
+          const auto value = CandidateActionRegression::Context(service);
+          return name == "command" ? value == ModalContext::Command
+               : name == "insert" ? value == ModalContext::Insert : value == ModalContext::Text;
+        };
+        const auto set_context = [&](const std::string& name) {
+          server.Send("CONTEXT " + name);
+          PumpUntil([&] { return context_of(name); });
+        };
+        const auto count_lines = [&](const std::string& line) {
+          size_t count = 0;
+          for (const auto& received : server.Received()) if (received == line) ++count;
+          return count;
+        };
+        const auto set_mode = [&](const std::string& mode) {
+          const auto before = count_lines("MODE-APPLIED " + mode);
+          server.Send("MODE " + mode);
+          PumpUntil([&] { return count_lines("MODE-APPLIED " + mode) > before; });
+        };
+        const auto settle = [&] {  // return to a known idle fixture state
+          peer.ReleaseGate();
+          try { PumpUntil([&] { return CandidateActionRegression::Idle(service); }); } catch (...) {}
+        };
+        const auto run_case = [&](const char* name, const std::function<void()>& body) {
+          settle();
+          try { body(); std::printf("PASS modal-context %s\n", name); }
+          catch (const std::exception& error) { std::printf("FAIL modal-context %s: %s\n", name, error.what()); ++failures; }
+        };
+        const auto after = [&](size_t from) {
+          const auto all = server.Received();
+          return std::vector<std::string>(all.begin() + static_cast<std::ptrdiff_t>(std::min(from, all.size())), all.end());
+        };
+        const auto has = [](const std::vector<std::string>& lines, const std::string& prefix) {
+          for (const auto& line : lines) if (line.rfind(prefix, 0) == 0) return true;
+          return false;
+        };
+        run_case("a-command-passthrough", [&] {
+          set_context("command");
+          Require(CandidateActionRegression::KanaMode(service), "fixture is in kana mode");
+          const auto keys = peer.Keys();
+          Require(!Key(service, context, 'K'), "Command: letter was claimed");
+          Require(!Key(service, context, VK_ESCAPE), "Command: ESC was claimed");
+          Require(!Key(service, context, 'J', true), "Command: Ctrl+J was claimed");
+          Require(!Key(service, context, VK_SPACE), "Command: Space was claimed");
+          Require(peer.Keys() == keys, "Command: a key reached the engine");
+        });
+        run_case("b-command-abandons-and-applies-mode", [&] {
+          set_context("text"); set_mode("kana");
+          peer.Gate();
+          Require(Key(service, context, 'K'), "Text: letter was not claimed");
+          PumpUntil([&] { return peer.Entered(); });
+          Require(CandidateActionRegression::ProviderPending(service), "provider request not in flight");
+          const auto mark = server.Received().size();
+          const auto sent = GetTickCount64();
+          server.Send("CONTEXT command");
+          server.Send("MODE latin");
+          PumpUntil([&] { return has(after(mark), "MODE-APPLIED latin"); });
+          // The peer still holds its reply: only abandoning the request can be
+          // this quick, the 350 ms key timeout would release it later.
+          Require(GetTickCount64() - sent < 200, "held MODE waited for the provider");
+          Require(!CandidateActionRegression::InFlight(service), "work still in flight after Command");
+          Require(store->BufferSnapshot().empty() && !store->CompositionActive(), "preedit was not discarded");
+          peer.ReleaseGate();
+          PumpUntil([&] { return !CandidateActionRegression::ProviderPending(service); });
+          const auto stop = GetTickCount64() + 400;  // let the late reply arrive and be ignored
+          PumpUntil([&] { return GetTickCount64() > stop; });
+          Require(store->BufferSnapshot().empty() && !store->CompositionActive(), "late reply repainted the document");
+          Require(!has(after(mark), "PREEDIT "), "late reply was published to Emacs");
+          Require(!Key(service, context, 'K'), "next letter was claimed in Command/latin");
+        });
+        run_case("c-insert-escape-reported", [&] {
+          set_context("insert"); set_mode("kana");
+          Require(Key(service, context, 'K'), "Insert: letter was not claimed");
+          PumpUntil([&] { return CandidateActionRegression::Idle(service); });
+          Require(CandidateActionRegression::InFlight(service), "no composition to cancel");
+          auto mark = server.Received().size();
+          const auto cancels = peer.Cancels();
+          Require(Key(service, context, VK_ESCAPE), "Insert: ESC was not eaten");
+          Require(store->BufferSnapshot().empty() && !store->CompositionActive() &&
+                  !CandidateActionRegression::InFlight(service), "composition was not discarded");
+          PumpUntil([&] { return has(after(mark), "ESCAPE"); });
+          auto lines = after(mark);
+          Require(lines.back() == "ESCAPE" && std::count(lines.begin(), lines.end(), "ESCAPE") == 1, "exactly one trailing ESCAPE expected");
+          if (lines.size() > 1) Require(lines[lines.size() - 2].rfind("CLEAR ", 0) == 0, "ESCAPE did not follow CLEAR");
+          Require(peer.Cancels() == cancels, "ESC used an engine round trip");
+          // ESC while a provider request is in flight is also claimed.
+          peer.Gate();
+          Require(Key(service, context, 'K'), "Insert: second letter was not claimed");
+          PumpUntil([&] { return peer.Entered(); });
+          mark = server.Received().size();
+          Require(Key(service, context, VK_ESCAPE), "Insert: ESC during provider request was not eaten");
+          PumpUntil([&] { return has(after(mark), "ESCAPE"); });
+          Require(!CandidateActionRegression::InFlight(service), "provider request survived ESC");
+          peer.ReleaseGate();
+          const auto stop = GetTickCount64() + 400;
+          PumpUntil([&] { return GetTickCount64() > stop; });
+          Require(store->BufferSnapshot().empty() && !store->CompositionActive(), "late reply repainted after ESC");
+          set_context("command"); set_mode("latin");
+          Require(!Key(service, context, 'K'), "Command/latin: letter was claimed");
+        });
+        run_case("d-text-escape-unchanged", [&] {
+          set_context("text"); set_mode("kana");
+          Require(Key(service, context, 'K'), "Text: letter was not claimed");
+          PumpUntil([&] { return CandidateActionRegression::Idle(service); });
+          const auto mark = server.Received().size();
+          const auto cancels = peer.Cancels();
+          Require(Key(service, context, VK_ESCAPE), "Text: ESC was not eaten");
+          PumpUntil([&] { return CandidateActionRegression::Idle(service) && peer.Cancels() == cancels + 1; });
+          const auto stop = GetTickCount64() + 300;
+          PumpUntil([&] { return GetTickCount64() > stop; });
+          Require(!has(after(mark), "ESCAPE"), "Text: ESCAPE was reported");
+          Require(peer.Cancels() == cancels + 1, "Text: ESC did not take the engine cancel path");
+        });
+        run_case("e-insert-kana-claims-again", [&] {
+          set_context("command"); set_mode("latin");
+          Require(!Key(service, context, 'K'), "Command/latin: letter was claimed");
+          set_context("insert"); set_mode("kana");
+          Require(Key(service, context, 'K'), "Insert/kana: letter was not claimed again");
+        });
+        CandidateActionRegression::StopInline(service);
+      }
+      std::error_code ignored; std::filesystem::remove_all(directory, ignored);
+      Require(failures == 0, "modal-context cases failed");
+      CandidateActionRegression::Detach(service); service->Release(); service = nullptr;
+      std::puts("PASS modal-context cases=5");
       result = 0;
     } else if (enrichment) {
       peer.Gate(); CandidateActionRegression::Local(service, context);

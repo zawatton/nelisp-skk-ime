@@ -4,6 +4,11 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'nelisp-ime-emacs)
+(defvar evil-local-mode nil)
+(defvar evil-state 'normal)
+(defvar meow-mode nil)
+(defvar meow--current-state 'normal)
+(defvar isearch-mode nil)
 
 (defmacro nelisp-ime-emacs-inline-test--with-server (&rest body)
   (declare (indent 0) (debug t))
@@ -941,3 +946,193 @@ them to a plain HELLO client dropped inline preedit as soon as Evil changed."
       (should (overlayp nelisp-ime-emacs--inline-overlay)))))
 
 ;;; nelisp-ime-emacs-inline-test.el ends here
+
+;;; Modal context protocol
+
+(defmacro nelisp-ime-emacs-inline-test--with-modal (state &rest body)
+  "Run BODY with a selected buffer in Evil STATE; the frame reports focus."
+  (declare (indent 1) (debug t))
+  `(with-temp-buffer
+     (set-window-buffer (selected-window) (current-buffer))
+     (setq-local evil-local-mode t evil-state ,state)
+     (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
+       ,@body)))
+
+(defun nelisp-ime-emacs-inline-test--hello-caps (client caps)
+  "Handshake CLIENT announcing the words CAPS; wait for the handshake line."
+  (process-send-string client (format "HELLO 1 %s %d%s\n"
+                                      nelisp-ime-emacs--inline-token
+                                      (nelisp-ime-emacs--inline-pid) caps))
+  (nelisp-ime-emacs-inline-test--wait
+   (lambda () (string-prefix-p "OK 1 pair\n" (or (process-get client 'received) "")))))
+
+(defun nelisp-ime-emacs-inline-test--received (client &optional expected)
+  "Pump events briefly, then return CLIENT's received text.
+With EXPECTED, wait until the text equals it first."
+  (if expected
+      (nelisp-ime-emacs-inline-test--wait
+       (lambda () (equal (process-get client 'received) expected)))
+    (dotimes (_ 5) (accept-process-output nil 0.01)))
+  (or (process-get client 'received) ""))
+
+(ert-deftest nelisp-ime-emacs-inline-context-capability-gating ()
+  (nelisp-ime-emacs-inline-test--with-server
+    (nelisp-ime-emacs-inline-test--with-modal 'normal
+      (let ((plain (nelisp-ime-emacs-inline-test--client))
+            (legacy (nelisp-ime-emacs-inline-test--client))
+            (modern (nelisp-ime-emacs-inline-test--client))
+            (both (nelisp-ime-emacs-inline-test--client)))
+        (dolist (c (list plain legacy modern both)) (push c test-clients))
+        (nelisp-ime-emacs-inline-test--hello-caps plain "")
+        (nelisp-ime-emacs-inline-test--hello-caps legacy " evil")
+        (nelisp-ime-emacs-inline-test--hello-caps modern " context")
+        (nelisp-ime-emacs-inline-test--hello-caps both " evil context mode-mirror")
+        (nelisp-ime-emacs-inline-test--received legacy "OK 1 pair\nEVIL 1\n")
+        (nelisp-ime-emacs-inline-test--received modern "OK 1 pair\nCONTEXT command\n")
+        (nelisp-ime-emacs-inline-test--received both "OK 1 pair\nCONTEXT command\n")
+        (should (equal (nelisp-ime-emacs-inline-test--received plain) "OK 1 pair\n"))
+        ;; Unchanged context: nothing is sent, however often it is checked.
+        (dotimes (_ 3) (nelisp-ime-emacs--check-context))
+        (setq-local evil-state 'insert)
+        (nelisp-ime-emacs--check-context)
+        (nelisp-ime-emacs--check-context)
+        (nelisp-ime-emacs-inline-test--received
+         modern "OK 1 pair\nCONTEXT command\nCONTEXT insert\n")
+        (nelisp-ime-emacs-inline-test--received both "OK 1 pair\nCONTEXT command\nCONTEXT insert\n")
+        (nelisp-ime-emacs-inline-test--received legacy "OK 1 pair\nEVIL 1\nEVIL 0\n")
+        ;; insert -> text changes nothing for an `evil' client.
+        (setq-local evil-state 'emacs)
+        (nelisp-ime-emacs--check-context)
+        (nelisp-ime-emacs-inline-test--received
+         modern "OK 1 pair\nCONTEXT command\nCONTEXT insert\nCONTEXT text\n")
+        (should (equal (nelisp-ime-emacs-inline-test--received legacy)
+                       "OK 1 pair\nEVIL 1\nEVIL 0\n"))
+        (should (equal (nelisp-ime-emacs-inline-test--received plain) "OK 1 pair\n"))
+        ;; Release tells a context client `text' and a legacy client `EVIL 0'.
+        (setq-local evil-state 'normal)
+        (nelisp-ime-emacs--check-context)
+        (nelisp-ime-emacs--release-context)
+        (should (string-suffix-p "CONTEXT command\nCONTEXT text\n"
+                                 (nelisp-ime-emacs-inline-test--received
+                                  modern
+                                  "OK 1 pair\nCONTEXT command\nCONTEXT insert\nCONTEXT text\nCONTEXT command\nCONTEXT text\n")))
+        (should (equal (nelisp-ime-emacs-inline-test--received legacy)
+                       "OK 1 pair\nEVIL 1\nEVIL 0\nEVIL 1\nEVIL 0\n"))))))
+
+(ert-deftest nelisp-ime-emacs-inline-context-precedes-mode-at-handshake ()
+  (nelisp-ime-emacs-inline-test--with-server
+    (nelisp-ime-emacs-inline-test--with-modal 'insert
+      (let ((client (nelisp-ime-emacs-inline-test--client))
+            (nelisp-ime-emacs--pending-open-mode 'kana))
+        (push client test-clients)
+        (nelisp-ime-emacs-inline-test--hello-caps client " context")
+        (nelisp-ime-emacs-inline-test--received
+         client "OK 1 pair\nCONTEXT insert\nMODE kana\n")))))
+
+(ert-deftest nelisp-ime-emacs-inline-context-published-at-recursive-edit-moments ()
+  (nelisp-ime-emacs-inline-test--with-server
+    (nelisp-ime-emacs-inline-test--with-modal 'normal
+      (let ((client (nelisp-ime-emacs-inline-test--client)) (text "OK 1 pair\nCONTEXT command\n"))
+        (push client test-clients)
+        (nelisp-ime-emacs-inline-test--hello-caps client " context")
+        (nelisp-ime-emacs-inline-test--received client text)
+        (setq-local isearch-mode " Isearch")
+        (run-hooks 'isearch-mode-hook)
+        (setq text (concat text "CONTEXT text\n"))
+        (nelisp-ime-emacs-inline-test--received client text)
+        (setq-local isearch-mode nil)
+        (run-hooks 'isearch-mode-end-hook)
+        (setq text (concat text "CONTEXT command\n"))
+        (nelisp-ime-emacs-inline-test--received client text)
+        (setq-local evil-state 'insert)
+        (run-hooks 'minibuffer-setup-hook)
+        (nelisp-ime-emacs-inline-test--received
+         client (concat text "CONTEXT insert\n"))))))
+
+(ert-deftest nelisp-ime-emacs-inline-escape-only-in-insert ()
+  (nelisp-ime-emacs-inline-test--with-server
+    (nelisp-ime-emacs-inline-test--with-modal 'insert
+      (let ((first (nelisp-ime-emacs-inline-test--client))
+            (second (nelisp-ime-emacs-inline-test--client))
+            (unread-command-events nil))
+        (push first test-clients) (push second test-clients)
+        (nelisp-ime-emacs-inline-test--hello-caps first " context")
+        (nelisp-ime-emacs-inline-test--hello-caps second " context")
+        (let ((drawing nelisp-ime-emacs--inline-client))
+          ;; ESCAPE from the other client changes no drawing selection.
+          (process-send-string first "ESCAPE\n")
+          (nelisp-ime-emacs-inline-test--wait (lambda () unread-command-events))
+          (should (equal unread-command-events '(escape)))
+          (should (eq nelisp-ime-emacs--inline-client drawing))
+          (should (process-live-p first))
+          ;; Queued after an existing event, never in front of it.
+          (setq unread-command-events (list ?a))
+          (process-send-string first "ESCAPE\n")
+          (nelisp-ime-emacs-inline-test--wait (lambda () (cdr unread-command-events)))
+          (should (equal unread-command-events '(?a escape)))
+          (setq unread-command-events nil)
+          ;; Command, text, no modal editor, isearch, unfocused frame, option off.
+          (let ((sequence 0))
+            (cl-flet ((ignored ()
+                        ;; CLEAR after ESCAPE proves ESCAPE was handled.
+                        (setq sequence (1+ sequence))
+                        (process-send-string first (format "ESCAPE\nCLEAR %d\n" sequence))
+                        (nelisp-ime-emacs-inline-test--sequence sequence)
+                        (should-not unread-command-events)
+                        (should (process-live-p first))
+                        (setq nelisp-ime-emacs--inline-client drawing)))
+              (dolist (setup (list (lambda () (setq-local evil-state 'normal))
+                                   (lambda () (setq-local evil-state 'emacs))
+                                   (lambda () (setq-local evil-local-mode nil))
+                                   (lambda () (setq-local evil-local-mode t evil-state 'insert
+                                                          isearch-mode t))))
+                (funcall setup)
+                (ignored)
+                (setq-local isearch-mode nil evil-local-mode t evil-state 'insert))
+              (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) nil)))
+                (ignored))
+              (let ((nelisp-ime-emacs-escape-leaves-insert nil))
+                (ignored)))))))))
+
+(ert-deftest nelisp-ime-emacs-inline-latin-style-handshake ()
+  (nelisp-ime-emacs-inline-test--with-server
+    (let ((nelisp-ime-emacs-closed-style 'latin)
+          (nelisp-ime-emacs--pending-open-mode nil))
+      (nelisp-ime-emacs-inline-test--with-modal 'normal
+        (let ((first (nelisp-ime-emacs-inline-test--client))
+              (second (nelisp-ime-emacs-inline-test--client)))
+          (push first test-clients) (push second test-clients)
+          (nelisp-ime-emacs-inline-test--hello-caps first " context")
+          (nelisp-ime-emacs-inline-test--received
+           first "OK 1 pair\nCONTEXT command\nMODE latin\n")
+          ;; A new instance gets latin alone; the first hears nothing more.
+          (nelisp-ime-emacs-inline-test--hello-caps second " context")
+          (nelisp-ime-emacs-inline-test--received
+           second "OK 1 pair\nCONTEXT command\nMODE latin\n")
+          (should (equal (nelisp-ime-emacs-inline-test--received first)
+                         "OK 1 pair\nCONTEXT command\nMODE latin\n"))))
+      ;; Pending request: sent once to everyone, not a second time.
+      (nelisp-ime-emacs-inline-test--with-modal 'normal
+        (let ((client (nelisp-ime-emacs-inline-test--client)))
+          (push client test-clients)
+          (setq nelisp-ime-emacs--pending-open-mode 'latin)
+          (nelisp-ime-emacs-inline-test--hello-caps client " context")
+          (nelisp-ime-emacs-inline-test--received
+           client "OK 1 pair\nCONTEXT command\nMODE latin\n")))
+      ;; Insert and text contexts: the user may have chosen kana by hand.
+      (dolist (state '(insert emacs))
+        (nelisp-ime-emacs-inline-test--with-modal state
+          (let ((client (nelisp-ime-emacs-inline-test--client)))
+            (push client test-clients)
+            (nelisp-ime-emacs-inline-test--hello-caps client " context")
+            (should (equal (nelisp-ime-emacs-inline-test--received client)
+                           (format "OK 1 pair\nCONTEXT %s\n"
+                                   (if (eq state 'insert) "insert" "text")))))))
+      ;; The default style sends no MODE for a command context.
+      (let ((nelisp-ime-emacs-closed-style 'close))
+        (nelisp-ime-emacs-inline-test--with-modal 'normal
+          (let ((client (nelisp-ime-emacs-inline-test--client)))
+            (push client test-clients)
+            (nelisp-ime-emacs-inline-test--hello-caps client " context")
+            (should (equal (nelisp-ime-emacs-inline-test--received client)
+                           "OK 1 pair\nCONTEXT command\n"))))))))

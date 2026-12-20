@@ -177,6 +177,9 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   void QueuePublishedState(const ddskk::EngineState* state);
   void FlushPublishedState();
   void HandleInlineEvent();
+  // Modal context support: anything the IME still owns for the current key stream.
+  bool ImeWorkInFlight() const;
+  bool ConfirmedEditInFlight() const;
   void ApplyRequestedInlineMode();
   InlinePreedit::ModeRequest requested_inline_mode_{};
   void ClearInlineEpisode();

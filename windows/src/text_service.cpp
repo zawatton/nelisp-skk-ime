@@ -1697,7 +1697,8 @@ void TextService::StateSessionExecuted() {
   StartQueuedCandidateAction();
   // FinishStateEdit runs while the session still counts as pending. Recheck
   // a deferred mode request after TSF releases the final edit session.
-  if (requested_inline_mode_.epoch && provider_window_)
+  if ((requested_inline_mode_.epoch || inline_channel_.Context() == ModalContext::Command) &&
+      provider_window_)
     PostMessageW(provider_window_, kInlineMessage, 0, 0);
 }
 
@@ -2326,6 +2327,13 @@ bool TextService::WouldClaimKey(WPARAM wparam, bool composing, const BYTE* event
 // Key ownership is native; provider availability is resolved asynchronously.
 HRESULT TextService::OnTestKeyDown(ITfContext*, WPARAM wparam, LPARAM lparam,
                                    BOOL* eaten) {
+  if (eaten != nullptr && inline_channel_.Context() == ModalContext::Command) {
+    // A modal editor in command state reads every key itself, Ctrl+J
+    // included. Drop any stale key test so it cannot leak into a later key.
+    tested_key_valid_ = false;
+    *eaten = FALSE;
+    return S_OK;
+  }
   TracePhase(L"key-test-receipt", key_sequence_ + 1, registration_mode_ ? L"registration" : L"key");
   tested_virtual_key_ = wparam;
   tested_lparam_ = lparam;
@@ -2373,8 +2381,13 @@ HRESULT TextService::OnTestKeyDown(ITfContext*, WPARAM wparam, LPARAM lparam,
   // otherwise they must fall through to the application (matches
   // CorvusSKK's key ownership). See WouldClaimKey() for the full claim
   // predicate, shared with OnKeyDown's direct-call fallback.
+  // In an Insert modal context ESC leaves the modal state, so the IME must
+  // own it for any in-flight work, including an inline preedit that has no
+  // TSF composition (pending romaji, a reading, a provider request).
+  const bool insert_escape = wparam == VK_ESCAPE && !registration_mode_ &&
+      inline_channel_.Context() == ModalContext::Insert && ImeWorkInFlight();
   const bool composing = composition_ != nullptr || engine_pending_ ||
-                         (background_ && background_->Outstanding() != 0);
+                         (background_ && background_->Outstanding() != 0) || insert_escape;
   if (!WouldClaimKey(wparam, composing, tested_key_valid_ ? tested_keyboard_state_ : nullptr)) {
     *eaten = FALSE;
     debug_exit(0, -1);
@@ -3311,6 +3324,11 @@ void TextService::FinishStateEdit(ITfContext* context,
 
 HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam,
                                BOOL* eaten) {
+  if (eaten != nullptr && inline_channel_.Context() == ModalContext::Command) {
+    tested_key_valid_ = false;
+    *eaten = FALSE;
+    return S_OK;
+  }
   const bool tested_event = tested_key_valid_ && tested_virtual_key_ == wparam && tested_lparam_ == lparam;
   BYTE event_state[256]{};
   const bool have_event_state = tested_event || GetKeyboardState(event_state) != FALSE;
@@ -3397,6 +3415,26 @@ HRESULT TextService::OnKeyDown(ITfContext* context, WPARAM wparam, LPARAM lparam
   }
   std::optional<ddskk::EngineState> state;
   const wchar_t* branch = L"?";
+  // Insert modal context: an ESC the IME consumes to cancel its work is
+  // cancelled natively (no engine round trip, so every engine path and the
+  // candidate state behave alike), then reported so Emacs leaves insert
+  // state. This precedes all engine-specific VK_ESCAPE handling below. The
+  // background profile returned above through BackgroundKeyDown and keeps
+  // its own ESC path. A confirmed commit still in flight is left alone.
+  if (wparam == VK_ESCAPE && inline_channel_.Context() == ModalContext::Insert &&
+      ddskk_engine_ && keyboard_open_ && kana_mode_ && !registration_mode_ &&
+      !ConfirmedEditInFlight() && ImeWorkInFlight() &&
+      !(have_event_state && (event_state[VK_CONTROL] & 0x80)) &&
+      WouldClaimKey(VK_ESCAPE, true, have_event_state ? event_state : nullptr)) {
+    ForceCancelComposition(context, kana_mode_);
+    inline_channel_.ReportEscape(inline_channel_.Epoch());
+    *eaten = TRUE;
+    branch = L"insert-escape-cancel";
+    MetadataControl(L"down-return", wparam, tested_control_down_, key_shift, have_event_state, TRUE, branch, S_OK);
+    TracePhase(L"key-return", key_sequence_, branch, S_OK);
+    DebugLog(L"OnKeyDown vk=%02X branch=%ls insert-escape eaten=1", static_cast<unsigned>(wparam), branch);
+    return S_OK;
+  }
   // Logs the outcome of this call using whatever `state'/`branch' hold at
   // the point it runs; every return path below calls this exactly once,
   // right before returning.
@@ -5274,13 +5312,14 @@ void TextService::ApplyRequestedInlineMode() {
   const auto request = std::move(requested_inline_mode_);
   requested_inline_mode_ = {};
   const auto mode = request.mode == L"latin" ? L"latin" : L"hiragana";
-  if (quail && last_engine_mode_ != mode) {
-    // Same provider sequence as the application open mode: Ctrl+J reaches
-    // hiragana from any idle mode, and "l" then selects Latin.
+  if (quail && request.mode != L"latin" && last_engine_mode_ != mode) {
+    // Ctrl+J reaches hiragana from any idle mode. Latin needs no provider
+    // round trip: it claims no key, and the resync below starts a fresh
+    // session at the next kana request. Waiting here for an abandoned
+    // request to release the transaction mutex would stall Esc.
     std::lock_guard<std::mutex> lock(provider_engine_mutex_);
     engine_.MarkNeedsResync();
     engine_.SendControl(ddskk::EngineControl::kCancel, 1000);
-    if (request.mode == L"latin") engine_.SendKey(U'l', 1000);
   }
   realtime_frontend_.SetInputMode(mode);
   kana_mode_ = request.mode != L"latin";
@@ -5297,9 +5336,28 @@ void TextService::ApplyRequestedInlineMode() {
     std::fflush(stdout);
   }
 }
+bool TextService::ConfirmedEditInFlight() const {
+  return pending_state_edits_ || confirmation_pending_ || confirmation_replay_ ||
+         confirmation_delivery_pending_;
+}
+
+bool TextService::ImeWorkInFlight() const {
+  return composition_ != nullptr || engine_pending_ || provider_composition_active_ ||
+         provider_pending_.load() || registration_mode_ || !deferred_provider_keys_.empty() ||
+         realtime_frontend_.composing() || local_conversion_.active() ||
+         provider_conversion_retry_ || inline_epoch_ != 0 || preedit_episode_;
+}
+
 void TextService::HandleInlineEvent() {
   InlinePreedit::ModeRequest request{};
   if (inline_channel_.TakeModeRequest(&request)) requested_inline_mode_ = std::move(request);
+  // A command-state modal editor would run committed text as commands, so
+  // in-flight IME work is abandoned (never committed), keeping the idle
+  // mode. A confirmed commit edit that already started is left to finish;
+  // StateSessionExecuted re-posts this event while a mode request is held.
+  if (inline_channel_.Context() == ModalContext::Command && ImeWorkInFlight() &&
+      !ConfirmedEditInFlight())
+    ForceCancelComposition(active_context_, kana_mode_);
   ApplyRequestedInlineMode();
   if (!inline_epoch_ || !thread_manager_) return;
   RECT caret{};

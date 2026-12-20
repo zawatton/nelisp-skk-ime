@@ -19,6 +19,47 @@ Customize =nelisp-ime-emacs-open-states=, =nelisp-ime-emacs-poll-interval=
 and =nelisp-ime-emacs-mode-line=. Registry polling only reads while a frame
 has focus. Keep Emacs DDSKK disabled when using TSF.
 
+** Modal editors (Evil, meow, others)
+The library has no dependency on a modal editor. =nelisp-ime-emacs-modal-state-functions=
+lists functions that return the current buffer's state symbol, or nil when
+their editor is off there; the first non-nil value wins. The default handles
+Evil and meow. A state in =nelisp-ime-emacs-open-states= (=insert=, =replace=)
+opens the IME; one in =nelisp-ime-emacs-command-states= (=normal visual motion
+operator keypad beacon=) is a command context. The selected buffer's context is
+published to native clients that announce =context=: =command= (keys pass
+through), =insert= (ESC leaves the state) or =text= (no modal state, isearch,
+or a state in neither list). Clients that announce only =evil= still get
+=EVIL 1= for command and =EVIL 0= otherwise.
+
+When the IME consumes an ESC to cancel a composition in an =insert= context,
+Emacs queues the event =escape=, so your own binding leaves the state in Evil,
+meow or anything else. Set =nelisp-ime-emacs-escape-leaves-insert= to nil to
+turn this off. =nelisp-ime-emacs-closed-style= is =close= (default) or =latin=:
+with =latin=, command states keep the IME open and request SKK latin mode
+instead of closing it (a new client in a command context is told as well). An
+open-mode function (=nelisp-ime-emacs-open-mode-function=) is still how an
+insert entry chooses its own mode.
+
+A meow setup needs no more than:
+#+begin_src emacs-lisp
+(require 'nelisp-ime-emacs)
+(setq nelisp-ime-emacs-closed-style 'latin) ; optional
+(nelisp-ime-emacs-mode 1)
+#+end_src
+The mode listens on =meow-switch-state-hook=. To connect another modal
+package, add a function returning its state symbol to
+=nelisp-ime-emacs-modal-state-functions=, adjust the two state lists, and put
+=nelisp-ime-emacs-state-changed= (it ignores its arguments) on that package's
+state-change hook:
+#+begin_src emacs-lisp
+(add-to-list 'nelisp-ime-emacs-modal-state-functions
+             (lambda () (and (bound-and-true-p my-modal-mode) my-modal-state)))
+(add-to-list 'nelisp-ime-emacs-command-states 'my-command)
+(add-hook 'my-modal-state-hook #'nelisp-ime-emacs-state-changed)
+#+end_src
+The context is also published after each command, after a state hook, and
+when a minibuffer or isearch starts or ends.
+
 Once, import these settings (the library cannot write the registry):
 #+begin_src conf
 Windows Registry Editor Version 5.00

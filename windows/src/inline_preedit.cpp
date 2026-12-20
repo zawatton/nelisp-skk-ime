@@ -84,6 +84,7 @@ void InlinePreedit::Stop() {
   stop_ = true;
   if (worker_.joinable()) worker_.join();
   epoch_ = 0;
+  context_.store(ModalContext::Text, std::memory_order_release);
 }
 bool InlinePreedit::Publish(uint64_t epoch, const std::wstring& text, size_t cursor) {
   std::lock_guard lock(mutex_);
@@ -132,11 +133,22 @@ bool InlinePreedit::ReplyMode(uint64_t epoch, const std::wstring& mode) {
   updates_.push_back({Update::ModeApplied, mode, 0, {}});
   return true;
 }
+bool InlinePreedit::ReportEscape(uint64_t epoch) {
+  std::lock_guard lock(mutex_);
+  if (!epoch || epoch != epoch_ || Context() != ModalContext::Insert ||
+      updates_.size() >= 64) return false;
+  updates_.push_back({Update::Escape, {}, 0, {}});
+  return true;
+}
 void InlinePreedit::Run() {
   WSADATA startup{};
   if (WSAStartup(MAKEWORD(2, 2), &startup)) return;
   uint64_t generation = 0;
   ULONGLONG next_discovery = 0;
+  // An older Emacs package rejects HELLO words it does not know by closing
+  // the socket before OK. Alternate between the capability HELLO and the
+  // plain one on each such pre-authentication rejection.
+  bool legacy_hello = false;
   while (!stop_) {
     if (GetTickCount64() < next_discovery) { Sleep(20); continue; }
     next_discovery = GetTickCount64() + 1000;
@@ -162,8 +174,10 @@ void InlinePreedit::Run() {
       getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length);
       failed = error != 0; connected = 0;
     }
-    std::string outbound = "HELLO 1 " + token + " " + std::to_string(GetCurrentProcessId()) + "\n";
+    std::string outbound = "HELLO 1 " + token + " " + std::to_string(GetCurrentProcessId()) +
+        (legacy_hello ? "" : " context") + "\n";
     std::string incoming;
+    bool rejected = false;
     bool authenticated = false;
     uint64_t sequence = 0, connection_epoch = 0;
     deadline = GetTickCount64() + 1000;
@@ -180,6 +194,7 @@ void InlinePreedit::Run() {
         if (have) {
           outbound = update.kind == Update::ModeApplied
               ? "MODE-APPLIED " + Encode(update.text) + "\n"
+              : update.kind == Update::Escape ? "ESCAPE\n"
               : update.kind == Update::Pair
               ? "PAIR " + std::to_string(++sequence) + " " + Encode(update.text) +
                 " " + Encode(update.closer) + "\n"
@@ -196,7 +211,7 @@ void InlinePreedit::Run() {
       }
       if (!Ready(socket, false)) continue;
       char buffer[1024]; int count = recv(socket, buffer, sizeof(buffer), 0);
-      if (count <= 0) break;
+      if (count <= 0) { rejected = !authenticated; break; }
       incoming.append(buffer, count);
       if (incoming.size() > 4096) break;
       size_t end;
@@ -206,6 +221,7 @@ void InlinePreedit::Run() {
           if (line != "OK 1" && line != "OK 1 pair") { failed = true; break; }
           { std::lock_guard lock(mutex_);
             updates_.clear(); caret_valid_ = false; pair_capable_ = line == "OK 1 pair";
+            context_.store(ModalContext::Text, std::memory_order_release);
             connection_epoch = ++generation; epoch_ = connection_epoch;
           }
           authenticated = true;
@@ -216,6 +232,16 @@ void InlinePreedit::Run() {
             }
             PostMessageW(notify_, message_, 0, 0);
             continue;
+          }
+          if (line == "CONTEXT" || line.compare(0, 8, "CONTEXT ") == 0) {
+            const std::string operand = line.size() > 8 ? line.substr(8) : std::string();
+            const ModalContext next = operand == "command" ? ModalContext::Command
+                : operand == "insert" ? ModalContext::Insert
+                : operand == "text" ? ModalContext::Text : context_.load();
+            const bool known = operand == "command" || operand == "insert" || operand == "text";
+            if (known && context_.exchange(next, std::memory_order_acq_rel) != next)
+              PostMessageW(notify_, message_, 0, 0);
+            continue;  // unknown operands are ignored, the connection stays
           }
           std::istringstream input(line); std::string command, extra;
           long x, y, height;
@@ -230,6 +256,9 @@ void InlinePreedit::Run() {
       }
     }
     { std::lock_guard lock(mutex_); epoch_ = 0; mode_request_ = {}; updates_.clear(); caret_valid_ = false; pair_capable_ = false; }
+    context_.store(ModalContext::Text, std::memory_order_release);
+    if (rejected) legacy_hello = !legacy_hello;
+    else if (authenticated) legacy_hello = false;  // retry capabilities after a good session
     closesocket(socket);
     if (authenticated && !stop_) PostMessageW(notify_, message_, 0, 0);
   }
