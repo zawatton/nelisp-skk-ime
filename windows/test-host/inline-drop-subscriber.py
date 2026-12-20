@@ -23,5 +23,5 @@ with socket.socket() as server:
                 log.write(line)
                 log.flush()
                 if line.startswith('HELLO'):
-                    assert line == f'HELLO 1 {token} {pid}\n', line
+                    assert line in (f'HELLO 1 {token} {pid}\n', f'HELLO 1 {token} {pid} context\n'), line
                     connection.sendall(b'OK 1\nCARET 321 456 23\n')

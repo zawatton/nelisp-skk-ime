@@ -72,6 +72,7 @@ param(
   [string]$RepositoryPath = "",
   [string]$InputMethod = "",
   [string]$MethodStagePath = "",
+  [string]$InputMethodCatalogPath = "",
   [string]$DictionaryFilesPath = "",
   [string]$RomajiProbePath = "",
   [switch]$RomajiRulesOnly,
@@ -262,7 +263,7 @@ if ($CoreDllPath) {
 }
 if ($InputMethod) {
   foreach ($entry in @{InputMethodTransport='quail';InputMethod=$InputMethod;
-                       InputMethodCatalog=(Join-Path $repository 'input-methods.ini')}.GetEnumerator()) {
+                       InputMethodCatalog=$(if ($InputMethodCatalogPath) { [IO.Path]::GetFullPath($InputMethodCatalogPath) } else { Join-Path $repository 'input-methods.ini' })}.GetEnumerator()) {
     New-ItemProperty -Path $regPath -Name $entry.Key -Value $entry.Value -PropertyType String -Force | Out-Null
   }
   $env:NATIVEIME_TEST_METHOD_STAGE = $MethodStagePath

@@ -77,6 +77,14 @@ target_compile_options(nativeime-state-mirror-notify-test PRIVATE /W4 /permissiv
 target_link_libraries(nativeime-state-mirror-notify-test PRIVATE nativeime-local-index ws2_32 advapi32 user32)
 nativeime_test(nativeime-state-mirror-notify-test)
 set_tests_properties(nativeime-state-mirror-notify-test PROPERTIES TIMEOUT 30)
+add_executable(nativeime-inline-preedit-test test-host/inline_preedit_test.cpp src/inline_preedit.cpp)
+target_include_directories(nativeime-inline-preedit-test PRIVATE src)
+target_compile_features(nativeime-inline-preedit-test PRIVATE cxx_std_20)
+target_compile_definitions(nativeime-inline-preedit-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(nativeime-inline-preedit-test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(nativeime-inline-preedit-test PRIVATE ws2_32 user32)
+nativeime_test(nativeime-inline-preedit-test)
+set_tests_properties(nativeime-inline-preedit-test PROPERTIES TIMEOUT 120)
 add_executable(ddskk-engine-protocol-test
   test/engine_protocol_test.cpp
   src/engine_protocol.cpp)
@@ -161,6 +169,18 @@ add_test(NAME ddskk-candidate-action-legacy-test COMMAND powershell -NoProfile -
 add_test(NAME ddskk-candidate-enrichment-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
     -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
     -Executable $<TARGET_FILE:ddskk-candidate-action-test> enrichment)
+add_test(NAME ddskk-quail-q-deadline-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> quail-q-deadline)
+add_test(NAME ddskk-quail-quit-recovery-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> quail-quit-recovery)
+add_test(NAME ddskk-quail-watchdog-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> quail-watchdog)
+add_test(NAME ddskk-modal-context-test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/test/run-isolated-test.ps1"
+    -Executable $<TARGET_FILE:ddskk-candidate-action-test> modal-context)
 
 set(NATIVEIME_REGISTRATION_SERVICE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/text_service.cpp" CACHE FILEPATH "Registration/navigation witness service source")
 set(NATIVEIME_REGISTRATION_SOURCES ${NATIVEIME_CORE_SOURCES})

@@ -6,6 +6,10 @@
 (defvar evil-state 'normal)
 (defvar evil-insert-state-entry-hook)
 (defvar evil-normal-state-entry-hook)
+(defvar meow-mode nil)
+(defvar meow--current-state 'normal)
+(defvar meow-switch-state-hook nil)
+(defvar isearch-mode nil)
 
 (ert-deftest nelisp-ime-emacs-legacy-writer-drift-repair ()
   "An independent cursor writer must not leave a stale managed color."
@@ -353,7 +357,7 @@
       (with-temp-buffer
         (setq-local evil-state 'normal)
         (let ((description (nelisp-ime-emacs-describe)))
-          (should (string-match-p "Evil state: insert" description))
+          (should (string-match-p "Modal state: insert" description))
           (should (string-match-p "desired IME: open; actual IME: closed; published mode: latin"
                                   description)))))
     (should (string-match-p "published mode: unavailable" (nelisp-ime-emacs-describe)))))
@@ -594,12 +598,12 @@
             (dolist (hook '(buffer-list-update-hook
                            window-selection-change-functions window-buffer-change-functions))
               (should-not (memq #'nelisp-ime-emacs--state-entry (symbol-value hook))))
-            (should (memq #'nelisp-ime-emacs--state-entry evil-insert-state-entry-hook))
+            (should (memq #'nelisp-ime-emacs-state-changed evil-insert-state-entry-hook))
             (should-not calls))
         (nelisp-ime-emacs-mode -1))
       (should-not nelisp-ime-emacs--timer)
       (should-not (memq #'nelisp-ime-emacs--coalesce-commit post-self-insert-hook))
-      (should-not (memq #'nelisp-ime-emacs--state-entry evil-normal-state-entry-hook)))))
+      (should-not (memq #'nelisp-ime-emacs-state-changed evil-normal-state-entry-hook)))))
 
 (ert-deftest nelisp-ime-emacs-org-source-predicate ()
   (require 'org)
@@ -653,7 +657,7 @@
             (run-hooks 'evil-insert-state-entry-hook)
             (should (car calls)))
         (dolist (state '(normal insert replace visual motion operator emacs))
-          (remove-hook (intern (format "evil-%s-state-entry-hook" state)) #'nelisp-ime-emacs--state-entry)))))))
+          (remove-hook (intern (format "evil-%s-state-entry-hook" state)) #'nelisp-ime-emacs-state-changed)))))))
 
 (ert-deftest nelisp-ime-emacs-selected-buffer-transitions ()
   (let ((nelisp-ime-emacs-mode t) (evil-local-mode t) (evil-state 'insert)
@@ -677,7 +681,7 @@
             (should (equal calls '(nil t))))
         (dolist (state '(normal insert replace visual motion operator emacs))
           (remove-hook (intern (format "evil-%s-state-entry-hook" state))
-                       #'nelisp-ime-emacs--state-entry))))))
+                       #'nelisp-ime-emacs-state-changed))))))
 
 (ert-deftest nelisp-ime-emacs-open-mode-once-per-context ()
   (let ((nelisp-ime-emacs-open-mode-function (lambda () 'latin))
@@ -686,6 +690,7 @@
         (nelisp-ime-emacs--inline-client 'client) sent)
     (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
               ((symbol-function 'process-get) (lambda (&rest _) t))
+              ((symbol-function 'process-put) #'ignore)
               ((symbol-function 'nelisp-ime-emacs--inline-send)
                (lambda (_client text) (push text sent) t)))
       (nelisp-ime-emacs--request-open-mode t)
@@ -732,3 +737,252 @@
         (nelisp-ime-emacs--state-entry))
       (should (equal calls '(nil t)))
       (should-not nelisp-ime-emacs--pending-open-mode)))))
+
+(ert-deftest nelisp-ime-emacs-operator-state-is-command-context ()
+  "Operator-pending state is a command context, so `dd' reaches Evil."
+  (with-temp-buffer
+    (let ((window (selected-window)) (old (window-buffer (selected-window))))
+      (unwind-protect
+          (progn
+            (set-window-buffer window (current-buffer))
+            (setq-local evil-local-mode t)
+            (dolist (state '(normal visual motion operator))
+              (setq-local evil-state state)
+              (should (nelisp-ime-emacs--command-context-p)))
+            (dolist (state '(insert replace emacs))
+              (setq-local evil-state state)
+              (should-not (nelisp-ime-emacs--command-context-p))))
+        (set-window-buffer window old)))))
+
+;;; Modal context: Evil, meow and custom state functions.
+
+(defmacro nelisp-ime-emacs-test--in-buffer (&rest body)
+  "Run BODY in a temp buffer shown in the selected window."
+  (declare (indent 0) (debug t))
+  `(with-temp-buffer
+     (let ((window (selected-window)) (old (window-buffer (selected-window))))
+       (unwind-protect
+           (progn (set-window-buffer window (current-buffer)) ,@body)
+         (set-window-buffer window old)))))
+
+(ert-deftest nelisp-ime-emacs-context-evil ()
+  (nelisp-ime-emacs-test--in-buffer
+    (should (eq (nelisp-ime-emacs--context) 'text))
+    (setq-local evil-local-mode t)
+    (dolist (case '((normal . command) (visual . command) (motion . command)
+                    (operator . command) (insert . insert) (replace . insert)
+                    (emacs . text)))
+      (setq-local evil-state (car case))
+      (should (eq (nelisp-ime-emacs--context) (cdr case)))
+      (should (eq (nelisp-ime-emacs--command-context-p) (eq (cdr case) 'command))))
+    (setq-local evil-local-mode nil)
+    (should (eq (nelisp-ime-emacs--context) 'text))))
+
+(ert-deftest nelisp-ime-emacs-context-meow ()
+  (nelisp-ime-emacs-test--in-buffer
+    (setq-local meow--current-state 'normal)
+    ;; The state alone does not count while meow is off in this buffer.
+    (should (eq (nelisp-ime-emacs--context) 'text))
+    (setq-local meow-mode t)
+    (dolist (case '((normal . command) (motion . command) (keypad . command)
+                    (beacon . command) (insert . insert) (unknown . text)))
+      (setq-local meow--current-state (car case))
+      (should (eq (nelisp-ime-emacs--context) (cdr case))))
+    (should (eq (nelisp-ime-emacs--state) 'unknown))
+    (setq-local meow--current-state 'insert)
+    (should (nelisp-ime-emacs--desired-open))
+    (setq-local meow--current-state 'normal)
+    (should-not (nelisp-ime-emacs--desired-open))))
+
+(ert-deftest nelisp-ime-emacs-context-custom-function-and-options ()
+  (nelisp-ime-emacs-test--in-buffer
+    (let ((nelisp-ime-emacs-modal-state-functions (list (lambda () 'edit))))
+      (should (eq (nelisp-ime-emacs--context) 'text))
+      (let ((nelisp-ime-emacs-command-states '(edit)))
+        (should (eq (nelisp-ime-emacs--context) 'command)))
+      (let ((nelisp-ime-emacs-open-states '(edit)))
+        (should (eq (nelisp-ime-emacs--context) 'insert))
+        (let ((nelisp-ime-emacs-escape-leaves-insert nil))
+          (should (eq (nelisp-ime-emacs--context) 'text))
+          (should (nelisp-ime-emacs--desired-open)))))
+    ;; The first non-nil function wins.
+    (let ((nelisp-ime-emacs-modal-state-functions
+           (list #'ignore (lambda () 'normal) (lambda () 'insert))))
+      (should (eq (nelisp-ime-emacs--context) 'command)))))
+
+(ert-deftest nelisp-ime-emacs-context-isearch-is-text ()
+  (nelisp-ime-emacs-test--in-buffer
+    (setq-local evil-local-mode t)
+    (dolist (state '(normal insert))
+      (setq-local evil-state state)
+      (setq-local isearch-mode nil)
+      (should-not (eq (nelisp-ime-emacs--context) 'text))
+      (setq-local isearch-mode " Isearch")
+      (should (eq (nelisp-ime-emacs--context) 'text)))))
+
+(ert-deftest nelisp-ime-emacs-context-change-invalidates-hint-by-command-bit ()
+  (nelisp-ime-emacs-test--in-buffer
+    (let ((nelisp-ime-emacs--command-bit nil)
+          (nelisp-ime-emacs--mode-hint "hiragana")
+          (nelisp-ime-emacs--inline-connections nil))
+      (setq-local evil-local-mode t evil-state 'insert)
+      (nelisp-ime-emacs--note-context)
+      (should nelisp-ime-emacs--mode-hint)
+      (setq-local evil-state 'emacs)             ; insert -> text
+      (nelisp-ime-emacs--note-context)
+      (should nelisp-ime-emacs--mode-hint)
+      (setq-local evil-state 'normal)            ; text -> command
+      (nelisp-ime-emacs--note-context)
+      (should-not nelisp-ime-emacs--mode-hint)
+      (setq nelisp-ime-emacs--mode-hint "latin")
+      (setq-local evil-state 'insert)            ; command -> insert
+      (nelisp-ime-emacs--note-context)
+      (should-not nelisp-ime-emacs--mode-hint))))
+
+(ert-deftest nelisp-ime-emacs-modal-hooks-enable-disable ()
+  (nelisp-ime-emacs-test--with-selection
+    (dolist (hook '(minibuffer-setup-hook isearch-mode-hook isearch-mode-end-hook
+                    post-command-hook))
+      (should (memq #'nelisp-ime-emacs--check-context (symbol-value hook))))
+    (should (memq #'nelisp-ime-emacs-state-changed meow-switch-state-hook))
+    (should (memq #'nelisp-ime-emacs-state-changed evil-insert-state-entry-hook))
+    (nelisp-ime-emacs-mode -1)
+    (dolist (hook '(minibuffer-setup-hook isearch-mode-hook isearch-mode-end-hook
+                    post-command-hook meow-switch-state-hook
+                    evil-insert-state-entry-hook evil-normal-state-entry-hook))
+      (should-not (memq #'nelisp-ime-emacs--check-context (symbol-value hook)))
+      (should-not (memq #'nelisp-ime-emacs-state-changed (symbol-value hook))))))
+
+(ert-deftest nelisp-ime-emacs-meow-switch-state-hook-follows-state ()
+  (nelisp-ime-emacs-test--with-selection
+    (with-temp-buffer
+      (set-window-buffer (selected-window) (current-buffer))
+      (setq-local meow-mode t meow--current-state 'insert)
+      (run-hook-with-args 'meow-switch-state-hook 'insert)
+      (should (equal calls '(t)))
+      (setq-local meow--current-state 'normal)
+      (run-hook-with-args 'meow-switch-state-hook 'normal)
+      (should (equal calls '(nil t)))
+      ;; A state change in another buffer never touches the IME.
+      (with-temp-buffer
+        (setq-local meow-mode t meow--current-state 'insert)
+        (nelisp-ime-emacs-state-changed 'insert))
+      (should (equal calls '(nil t))))))
+
+;;; closed-style latin
+
+(defmacro nelisp-ime-emacs-test--with-latin (&rest body)
+  "Run BODY with `latin' style and one fake client collecting sent lines."
+  (declare (indent 0) (debug t))
+  `(nelisp-ime-emacs-test--with-selection
+     (let* ((nelisp-ime-emacs-closed-style 'latin)
+            (nelisp-ime-emacs--open-mode-context nil)
+            (nelisp-ime-emacs--pending-open-mode nil)
+            (nelisp-ime-emacs--latin-context nil)
+            (nelisp-ime-emacs--mode-hint nil)
+            (client (make-pipe-process :name "fake-latin-client" :noquery t))
+            (clients (list client)) sent
+            (other (generate-new-buffer " *ime-normal2*")))
+       (with-current-buffer other
+         (setq-local evil-local-mode t evil-state 'normal))
+       (unwind-protect
+           (cl-letf (((symbol-function 'nelisp-ime-emacs--inline-authenticated-clients)
+                      (lambda () clients))
+                     ((symbol-function 'nelisp-ime-emacs--inline-send)
+                      (lambda (_client text) (push text sent) t)))
+             ,@body)
+         (delete-process client)
+         (kill-buffer other)))))
+
+(ert-deftest nelisp-ime-emacs-latin-style-keeps-open-and-sends-once ()
+  (nelisp-ime-emacs-test--with-latin
+    (nelisp-ime-emacs--reconcile)
+    (should (equal sent '("MODE latin\n")))
+    (should (eq actual t))
+    (should (equal calls '(t)))
+    ;; Nothing changed: no resend, however often reconcile runs.
+    (dotimes (_ 3) (nelisp-ime-emacs--reconcile))
+    (should (equal sent '("MODE latin\n")))
+    ;; Another command buffer is another place: latin is sent again.
+    (set-window-buffer (selected-window) other)
+    (nelisp-ime-emacs--reconcile)
+    (should (= (length sent) 2))
+    (dotimes (_ 3) (nelisp-ime-emacs--reconcile))
+    (should (= (length sent) 2))
+    ;; Insert opens (the IME was open, so only the request context moves).
+    (set-window-buffer (selected-window) insert-buffer)
+    (nelisp-ime-emacs--reconcile)
+    (should-not nelisp-ime-emacs--latin-context)
+    (should (= (length sent) 2))
+    (should (eq actual t))
+    ;; Back to a command buffer asks for latin again.
+    (set-window-buffer (selected-window) other)
+    (nelisp-ime-emacs--reconcile)
+    (should (= (length sent) 3))))
+
+(ert-deftest nelisp-ime-emacs-latin-style-state-entry-and-insert-mode-request ()
+  (nelisp-ime-emacs-test--with-latin
+    (let ((nelisp-ime-emacs-open-mode-function (lambda () 'kana)))
+      (with-current-buffer normal-buffer (nelisp-ime-emacs--state-entry))
+      (should (equal sent '("MODE latin\n")))
+      (should (equal calls '(t)))
+      (set-window-buffer (selected-window) insert-buffer)
+      (with-current-buffer insert-buffer (nelisp-ime-emacs--state-entry))
+      ;; The insert entry asks for its own mode again.
+      (should (equal sent '("MODE kana\n" "MODE latin\n")))
+      (should-not nelisp-ime-emacs--latin-context))))
+
+(ert-deftest nelisp-ime-emacs-latin-style-pending-until-client ()
+  (nelisp-ime-emacs-test--with-latin
+    (setq clients nil)
+    (nelisp-ime-emacs--reconcile)
+    (should (eq nelisp-ime-emacs--pending-open-mode 'latin))
+    (should-not sent)
+    ;; The per-command check with no desired opening keeps the request.
+    (let ((nelisp-ime-emacs-open-mode-function (lambda () 'kana)))
+      (nelisp-ime-emacs--request-open-mode nil))
+    (should (eq nelisp-ime-emacs--pending-open-mode 'latin))
+    (should-not nelisp-ime-emacs--open-mode-context)
+    (setq clients (list client))
+    (nelisp-ime-emacs--send-open-mode)
+    (should (equal sent '("MODE latin\n")))
+    (should-not nelisp-ime-emacs--pending-open-mode)
+    ;; An unsent latin request never outlives an opening.
+    (setq clients nil)
+    (set-window-buffer (selected-window) other)
+    (nelisp-ime-emacs--reconcile)
+    (should (eq nelisp-ime-emacs--pending-open-mode 'latin))
+    (set-window-buffer (selected-window) insert-buffer)
+    (nelisp-ime-emacs--reconcile)
+    (should-not nelisp-ime-emacs--pending-open-mode)))
+
+(ert-deftest nelisp-ime-emacs-close-style-unchanged ()
+  (nelisp-ime-emacs-test--with-latin
+    (let ((nelisp-ime-emacs-closed-style 'close))
+      (set-window-buffer (selected-window) insert-buffer)
+      (nelisp-ime-emacs--reconcile)
+      (set-window-buffer (selected-window) normal-buffer)
+      (nelisp-ime-emacs--reconcile)
+      (should (equal (reverse calls) '(t nil)))
+      (should-not actual)
+      (should-not sent))))
+
+(ert-deftest nelisp-ime-emacs-latin-style-returns-from-isearch ()
+  "Kana chosen in isearch does not survive the return to a command state."
+  (let ((nelisp-ime-emacs-closed-style 'latin) (nelisp-ime-emacs--command-bit nil)
+        (nelisp-ime-emacs--latin-context nil) (nelisp-ime-emacs--open-mode-context nil)
+        (nelisp-ime-emacs--pending-open-mode nil) (requests 0))
+    (with-temp-buffer
+      (save-window-excursion
+        (set-window-buffer (selected-window) (current-buffer))
+        (setq-local evil-local-mode t evil-state 'normal)
+        (cl-letf (((symbol-function 'nelisp-ime-emacs--request-latin)
+                   (lambda () (cl-incf requests))))
+          (nelisp-ime-emacs--check-context)
+          (setq-local isearch-mode t)
+          (nelisp-ime-emacs--check-context)
+          (should (= requests 0))
+          (setq-local isearch-mode nil)
+          (nelisp-ime-emacs--check-context)
+          (nelisp-ime-emacs--check-context)
+          (should (= requests 1)))))))

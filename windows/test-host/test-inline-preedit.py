@@ -100,7 +100,7 @@ def main():
     p = argparse.ArgumentParser()
     for name in ('dll', 'core', 'tsf-host', 'engine-host', 'runtime', 'artifacts'):
         p.add_argument('--' + name, required=True)
-    p.add_argument('--case', choices=('inline', 'missing', 'wrong', 'drop', 'emacs', 'pair', 'pair-legacy', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-provider-restored', 'emacs-registration-nested'), default='inline')
+    p.add_argument('--case', choices=('inline', 'missing', 'wrong', 'drop', 'emacs', 'pair', 'pair-legacy', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-modal', 'emacs-provider-restored', 'emacs-registration-nested'), default='inline')
     p.add_argument('--custom-symbol-rules', action='store_true')
     p.add_argument('--map-during-reading', action='store_true')
     p.add_argument('--key-gap', type=int, choices=(0, 10, 20), default=0)
@@ -108,6 +108,8 @@ def main():
                    help='Deliver the vowel through a context tear-off with the same COM identity')
     p.add_argument('--selection-unavailable', action='store_true',
                    help='Model an IMM32 host that rejects explicit caret selection')
+    p.add_argument('--input-method', default='', help='Run through the Quail transport')
+    p.add_argument('--input-method-catalog', default='')
     p.add_argument('--cold-load', type=int, default=45)
     p.add_argument('--local-conversion', action='store_true')
     p.add_argument('--repository', default=None)
@@ -162,7 +164,7 @@ def main():
                 return
             while not done.is_set() and not pidfile.exists():
                 time.sleep(.02)
-            if done.is_set() or args.case in ('missing', 'emacs', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-provider-restored', 'emacs-registration-nested'):
+            if done.is_set() or args.case in ('missing', 'emacs', 'pair-down', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-modal', 'emacs-provider-restored', 'emacs-registration-nested'):
                 return
             pid = int(pidfile.read_text())
             published_token = 'f' * 32 if args.case == 'wrong' else token
@@ -190,9 +192,9 @@ def main():
                             lines.append(line)
                             if line.startswith('HELLO'):
                                 if args.case == 'wrong':
-                                    assert line == f'HELLO 1 {published_token} {pid}', line
+                                    assert line in (f'HELLO 1 {published_token} {pid}', f'HELLO 1 {published_token} {pid} context'), line
                                     break
-                                assert line == f'HELLO 1 {token} {pid}', line
+                                assert line in (f'HELLO 1 {token} {pid}', f'HELLO 1 {token} {pid} context'), line
                                 conn.sendall(b'OK 1 pair\nCARET 321 456 23\n' if args.case == 'pair'
                                              else b'OK 1\nCARET 321 456 23\n')
                         if args.case == 'wrong':
@@ -260,6 +262,12 @@ def main():
                   'N a i SPACE WAIT100 ENTER SETTLE8000:END WAIT500')
     if args.case == 'emacs-open-mode':
         script = 'IMEOFF WAIT2500 CLIENT IMEON WAIT100 CLIENT n a i WAIT100 CLIENT CTRLJ WAIT100 CLIENT n a i WAIT100 CLIENT ENTER SETTLE8000:END WAIT500'
+    if args.case == 'emacs-modal':
+        # The subscriber leaves insert state on the reported ESC and enters
+        # it again four seconds later; the keys in between are commands.
+        script = ('IMEOFF WAIT2500 IMEON WAIT1500 k a WAIT1500 CLIENT CTRLJ WAIT1000 '
+                  'N a i WAIT1500 ESC WAIT1500 CLIENT k a CTRLJ '
+                  'WAIT500 CLIENT WAIT4000 CLIENT k a WAIT1500 CLIENT SETTLE8000:END WAIT500')
     if args.q_regression:
         assert args.case == 'emacs' and not args.cycle_regression
         script = ('WAIT2500 K a n a q SETTLE30000:q '
@@ -281,8 +289,11 @@ def main():
     command += ['-DebugLog']
     if args.case == 'emacs-provider-restored':
         command[command.index('-Script') + 1] = 'KEYGAP0 WAIT2500 N a i SPACE WAIT4000 LEFT WAIT100 a ASYNCWRITE SPACE ASYNCFLUSH ENTER SETTLE8000:END'
-    if args.case == 'emacs-open-mode':
+    if args.case in ('emacs-open-mode', 'emacs-modal'):
         command += ['-PublishState']
+    if args.input_method:
+        command += ['-InputMethod', args.input_method,
+                    '-InputMethodCatalogPath', str(Path(args.input_method_catalog).resolve())]
     if args.local_conversion:
         command += ['-LocalConversion', '1']
     env = os.environ.copy()
@@ -302,6 +313,7 @@ def main():
     if args.cycle_regression:
         env['NATIVEIME_TEST_CANDIDATE_CONTROL_FAIL_MS'] = '1600'
     env['INLINE_TEST_OPEN_MODE'] = 'latin' if args.case == 'emacs-open-mode' else ''
+    env['INLINE_TEST_MODAL'] = '1' if args.case == 'emacs-modal' else ''
     env['INLINE_TEST_PIDFILE'] = str(pidfile)
     env['NELISP_IME_INLINE_DIR'] = str(directory)
     env['INLINE_TEST_PAIR'] = ('2' if args.case == 'emacs-nested-pair'
@@ -351,7 +363,7 @@ def main():
             observer = subprocess.Popen([os.sys.executable,
                 str(root / 'windows/test-host/candidate-window-observer.py'),
                 str(directory), str(artifacts), caret_map])
-        if args.case in ('emacs', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-provider-restored', 'emacs-registration-nested'):
+        if args.case in ('emacs', 'emacs-pair', 'emacs-accept-queue', 'emacs-nested-pair', 'emacs-okuri', 'emacs-navigation', 'emacs-fast-typeahead', 'emacs-open-mode', 'emacs-modal', 'emacs-provider-restored', 'emacs-registration-nested'):
             # Same prefix required for every PowerShell launch of Emacs.
             emacs_command = "$env:HOME=[Environment]::GetFolderPath('UserProfile'); emacs -Q --batch -L emacs -l windows/test-host/inline-emacs-subscriber.el"
             emacs = subprocess.Popen(['powershell', '-NoProfile', '-Command', emacs_command], cwd=root, env=env)
@@ -419,6 +431,24 @@ def main():
         times = registration_timing_report(host_text, debug)
         assert times and max(times) <= 25000, times
         print(f'PASS real Emacs nested registration checkpoints=6 callbacks={len(times)} max_us={max(times)} cleanup=confirmed')
+        return
+    if args.case == 'emacs-modal':
+        states = re.findall(r'^CLIENT mode=(\S+) open=(\d+) composing=(\d+)', host_text, re.MULTILINE)
+        assert len(states) == 5, states
+        reference, escaped, commands, entered, typed = states
+        assert escaped == ('latin', '1', '0') and commands == ('latin', '1', '0'), states
+        assert entered == ('hiragana', '1', '0') and typed == reference, states
+        rendered = (directory / 'emacs.log').read_text(encoding='utf-8')
+        assert rendered.count('ESCAPE\n') == 1, rendered
+        command_state = rendered.split('STATE normal\n')[1].split('STATE insert\n')[0]
+        assert 'MODEACK MODE-APPLIED latin' in command_state, rendered
+        assert 'RENDER' not in command_state, 'A key typed in command state was consumed as kana'
+        assert 'RENDER' in rendered.split('STATE insert\n')[1], rendered
+        # Between ESC and the second entry no key callback reached the IME.
+        section = host_text.split('SCRIPTKEY token=ESC')[1].split('AFTER WAIT4000')[0]
+        assert 'KEYBRANCH' not in section, section
+        assert emacs.returncode == 0
+        print('PASS real Emacs modal context ESC=command+latin commands_unclaimed=1 reentry=kana cleanup=confirmed')
         return
     if args.case == 'emacs-open-mode':
         states = re.findall(r'^CLIENT mode=(\S+) open=(\d+) composing=(\d+) sequence=(\d+)', host_text, re.MULTILINE)
