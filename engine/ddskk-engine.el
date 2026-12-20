@@ -1656,11 +1656,13 @@ kept both \"委託\" and \"委託;任せる\".  The second SPC of a word's first
 conversion then showed the same word again, as if it had not advanced.
 Words already in `skk-henkan-list' and repeats inside CANDIDATES keep
 only their first occurrence."
-  (let ((seen (mapcar #'ddskk-engine--candidate-word
-                      (cl-remove-if-not #'stringp
-                                        (and (boundp 'skk-henkan-list)
-                                             skk-henkan-list))))
-        result)
+  (let (seen result)
+    ;; Plain loop: `cl-remove-if-not' is still an autoload when only this
+    ;; file is loaded, and calling it here failed every conversion with
+    ;; `invalid-function'.
+    (dolist (candidate (and (boundp 'skk-henkan-list) skk-henkan-list))
+      (when (stringp candidate)
+        (push (ddskk-engine--candidate-word candidate) seen)))
     (dolist (candidate candidates)
       (let ((word (ddskk-engine--candidate-word candidate)))
         (unless (member word seen)
