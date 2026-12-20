@@ -327,6 +327,15 @@ itself leaves it while that one request is still being processed."
        (cond
         ((not (equal skk-prefix ""))
          (setq skk-prefix "" skk-current-rule-tree nil))
+        ;; Mirror `skk-delete-backward-char': an empty reading in the
+        ;; marker (▽) state ends henkan mode instead of deleting the marker
+        ;; character alone, which would leave `skk-henkan-mode' on.
+        ((and (eq skk-henkan-mode 'on)
+              (or (integerp skk-henkan-start-point)
+                  (markerp skk-henkan-start-point))
+              (>= skk-henkan-start-point (point)))
+         (setq skk-henkan-count 0)
+         (skk-kakutei))
         ((> (point) (point-min))
          (delete-region (1- (point)) (point)))))
       ('commit
