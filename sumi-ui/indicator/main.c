@@ -338,6 +338,20 @@ static gboolean get_input_anchor(POINT *anchor) {
   return GetCursorPos(anchor);
 }
 
+/* The emoji font also has U+25B6, as a blue button.  Draw the selection
+ * marker with the Japanese UI font instead, so it stays a plain black
+ * triangle.  Unselected rows start with three spaces, also three bytes,
+ * so one fixed range serves both and survives every text update. */
+static void candidate_row_marker_font(GtkWidget *row) {
+  PangoAttrList *attributes = pango_attr_list_new();
+  PangoAttribute *family = pango_attr_family_new("Yu Gothic UI");
+  family->start_index = 0;
+  family->end_index = strlen("▶");
+  pango_attr_list_insert(attributes, family);
+  gtk_label_set_attributes(GTK_LABEL(row), attributes);
+  pango_attr_list_unref(attributes);
+}
+
 static void candidate_rows_init(App *app) {
   for (guint i = 0; i < G_N_ELEMENTS(candidate_rows); ++i) {
     GtkWidget *row = gtk_label_new(i == 10 ? "…" : "");
@@ -350,6 +364,7 @@ static void candidate_rows_init(App *app) {
       gtk_widget_set_margin_top(row, 3);
       gtk_widget_set_margin_bottom(row, 3);
     }
+    if (i >= 1 && i <= 9) candidate_row_marker_font(row);
     gtk_widget_set_visible(row, FALSE);
     gtk_box_append(GTK_BOX(app->candidate_box), row);
   }

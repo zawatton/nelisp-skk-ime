@@ -46,6 +46,22 @@ static GtkWidget *candidate_profile_next_visible(GtkWidget *child) {
   return child;
 }
 
+/* TRUE unless ROW starts with the selection marker drawn by an emoji font. */
+static gboolean candidate_profile_marker_plain(GtkWidget *row) {
+  if (!g_str_has_prefix(gtk_label_get_text(GTK_LABEL(row)), "▶")) return TRUE;
+  PangoLayoutIter *iter = pango_layout_get_iter(gtk_label_get_layout(GTK_LABEL(row)));
+  PangoLayoutRun *run = pango_layout_iter_get_run_readonly(iter);
+  gboolean plain = FALSE;
+  if (run) {
+    PangoFontDescription *font = pango_font_describe(run->item->analysis.font);
+    const char *family = pango_font_description_get_family(font);
+    plain = family && !strstr(family, "Emoji");
+    pango_font_description_free(font);
+  }
+  pango_layout_iter_free(iter);
+  return plain;
+}
+
 /* Independent old-layout oracle, kept outside the timed apply/paint interval.
  * It checks effective row text/order, selection CSS, margins, alignment,
  * resolved font description and GTK natural measurement. It does not prove
@@ -83,6 +99,7 @@ static gboolean candidate_profile_semantics(App *app) {
     gtk_widget_set_margin_start(row, 10); gtk_widget_set_margin_end(row, 14);
     gtk_widget_set_margin_top(row, 3); gtk_widget_set_margin_bottom(row, 3);
     if (i == (guint)app->candidate_index) gtk_widget_add_css_class(row, "heading");
+    candidate_row_marker_font(row);
     gtk_box_append(GTK_BOX(box), row);
   }
   if (app->candidates->len > 9) {
@@ -108,6 +125,7 @@ static gboolean candidate_profile_semantics(App *app) {
         pango_context_get_font_description(gtk_widget_get_pango_context(expected)));
     /* A character without a font is drawn as a box with its hex code. */
     ok &= pango_layout_get_unknown_glyphs_count(gtk_label_get_layout(GTK_LABEL(actual))) == 0;
+    ok &= candidate_profile_marker_plain(actual);
     actual = candidate_profile_next_visible(gtk_widget_get_next_sibling(actual));
   }
   ok &= actual == NULL;

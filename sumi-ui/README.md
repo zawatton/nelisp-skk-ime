@@ -242,7 +242,8 @@ independent hidden layout oracle verifies effective text/order, selection
 CSS, margins, alignment, resolved font descriptions and GTK natural sizes;
 it does not verify physical font rasterization. Every visible row must also
 resolve without unknown glyphs, so a character with no font, such as an emoji
-that Pango's fallback misses, fails the probe.
+that Pango's fallback misses, fails the probe. The selection marker must not
+come from an emoji font.
 
 For paired measurements, preserve an instrumented original reconstruction
 source and compile both variants with `verify/build-candidate-variants.py`.
