@@ -48,6 +48,13 @@
  (equal (gethash (string #x3071 #x3071 #x3071) ddskk-user-jisyo--table)
         (list (string #x3066 #x3059 #x3068)))
  "registered word is learned")
+;; The registration commit's text must not be carried into the next key's
+;; snapshot, or the host inserts the registered word a second time.
+(ddskk-registration-test--check
+ (equal (ddskk-registration-test--request "KEY 97")
+        "STATE hiragana 1 -1 003042 - -1 -")
+ "registered word is not replayed by the next key")
+(ddskk-registration-test--request "CONTROL COMMIT")
 
 (ddskk-registration-test--request "CONTROL CONVERT-KEYS 80,97,112,97,112,105")
 (ddskk-registration-test--request "CONTROL FEED-KEYS 116,101")
