@@ -17,6 +17,8 @@
 
 #include <windows.h>
 
+#include "mode_theme.h"
+
 #include <map>
 #include <string>
 
@@ -53,6 +55,64 @@ struct ModeIndicatorPalette {
 // testable without any window/GDI dependency, mirroring
 // ModeIndicatorLabel().
 ModeIndicatorPalette ModeIndicatorColors(const std::wstring& label);
+
+// ---- Selectable mode themes (DDSKK default / Corvus) -----------------------
+// See mode_theme.h for the registry contract; the preset colors come from the
+// generated mode_theme_palette.h (single source: sumi-ui/indicator/theme-logic.el).
+// ModeIndicatorColors() above stays the legacy, theme-less table (kept for
+// callers and tests that predate themes); the resolver below is what the popup
+// and the shared taskbar palette use.
+enum class ModeIndicatorAppearance { kAuto, kLight, kDark };
+
+struct ModeIndicatorThemeConfig {
+  struct Entry {
+    bool set = false;
+    COLORREF value = 0;
+  };
+  int theme = SKK_THEME_DDSKK;
+  ModeIndicatorAppearance appearance = ModeIndicatorAppearance::kAuto;
+  // Explicit user overrides of the SELECTED theme: [dark][mode][component].
+  // Only valid registry values are stored, so an unset entry always falls back
+  // to the theme default and one mode can never leak into another.
+  Entry overrides[2][SKK_MODE_COUNT][3];
+};
+
+bool operator==(const ModeIndicatorThemeConfig& a, const ModeIndicatorThemeConfig& b);
+inline bool operator!=(const ModeIndicatorThemeConfig& a, const ModeIndicatorThemeConfig& b) {
+  return !(a == b);
+}
+
+// Maps a mode label to SKK_MODE_*: "かな", "カナ", "半カナ", "SKK", "全英",
+// "Abbrev" and the closed "--". Unrecognized labels map to SKK_MODE_LATIN, the
+// same fallback ModeIndicatorColors() uses.
+int ModeIndicatorModeIndex(const std::wstring& label);
+
+// Parses the ModeTheme / ModeAppearance strings (exact lowercase; anything
+// else returns false and leaves *out untouched, i.e. the caller keeps defaults).
+bool ModeIndicatorParseTheme(const wchar_t* text, int* out);
+bool ModeIndicatorParseAppearance(const wchar_t* text, ModeIndicatorAppearance* out);
+
+// Reads ModeTheme, ModeAppearance and the selected theme's ModeColor.* values
+// from an already-open settings key (`key` may be null: pure defaults). Wrong
+// types, wrong sizes, bad strings and values with a non-zero high byte are
+// ignored individually. Never touches any key other than `key`.
+void ModeIndicatorLoadThemeConfig(HKEY key, ModeIndicatorThemeConfig* out);
+
+// Single palette resolver. Precedence per component:
+//   1. explicit ModeColor.<theme>.<variant>.<mode>.<component> value;
+//   2. the generated theme preset for (theme, light|dark, mode).
+// The old ModeColor<Mode> background values stay in the registry but never
+// take part: a selected preset must not be tinted by them.
+ModeIndicatorPalette ModeIndicatorResolvePalette(const ModeIndicatorThemeConfig& config,
+                                                 bool os_dark, int mode);
+
+// Whether the OS apps theme is dark: the HKCU value AppsUseLightTheme under
+// Software/Microsoft/Windows/CurrentVersion/Themes/Personalize is 0 (missing or
+// any other value is light). Tests inject a reader instead of reading the
+// registry; passing null restores the default.
+using ModeIndicatorOsDarkReader = bool (*)();
+bool ModeIndicatorReadOsDark();
+void ModeIndicatorSetOsDarkReader(ModeIndicatorOsDarkReader reader);
 
 // Sources are queried lazily in priority order; failure leaves no usable anchor.
 // Kept injectable so tests can cover unavailable TSF/inline/system carets.
@@ -102,14 +162,30 @@ class ModeIndicator final {
   // for clamping this to CorvusSKK's documented [1, 60000] range.
   void SetDurationMs(DWORD duration_ms);
 
-  // Overrides the built-in ModeIndicatorColors() background for `label`
-  // (e.g. from one of the HKCU\Software\NativeIME\ModeColor* registry
-  // values, a 0x00BBGGRR COLORREF each); the border and text colors are
-  // re-derived from it the same way the built-in defaults are (see
-  // Darken() and the luminance-based text-color flip in
-  // mode_indicator.cpp). A label with no override keeps the built-in
-  // default from ModeIndicatorColors().
+  // Legacy API, retained only for source compatibility. Overrides recorded here
+  // are NOT applied by PaletteForLabel(): a selected DDSKK/Corvus theme resolves
+  // from ModeColor.<theme>.* keys and the generated presets only, and the old
+  // ModeColor<Mode> registry values are no longer loaded into it.
   void SetPaletteOverride(const std::wstring& label, COLORREF background);
+
+  // Drops everything recorded through SetPaletteOverride().
+  void ClearPaletteOverrides();
+
+  // Installs the selected theme/appearance/user overrides and re-reads the OS
+  // appearance once. Returns true when the effective palette inputs changed; a
+  // visible popup is repainted immediately. With kAuto appearance the hidden
+  // popup window is created so OS broadcasts (WM_SETTINGCHANGE
+  // "ImmersiveColorSet", WM_THEMECHANGED) reach this indicator; no polling.
+  bool SetThemeConfig(const ModeIndicatorThemeConfig& config);
+
+  // Called (on the indicator's thread) after an OS appearance change altered
+  // the resolved light/dark variant, so the owner can refresh derived state.
+  // The callback must be cheap and must not re-enter Show().
+  void SetThemeChangedCallback(void (*callback)(void*), void* context);
+
+  // True for the OS broadcasts that can change the apps light/dark setting.
+  // Pure; used by the window procedure and directly testable.
+  static bool IsAppearanceNotification(UINT message, LPARAM lparam);
 
   // Sets the ModeIndicatorScale registry percentage applied to the font
   // height and padding (100 = built-in size, unscaled). The caller
@@ -126,9 +202,9 @@ class ModeIndicator final {
   // Hides the popup immediately, if shown.
   void Hide();
 
-  // Resolves `label` to a palette, applying any override registered via
-  // SetPaletteOverride() (falling back to ModeIndicatorColors()'s built-in
-  // default otherwise). Public so callers that need the exact colors this
+  // Resolves `label` to the selected theme's palette: explicit
+  // ModeColor.<theme>.* values, else the generated preset (legacy
+  // SetPaletteOverride() values are ignored). Public so callers that need the exact colors this
   // indicator would paint -- without re-reading the registry themselves --
   // can reuse it directly; see TextService::CurrentModePalette(), threaded
   // through to the input-mode langbar item's dynamically drawn icon.
@@ -144,6 +220,11 @@ class ModeIndicator final {
   // time, while a real mode (or override) change still frees the old one.
   void EnsureBackgroundBrush(const ModeIndicatorPalette& palette);
   void OnPaint();
+  bool ResolvedDark() const;
+  // Re-reads the OS appearance (bounded: only on a notification or a settings
+  // reload) and, if the resolved variant changed, repaints and notifies.
+  void OnAppearanceNotification();
+  void RefreshVisiblePalette();
   static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam,
                                      LPARAM lparam);
 
@@ -153,6 +234,10 @@ class ModeIndicator final {
   COLORREF background_brush_color_ = 0;
   ModeIndicatorPalette current_palette_ = ModeIndicatorColors(std::wstring());
   std::map<std::wstring, COLORREF> palette_overrides_;
+  ModeIndicatorThemeConfig theme_config_;
+  bool os_dark_ = false;
+  void (*theme_changed_)(void*) = nullptr;
+  void* theme_changed_context_ = nullptr;
   std::wstring label_;
   DWORD duration_ms_ = 3000;
   DWORD scale_percent_ = 100;

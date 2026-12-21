@@ -88,6 +88,12 @@ try {
   }
   Write-Host 'PASS theme-palette-matches-golden-84'
 
+  # The native TSF popup palette header is generated from the same dump; any
+  # drift (hand edit or stale header) fails here.
+  $global:LASTEXITCODE = 0
+  & (Join-Path $PSScriptRoot 'gen-native-palette.ps1') -DumpFile $dumpOut -Check
+  if ($LASTEXITCODE -ne 0) { throw 'windows/src/mode_theme_palette.h drifted from --theme-dump (run sumi-ui/verify/gen-native-palette.ps1)' }
+
   $lines = Invoke-ThemeRun '--theme-pill-selftest' 'theme-pill-selftest'
   if (-not ($lines -contains 'THEME-PILL-SELFTEST-PASS (0 failures)') -or
       -not ($lines -contains 'PASS theme-pill-follows-theme-appearance-override')) { throw 'theme pill self-test did not pass' }

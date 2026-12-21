@@ -160,6 +160,10 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   HRESULT AddLangBarButton();
   void RemoveLangBarButton();
   void LoadSettings();
+  // Popup color theme (ModeTheme/ModeAppearance/ModeColor.*): re-read only when
+  // the settings key changed; see SyncModeTheme()/LoadModeTheme().
+  void SyncModeTheme();
+  void LoadModeTheme();
   struct ProviderSettings {
     std::string engine;
     std::wstring host, executable, repository, pipe;
@@ -439,6 +443,8 @@ class TextService final : public ITfTextInputProcessor, public ITfKeyEventSink,
   // indicator renders. See AddLangBarButton()/RemoveLangBarButton().
   LangBarButton* input_mode_button_ = nullptr;
   ModeIndicator mode_indicator_;
+  HKEY mode_theme_key_ = nullptr;     // watched settings key (change notification armed)
+  HANDLE mode_theme_event_ = nullptr; // auto-reset event signalled by mode_theme_key_
   std::wstring last_mode_label_;
   // The most recent ddskk::EngineState::mode string MaybeShowModeIndicator
   // observed (or empty if none yet). Paired with kana_mode_ everywhere the

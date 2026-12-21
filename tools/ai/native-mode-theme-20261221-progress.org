@@ -1,0 +1,38 @@
+#+TITLE: Native mode popup color themes
+
+* S1 Single palette source
+
+** S1.1 mode_theme.h holds no color literals and includes the generated palette
+cmd: ! grep -E '0x[0-9A-Fa-f]{6}\b|RGB\(' windows/src/mode_theme.h && grep -q 'mode_theme_palette.h' windows/src/mode_theme.h
+
+** S1.2 generated header carries the GENERATED banner naming its generator
+cmd: grep -q 'GENERATED - do not edit' windows/src/mode_theme_palette.h && grep -q 'gen-native-palette.ps1' windows/src/mode_theme_palette.h
+
+** S1.3 generator -Check passes against the golden dump
+#+TIMEOUT: 120
+cmd: pwsh -NoProfile -File sumi-ui/verify/gen-native-palette.ps1 -DumpFile sumi-ui/verify/theme-golden.csv -Check
+
+** S1.4 verify-themes.ps1 runs the generator check
+cmd: grep -q 'gen-native-palette.ps1' sumi-ui/verify/verify-themes.ps1
+
+* S2 Native popup resolver
+
+** S2.1 legacy five-slot ModeColor values are no longer applied to the popup
+cmd: ! grep -E 'read_color_override|ModeColorKana' windows/src/text_service.cpp
+
+** S2.2 TextService watches the settings key and reloads the theme
+cmd: grep -q 'SyncModeTheme' windows/src/text_service.cpp && grep -q 'RegNotifyChangeKeyValue' windows/src/text_service.cpp
+
+** S2.3 native build and ctest (baseline plus theme unit tests) green
+evidence: target/native-theme/ctest.txt sha256=776c80146f355709d3eebd03264aeaba2934622d0c5e490435f93ba8181cb65e
+
+* S3 End to end
+
+** S3.1 sumi suite stays green (pages, themes, settings, text, profiles)
+evidence: target/native-theme/suite.txt sha256=a68bc83a7edc5349eddfea70fbf83866cf24cd2c00c5d0a649a1c1b1ed576294
+
+** S3.2 popup probe on the private desktop follows theme, appearance and override
+evidence: target/native-theme/probe.txt sha256=ce7c2beab003b3d94dc5027483047631a511b2643d77045eb77ff5a91419511a
+
+** S3.3 red checks: header drift and ignored overrides both fail
+evidence: target/native-theme/redcheck.txt sha256=dfd8bb25ad5eeb3833764c28930ec45c2f8c0bfec9f8a1c81e714700c15bde6c

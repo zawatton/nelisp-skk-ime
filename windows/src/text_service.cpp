@@ -406,6 +406,8 @@ TextService::~TextService() {
   if (candidate_ui_) candidate_ui_->DetachHandler();
   RemovePublishedState();
   settings_watcher_.Stop();
+  if (mode_theme_key_ != nullptr) RegCloseKey(mode_theme_key_);
+  if (mode_theme_event_ != nullptr) CloseHandle(mode_theme_event_);
   if (provider_window_ != nullptr) DestroyWindow(provider_window_);
   if (active_context_ != nullptr) active_context_->Release();
   if (registration_range_ != nullptr) registration_range_->Release();
@@ -2535,9 +2537,41 @@ std::wstring TextService::CurrentModeLabel() const {
 }
 
 ModeIndicatorPalette TextService::CurrentModePalette() const {
-  // Reuses ModeIndicator's already-loaded registry overrides (see
-  // LoadSettings()) rather than re-reading the registry here.
+  // Reuses ModeIndicator's already-loaded theme config (see LoadModeTheme())
+  // rather than re-reading the registry here.
   return mode_indicator_.PaletteForLabel(CurrentModeLabel());
+}
+
+void TextService::SyncModeTheme() {
+  // Applies theme/appearance/overrides only when the settings key changed: one
+  // non-blocking wait on the change notification armed by LoadModeTheme().
+  // No registry read, no allocation. A missing key/event/arm (mode_theme_key_
+  // or mode_theme_event_ null) reloads, so a failed arm degrades to a reload
+  // on every settings pass instead of a stale palette.
+  if (mode_theme_key_ != nullptr && mode_theme_event_ != nullptr &&
+      WaitForSingleObject(mode_theme_event_, 0) == WAIT_TIMEOUT) return;
+  LoadModeTheme();
+}
+
+void TextService::LoadModeTheme() {
+  ModeIndicatorThemeConfig config;
+  // Closing a watched key signals its event: drop the old handle first, then
+  // clear the event, then re-arm on the new handle.
+  if (mode_theme_key_ != nullptr) { RegCloseKey(mode_theme_key_); mode_theme_key_ = nullptr; }
+  if (mode_theme_event_ == nullptr) mode_theme_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  else ResetEvent(mode_theme_event_);
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, NativeImeRegistryKey().c_str(), 0,
+                    KEY_QUERY_VALUE | KEY_NOTIFY, &key) == ERROR_SUCCESS) {
+    // Arm BEFORE reading: a write racing the read re-signals instead of being lost.
+    const bool armed = mode_theme_event_ != nullptr &&
+        RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET,
+                                mode_theme_event_, TRUE) == ERROR_SUCCESS;
+    ModeIndicatorLoadThemeConfig(key, &config);
+    if (armed) mode_theme_key_ = key; else RegCloseKey(key);
+  }
+  // A visible popup repaints inside SetThemeConfig.
+  mode_indicator_.SetThemeConfig(config);
 }
 
 // Title of sumi-ui's settings window, used to find one that is already
@@ -2754,8 +2788,12 @@ void TextService::RemovePublishedState() {
 void TextService::LoadSettings() {
   QueueMetadataRefresh();
   LoadApplicationSettings();
-  for (const wchar_t* label : {L"かな", L"カナ", L"SKK", L"全英", L"Abbrev"})
-    mode_indicator_.SetPaletteOverride(label, ModeIndicatorColors(label).background);
+  // Selected themes use the ModeColor.<theme>.* keys and the generated presets
+  // only. The legacy ModeColor<Mode> DWORDs stay stored in the registry but are
+  // never read here, so they cannot tint a DDSKK/Corvus preset, and no default
+  // palette is manufactured as an override either. SyncModeTheme() re-reads the
+  // theme values only when the settings key actually changed.
+  SyncModeTheme();
   HKEY key = nullptr;
   wchar_t engine[32] = L"ddskk";
   DWORD bytes = sizeof(engine), kana = 1, kana_bytes = sizeof(kana);
@@ -2788,24 +2826,9 @@ void TextService::LoadSettings() {
                      reinterpret_cast<BYTE*>(&indicator_scale),
                      &indicator_scale_bytes);
 
-    // Per-mode indicator colors, CorvusSKK's "入力モードの色" equivalent.
-    // Each is an optional 0x00BBGGRR COLORREF; a value that is absent
-    // leaves ModeIndicatorColors()'s built-in default for that mode in
-    // place (see ModeIndicator::SetPaletteOverride()).
-    auto read_color_override = [key, this](const wchar_t* name, const wchar_t* label) {
-      DWORD value = 0, value_bytes = sizeof(value);
-      if (RegQueryValueExW(key, name, nullptr, nullptr,
-                           reinterpret_cast<BYTE*>(&value), &value_bytes) ==
-          ERROR_SUCCESS) {
-        mode_indicator_.SetPaletteOverride(label, static_cast<COLORREF>(value));
-      }
-    };
-    read_color_override(L"ModeColorKana", L"かな");
-    read_color_override(L"ModeColorKatakana", L"カナ");
-    read_color_override(L"ModeColorLatin", L"SKK");
-    read_color_override(L"ModeColorWideLatin", L"全英");
-    read_color_override(L"ModeColorAbbrev", L"Abbrev");
-
+    // Per-mode colors are NOT read here: the five old per-mode background
+    // values remain in the registry untouched, and the selected theme resolves
+    // from ModeColor.<theme>.<variant>.<mode>.<part> only.
     RegCloseKey(key);
   }
   // Keep private harnesses and side-by-side provider probes isolated from
@@ -2934,6 +2957,11 @@ void TextService::FollowSettings() {
   // Diagnostic-only writes do not alter the current engine/document episode.
   // Apply them even while a legitimate reading gates the engine refresh.
   if (settings_watcher_.dirty.load()) RefreshDebugSettings();
+  // Theme colors are display-only too: apply them even while a reading gates
+  // the engine reload. SyncModeTheme() is a non-blocking check of its own armed
+  // change notification, so this costs no registry read and no allocation per
+  // input event; the shared dirty flag is left for LoadSettings() to consume.
+  if (settings_watcher_.dirty.load()) SyncModeTheme();
   if (composition_ || engine_pending_ || registration_mode_ ||
       provider_pending_.load() || provider_composition_active_ || provider_conversion_retry_ ||
       realtime_frontend_.preedit() || !deferred_provider_keys_.empty() ||

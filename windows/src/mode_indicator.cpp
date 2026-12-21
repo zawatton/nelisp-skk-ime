@@ -15,6 +15,8 @@
 
 #include "mode_indicator.h"
 
+#include <cwchar>
+
 // Defined in dllmain.cpp. Declared again here (rather than pulling in
 // text_service.h) so this file stays self-contained.
 extern HMODULE g_module;
@@ -135,6 +137,117 @@ ModeIndicatorPalette ModeIndicatorColors(const std::wstring& label) {
                               TextColorFor(background)};
 }
 
+namespace {
+ModeIndicatorOsDarkReader g_os_dark_reader = nullptr;
+
+// Reads a bounded REG_SZ; false on any wrong type/size/termination.
+bool ReadBoundedString(HKEY key, const wchar_t* name, wchar_t* out, DWORD capacity_chars) {
+  DWORD type = 0, bytes = capacity_chars * sizeof(wchar_t);
+  if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(out), &bytes) !=
+          ERROR_SUCCESS ||
+      type != REG_SZ || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) != 0 ||
+      bytes > capacity_chars * sizeof(wchar_t) ||
+      out[bytes / sizeof(wchar_t) - 1] != 0)
+    return false;
+  return true;
+}
+}  // namespace
+
+bool operator==(const ModeIndicatorThemeConfig& a, const ModeIndicatorThemeConfig& b) {
+  if (a.theme != b.theme || a.appearance != b.appearance) return false;
+  for (int dark = 0; dark < 2; ++dark)
+    for (int mode = 0; mode < SKK_MODE_COUNT; ++mode)
+      for (int part = 0; part < 3; ++part) {
+        const auto& x = a.overrides[dark][mode][part];
+        const auto& y = b.overrides[dark][mode][part];
+        if (x.set != y.set || (x.set && x.value != y.value)) return false;
+      }
+  return true;
+}
+
+int ModeIndicatorModeIndex(const std::wstring& label) {
+  if (label == L"かな") return SKK_MODE_HIRAGANA;
+  if (label == L"カナ") return SKK_MODE_KATAKANA;
+  if (label == L"半カナ") return SKK_MODE_JISX0201;
+  if (label == L"全英") return SKK_MODE_WIDE_LATIN;
+  if (label == L"Abbrev") return SKK_MODE_ABBREV;
+  if (label == L"--") return SKK_MODE_CLOSED;
+  return SKK_MODE_LATIN;  // "SKK" and the unrecognized-label fallback
+}
+
+bool ModeIndicatorParseTheme(const wchar_t* text, int* out) {
+  return skk_mode_theme_parse_theme(text, out) != 0;
+}
+
+bool ModeIndicatorParseAppearance(const wchar_t* text, ModeIndicatorAppearance* out) {
+  int value = SKK_APPEARANCE_AUTO;
+  if (out == nullptr || !skk_mode_theme_parse_appearance(text, &value)) return false;
+  *out = value == SKK_APPEARANCE_DARK ? ModeIndicatorAppearance::kDark
+      : value == SKK_APPEARANCE_LIGHT ? ModeIndicatorAppearance::kLight
+                                      : ModeIndicatorAppearance::kAuto;
+  return true;
+}
+
+void ModeIndicatorLoadThemeConfig(HKEY key, ModeIndicatorThemeConfig* out) {
+  if (out == nullptr) return;
+  *out = ModeIndicatorThemeConfig();
+  if (key == nullptr) return;
+  wchar_t text[16]{};
+  int theme = SKK_THEME_DDSKK;
+  ModeIndicatorAppearance appearance = ModeIndicatorAppearance::kAuto;
+  if (ReadBoundedString(key, L"ModeTheme", text, _countof(text)) &&
+      ModeIndicatorParseTheme(text, &theme))
+    out->theme = theme;
+  if (ReadBoundedString(key, L"ModeAppearance", text, _countof(text)) &&
+      ModeIndicatorParseAppearance(text, &appearance))
+    out->appearance = appearance;
+  // Both variants of the selected theme are read together (84 -> 42 bounded
+  // lookups) so an OS light/dark flip never needs the registry again.
+  for (int dark = 0; dark < 2; ++dark)
+    for (int mode = 0; mode < SKK_MODE_COUNT; ++mode)
+      for (int part = 0; part < 3; ++part) {
+        wchar_t name[64]{};
+        skk_mode_theme_value_name(name, _countof(name), out->theme, dark, mode, part);
+        DWORD type = 0, value = 0, bytes = sizeof(value);
+        if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&value),
+                             &bytes) != ERROR_SUCCESS ||
+            type != REG_DWORD || bytes != sizeof(value) || !skk_mode_theme_color_valid(value))
+          continue;  // wrong type/size/high byte: visible fallback to the preset
+        out->overrides[dark][mode][part].set = true;
+        out->overrides[dark][mode][part].value = static_cast<COLORREF>(value);
+      }
+}
+
+ModeIndicatorPalette ModeIndicatorResolvePalette(const ModeIndicatorThemeConfig& config,
+                                                 bool os_dark, int mode) {
+  const int appearance = config.appearance == ModeIndicatorAppearance::kDark ? SKK_APPEARANCE_DARK
+      : config.appearance == ModeIndicatorAppearance::kLight ? SKK_APPEARANCE_LIGHT
+                                                              : SKK_APPEARANCE_AUTO;
+  const int dark = skk_mode_theme_resolve_dark(appearance, os_dark ? 1 : 0);
+  if (mode < 0 || mode >= SKK_MODE_COUNT) mode = SKK_MODE_LATIN;
+  const auto& entries = config.overrides[dark][mode];
+  // Explicit ModeColor.<theme>.<variant>.<mode>.<part> values over the generated
+  // preset, nothing else: legacy ModeColor<Mode> values never take part.
+  const auto pick = [&](int part) -> COLORREF {
+    return entries[part].set ? entries[part].value
+                             : static_cast<COLORREF>(skk_mode_theme_preset(config.theme, dark, mode, part));
+  };
+  return ModeIndicatorPalette{pick(SKK_COLOR_BACKGROUND), pick(SKK_COLOR_BORDER), pick(SKK_COLOR_TEXT)};
+}
+
+bool ModeIndicatorReadOsDark() {
+  if (g_os_dark_reader != nullptr) return g_os_dark_reader();
+  DWORD value = 1, bytes = sizeof(value);
+  const LSTATUS status = RegGetValueW(
+      HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+      L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &bytes);
+  return status == ERROR_SUCCESS && value == 0;  // missing/other => light
+}
+
+void ModeIndicatorSetOsDarkReader(ModeIndicatorOsDarkReader reader) {
+  g_os_dark_reader = reader;
+}
+
 ModeIndicator::~ModeIndicator() {
   if (hwnd_ != nullptr) {
     KillTimer(hwnd_, kTimerId);
@@ -156,12 +269,62 @@ void ModeIndicator::SetScalePercent(DWORD percent) {
   scale_percent_ = percent;
 }
 
+void ModeIndicator::ClearPaletteOverrides() { palette_overrides_.clear(); }
+
+void ModeIndicator::SetThemeChangedCallback(void (*callback)(void*), void* context) {
+  theme_changed_ = callback;
+  theme_changed_context_ = context;
+}
+
+bool ModeIndicator::ResolvedDark() const {
+  return theme_config_.appearance == ModeIndicatorAppearance::kDark ||
+         (theme_config_.appearance == ModeIndicatorAppearance::kAuto && os_dark_);
+}
+
+bool ModeIndicator::SetThemeConfig(const ModeIndicatorThemeConfig& config) {
+  const bool previous_dark = ResolvedDark();
+  const bool config_changed = theme_config_ != config;
+  theme_config_ = config;
+  os_dark_ = ModeIndicatorReadOsDark();  // one bounded read per settings reload
+  // Only auto appearance needs OS broadcasts: create the (hidden) window so
+  // WM_SETTINGCHANGE/WM_THEMECHANGED are delivered; creation failure just
+  // means the next settings reload picks the change up instead.
+  if (config.appearance == ModeIndicatorAppearance::kAuto) EnsureWindow();
+  const bool changed = config_changed || previous_dark != ResolvedDark();
+  if (changed) RefreshVisiblePalette();
+  return changed;
+}
+
+void ModeIndicator::RefreshVisiblePalette() {
+  if (hwnd_ == nullptr || label_.empty()) return;
+  current_palette_ = PaletteForLabel(label_);
+  EnsureBackgroundBrush(current_palette_);
+  if (IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, TRUE);
+}
+
+bool ModeIndicator::IsAppearanceNotification(UINT message, LPARAM lparam) {
+  if (message == WM_THEMECHANGED || message == WM_SYSCOLORCHANGE) return true;
+  if (message != WM_SETTINGCHANGE) return false;
+  // Windows broadcasts the light/dark switch as "ImmersiveColorSet"; a null
+  // string is a generic change. Every other named setting is ignored so
+  // unrelated broadcasts never cost a registry read.
+  if (lparam == 0) return true;
+  return wcsncmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet", 18) == 0;
+}
+
+void ModeIndicator::OnAppearanceNotification() {
+  const bool before = ResolvedDark();
+  os_dark_ = ModeIndicatorReadOsDark();
+  if (ResolvedDark() == before) return;
+  RefreshVisiblePalette();
+  if (theme_changed_ != nullptr) theme_changed_(theme_changed_context_);
+}
+
 ModeIndicatorPalette ModeIndicator::PaletteForLabel(const std::wstring& label) const {
-  const auto override_it = palette_overrides_.find(label);
-  if (override_it == palette_overrides_.end()) return ModeIndicatorColors(label);
-  const COLORREF background = override_it->second;
-  return ModeIndicatorPalette{background, Darken(background, kBorderDarkenPercent),
-                              TextColorFor(background)};
+  // palette_overrides_ (SetPaletteOverride) is retained for source
+  // compatibility only; the selected theme never inherits it.
+  return ModeIndicatorResolvePalette(theme_config_, ResolvedDark(),
+                                     ModeIndicatorModeIndex(label));
 }
 
 void ModeIndicator::EnsureBackgroundBrush(const ModeIndicatorPalette& palette) {
@@ -267,6 +430,11 @@ void ModeIndicator::Reposition(const POINT& anchor) {
 void ModeIndicator::Show(const std::wstring& label, const POINT& anchor) {
   if (!EnsureWindow()) return;
   label_ = label;
+  // Observability only: the title mirrors the exact string OnPaint() draws
+  // (label_), so a test process can read the rendered text via
+  // GetWindowTextW. The window has no caption (WS_POPUP), so this changes
+  // nothing visually and never touches focus.
+  SetWindowTextW(hwnd_, label_.c_str());
   current_palette_ = PaletteForLabel(label);
   EnsureBackgroundBrush(current_palette_);
   Reposition(anchor);
@@ -328,6 +496,13 @@ LRESULT CALLBACK ModeIndicator::WindowProc(HWND hwnd, UINT message,
         ShowWindow(hwnd, SW_HIDE);
       }
       return 0;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+      // Live OS light/dark switch: top-level windows receive these broadcasts.
+      if (self != nullptr && IsAppearanceNotification(message, lparam))
+        self->OnAppearanceNotification();
+      return DefWindowProcW(hwnd, message, wparam, lparam);
     case WM_ERASEBKGND:
       // OnPaint always fills the whole client area; skip the default
       // background erase to avoid flicker.
