@@ -119,10 +119,24 @@ visible-window/compositor readiness rather than an instrumented GTK
 
 ## Popup color themes (Display tab)
 
-`indicator/theme-settings.{c,h}` is a UI-only helper called from the authored
-`settings-window.el` (`build_tab_display`, `on_apply_clicked`). It includes the
-shared `windows/src/mode_theme.h` (build.el adds that include path) and never
-duplicates palettes or registry names. The display tab shows preset (DDSKK
+The theme is OS-independent NeLisp (AOT modules compiled by build.el):
+
+| Module | Role |
+|---|---|
+| `indicator/theme-logic.el` | Palette (DDSKK/Corvus x light/dark x 7 modes x text/background/border), token names, key-name construction, override-or-preset resolution, appearance resolution. Pure: no Windows header or type. |
+| `indicator/theme-store.el` | The only storage backend (Windows registry). Six `themestore_*` functions form the boundary documented in the file (`BACKEND BOUNDARY`); another OS adds its own implementation of the same six functions. |
+| `indicator/theme-resolve.el` | Current theme/appearance/override resolution through the backend; `skkui_theme_color_for` is what the Sumi mode pill calls. |
+| `indicator/theme-window.el` | The GTK Display-tab section (`theme_settings_build/adopt_legacy/apply`), called from `settings-window.el`. |
+| `indicator/theme-native.c` | The only product C: `theme_callback_address`, a shim because AOT cannot take the address of its own defuns (GTK needs function pointers). |
+| `indicator/theme-selftest.c`, `theme-abi.inc` | Test-only drivers (`--theme-self-test`, `--theme-dump`, `--theme-pill-selftest`) and the checked C mirror of the NeLisp state block. |
+
+The former `windows/src/mode_theme.h` and `theme-settings.c` are gone. Exact
+palette values are guarded by `verify/theme-golden.csv` (derived from the old
+header at commit 514abee) compared with `--theme-dump` in `verify-themes.ps1`.
+The mode pill now draws background/border/text from the theme (current preset,
+appearance and overrides); the legacy five `ModeColor*` values are still
+stored and preserved but no longer drive drawing (`--theme-pill-selftest`).
+The display tab shows preset (DDSKK
 default / CorvusSKK), appearance (自動/ライト/ダーク), the edited variant, and
 text/background/border color buttons with previews for seven modes, plus a
 reset for the selected preset+variant. The five old color buttons remain

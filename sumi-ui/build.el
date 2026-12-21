@@ -189,7 +189,11 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
   (let* ((mode-logic-obj (expand-file-name "mode-logic.o" sumi-ui-target-dir))
          (registry-obj (expand-file-name "registry.o" sumi-ui-target-dir))
          (widgets-obj (expand-file-name "widgets.o" sumi-ui-target-dir))
-         (colors-obj (expand-file-name "colors.o" sumi-ui-target-dir))
+         (theme-logic-obj (expand-file-name "theme-logic.o" sumi-ui-target-dir))
+         (theme-store-obj (expand-file-name "theme-store.o" sumi-ui-target-dir))
+         (theme-resolve-obj (expand-file-name "theme-resolve.o" sumi-ui-target-dir))
+         (theme-window-obj (expand-file-name "theme-window.o" sumi-ui-target-dir))
+         (theme-native-obj (expand-file-name "theme-native.o" sumi-ui-target-dir))
          (window-obj (expand-file-name "settings-window.o" sumi-ui-target-dir))
          (logic-obj (expand-file-name "settings-logic.o" sumi-ui-target-dir))
          (text-logic-obj (expand-file-name "text-logic.o" sumi-ui-target-dir))
@@ -205,7 +209,7 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
          (settings-obj (expand-file-name "settings.o" sumi-ui-target-dir))
          (main-obj (expand-file-name "main.o" sumi-ui-target-dir))
          (text-obj (expand-file-name "text-settings.o" sumi-ui-target-dir))
-         (theme-obj (expand-file-name "theme-settings.o" sumi-ui-target-dir))
+         (theme-test-obj (expand-file-name "theme-selftest.o" sumi-ui-target-dir))
          (exe (expand-file-name "sumi-skk-ui.exe" sumi-ui-target-dir))
          (gtk-cflags (sumi-ui-pkg-config-flags "--cflags" "gtk4"))
          (pango-cflags (sumi-ui-pkg-config-flags "--cflags" "pangocairo"))
@@ -215,7 +219,11 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
     (sumi-ui-compile-nelisp "mode-logic" mode-logic-obj)
     (sumi-ui-compile-nelisp "registry" registry-obj)
     (sumi-ui-compile-nelisp "widgets" widgets-obj)
-    (sumi-ui-compile-nelisp "colors" colors-obj)
+    (sumi-ui-compile-nelisp "theme-logic" theme-logic-obj)
+    (sumi-ui-compile-nelisp "theme-store" theme-store-obj)
+    (sumi-ui-compile-nelisp "theme-resolve" theme-resolve-obj)
+    (sumi-ui-compile-nelisp "theme-window" theme-window-obj)
+    (sumi-ui-compile-c "theme-native" theme-native-obj all-cflags)
     (sumi-ui-compile-nelisp "settings-window" window-obj)
     (sumi-ui-compile-nelisp "settings-logic" logic-obj)
     (sumi-ui-compile-nelisp "text-logic" text-logic-obj)
@@ -248,15 +256,13 @@ fallback, not a genuine link error (missing symbol, bad flag, etc.)."
           (insert ";\n"))))
     (sumi-ui-compile-c "text-settings" text-obj
                        (append all-cflags (list (concat "-I" sumi-ui-target-dir))))
-    ;; The popup theme UI includes the shared pure palette header from the
-    ;; native sources (mode_theme.h); palettes are never duplicated here.
-    (sumi-ui-compile-c "theme-settings" theme-obj
-                       (append all-cflags
-                               (list (concat "-I" (expand-file-name "../windows/src" sumi-ui-root)))))
+    ;; Test-only drivers for the NeLisp theme code (settings-abi style
+    ;; layout checks live in theme-abi.inc).
+    (sumi-ui-compile-c "theme-selftest" theme-test-obj all-cflags)
     (sumi-ui-compile-c "main" main-obj all-cflags)
     (let ((linked (sumi-ui-link
                    (list main-obj mode-logic-obj registry-obj widgets-obj
-                         colors-obj window-obj logic-obj text-logic-obj rules-logic-obj rules-window-obj rules-test-obj editor-logic-obj editor-window-obj editor-capture-obj editor-native-obj editor-test-obj pipe-client-obj settings-obj text-obj theme-obj)
+                         theme-logic-obj theme-store-obj theme-resolve-obj theme-window-obj theme-native-obj window-obj logic-obj text-logic-obj rules-logic-obj rules-window-obj rules-test-obj editor-logic-obj editor-window-obj editor-capture-obj editor-native-obj editor-test-obj pipe-client-obj settings-obj text-obj theme-test-obj)
                    exe
                    ;; advapi32 for settings.c's RegGetValueW/RegSetKeyValueW/
                    ;; RegDeleteTreeW (Phase 3) -- not pulled in transitively

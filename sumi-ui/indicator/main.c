@@ -55,9 +55,8 @@
  * taking/returning int64_t, exactly like any other extern C function;
  * there is nothing NeLisp-specific about the call site here. See mode-
  * logic.el's own header comment for the full MODE/PREVIOUS_BASE/
- * COLORS_PTR contract these implement. */
-extern int64_t skkui_color_for_configured(int64_t mode, int64_t previous_base,
-                                          int64_t colors_ptr);
+ * contract these implement.  Colors come from theme-resolve.el. */
+extern int64_t skkui_theme_color_for(int64_t mode, int64_t previous_base, int64_t comp);
 extern int64_t skkui_base_label(int64_t mode);
 extern int64_t skkui_label_for(int64_t mode, int64_t previous_base);
 extern int64_t skkui_composing_marker(int64_t mode);
@@ -998,32 +997,6 @@ static void draw_centered_pango(cairo_t *cr, PangoFontDescription *desc,
   g_object_unref(layout);
 }
 
-/* Fills OUT (7 slots, see mode-logic.el's COLORS_PTR contract) from the
- * currently loaded Settings.  Implemented in indicator/colors.el.
- *
- * That module reads the struct by byte offset, because object-mode AOT
- * has no notion of a C struct.  The asserts below are what make those
- * literal offsets safe to write: get one wrong and the build stops here,
- * naming the field.  They are not decoration -- nothing else would catch
- * it, since settings.c's round-trip selftest compares a struct against
- * itself and a consistently wrong pair of offsets still passes it.
- *
- * Keep in step with colors.el's own offset table. */
-_Static_assert(sizeof(wchar_t) == 2, "colors.el assumes 2-byte wchar_t");
-_Static_assert(offsetof(Settings, color_kana) == 568,
-               "colors.el: color_kana offset moved");
-_Static_assert(offsetof(Settings, color_katakana) == 576,
-               "colors.el: color_katakana offset moved");
-_Static_assert(offsetof(Settings, color_wide_latin) == 584,
-               "colors.el: color_wide_latin offset moved");
-_Static_assert(offsetof(Settings, color_latin) == 592,
-               "colors.el: color_latin offset moved");
-_Static_assert(offsetof(Settings, color_abbrev) == 600,
-               "colors.el: color_abbrev offset moved");
-_Static_assert(sizeof(int64_t) == 8, "colors.el writes 8-byte slots");
-
-void fill_configured_colors(const Settings *s, int64_t out[7]);
-
 static void draw_indicator(GtkDrawingArea *area, cairo_t *cr, int width,
                            int height, gpointer user_data) {
   (void)area;
@@ -1031,29 +1004,31 @@ static void draw_indicator(GtkDrawingArea *area, cairo_t *cr, int width,
   const int64_t mode = app->have_state ? app->mode : MODE_UNREACHABLE;
   const int64_t prev = app->previous_base;
 
-  int64_t colors[7];
-  fill_configured_colors(&app->settings, colors);
-  const int64_t rgb = skkui_color_for_configured(mode, prev, (int64_t)(intptr_t)colors);
+  /* Colors come from the NeLisp theme (theme-resolve.el): current preset,
+   * appearance and per-slot overrides.  The legacy ModeColor* values stay in
+   * the registry but no longer drive drawing. */
+  const int64_t rgb = skkui_theme_color_for(mode, prev, 1);
+  const int64_t border_rgb = skkui_theme_color_for(mode, prev, 2);
+  const int64_t text_rgb = skkui_theme_color_for(mode, prev, 0);
   const int64_t label_code = skkui_label_for(mode, prev);
   const int64_t marker_code = skkui_composing_marker(mode);
 
   set_source_from_colorref(cr, rgb);
   cairo_paint(cr);
 
-  /* Text color: near-white on every one of this app's default backgrounds
-   * (red/green/purple/blue/gray are all dark/mid-saturation), matching
-   * mode_indicator.cpp's own default for the same palette family. A
-   * user-chosen pale override color from Phase 3's color pickers could
-   * make white text hard to read -- unlike mode_indicator.cpp, this MVP
-   * does not yet flip to dark text for pale overrides; noted in
-   * README.md as a follow-up alongside ModeIndicatorScale (also not
-   * wired to the drawn size yet). */
+  set_source_from_colorref(cr, border_rgb);
+  cairo_set_line_width(cr, 1.0);
+  cairo_rectangle(cr, 0.5, 0.5, width - 1.0, height - 1.0);
+  cairo_stroke(cr);
+
   const char *glyph = label_glyph(label_code);
   const char *marker = marker_glyph(marker_code);
 
   char combined[16];
   snprintf(combined, sizeof(combined), "%s%s", glyph, marker);
-  draw_centered_pango(cr, app->label_font, combined, width, height, 1.0, 1.0, 1.0);
+  draw_centered_pango(cr, app->label_font, combined, width, height,
+                      (text_rgb & 0xff) / 255.0, ((text_rgb >> 8) & 0xff) / 255.0,
+                      ((text_rgb >> 16) & 0xff) / 255.0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3053,6 +3028,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[i], "--rules-parse-selftest") == 0) return rules_parse_selftest();
     if (strcmp(argv[i], "--text-settings-selftest") == 0) return text_settings_selftest();
     if (strcmp(argv[i], "--settings-selftest") == 0) return settings_selftest();
+    if (strcmp(argv[i], "--theme-dump") == 0) return theme_dump();
+    if (strcmp(argv[i], "--theme-pill-selftest") == 0) return theme_pill_selftest();
     if (strcmp(argv[i], "--theme-self-test") == 0 ||
         strcmp(argv[i], "--theme-selftest") == 0) return theme_settings_selftest();
   }

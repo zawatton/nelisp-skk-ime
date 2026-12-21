@@ -71,6 +71,27 @@ try {
   } finally { $refuse.Dispose() }
   Write-Host 'PASS theme-self-test-refuses-production-key'
 
+  # Palette: every preset value and key name from the NeLisp theme code must
+  # equal the golden table derived from the former mode_theme.h.  No GTK, no
+  # registry access.
+  $golden = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'theme-golden.csv') | Where-Object { $_ -match '^[a-z]' })
+  $dumpOut = Join-Path $LogDirectory 'theme-dump.txt'
+  $dump = Start-Process -FilePath $exe -ArgumentList '--theme-dump' -WindowStyle Hidden -PassThru `
+    -RedirectStandardOutput $dumpOut -RedirectStandardError (Join-Path $LogDirectory 'theme-dump.err')
+  $null = $dump.Handle
+  if (-not $dump.WaitForExit(60000)) { $dump.Kill(); throw 'theme-dump timed out' }
+  $actual = @(Get-Content -LiteralPath $dumpOut | Where-Object { $_ -match '^[a-z]' })
+  $diff = @(Compare-Object $golden $actual -SyncWindow 0)
+  if ($golden.Count -ne 84 -or $actual.Count -ne 84 -or $diff.Count -ne 0) {
+    $diff | Select-Object -First 5 | ForEach-Object { Write-Host "FAIL palette $($_.SideIndicator) $($_.InputObject)" }
+    throw "palette differs from golden table (golden=$($golden.Count) actual=$($actual.Count) diff=$($diff.Count))"
+  }
+  Write-Host 'PASS theme-palette-matches-golden-84'
+
+  $lines = Invoke-ThemeRun '--theme-pill-selftest' 'theme-pill-selftest'
+  if (-not ($lines -contains 'THEME-PILL-SELFTEST-PASS (0 failures)') -or
+      -not ($lines -contains 'PASS theme-pill-follows-theme-appearance-override')) { throw 'theme pill self-test did not pass' }
+
   $lines = Invoke-ThemeRun '--theme-self-test' 'theme-self-test'
   if (-not ($lines -contains 'THEME-SELFTEST-PASS (0 failures)')) { throw 'theme self-test did not pass' }
   foreach ($check in @('value-name-contract', 'cancel-writes-nothing', 'invalid-selectors-fall-back',

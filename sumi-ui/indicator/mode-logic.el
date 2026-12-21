@@ -9,30 +9,18 @@
 ;; dialect object-mode compilation is known to support (see
 ;; nelisp/lisp/nelisp-aot-compiler.el's `:object-mode-no-strings' gate,
 ;; which this module never touches because it never references a
-;; string literal). `skkui_base_color_configured'/`skkui_color_for_configured'
-;; use `ptr-read-u64' (Phase 3) -- the same primitive
-;; dev/nelisp-sumi/src/nelisp-sumi-move.el's `nsum_move_note' etc.
-;; already exercise in object-mode-compiled code -- to read a caller-
-;; owned array rather than take 5+ separate color arguments: Win64 COFF
-;; object-mode functions are called with the real Win64 ABI (4 GP
-;; argument registers, not SysV's 6), and every function below stays at
-;; 2-3 params specifically to avoid depending on 5+-argument stack-
-;; argument support this module never needed to test.
+;; string literal).  Every function stays at 2-3 params specifically to
+;; avoid depending on 5+-argument stack-argument support (Win64 COFF
+;; object-mode functions use the real Win64 ABI with 4 GP argument registers).
 ;;
 ;; Division of labour with main.c (per docs/design/sumi-indicator-
 ;; settings.md and the Phase 2/3 task briefs): main.c owns I/O (named-
 ;; pipe transactions, registry reads, GTK/cairo rendering primitives)
 ;; and reduces the wire reply's mode token to a small integer via plain
-;; C `strcmp'; this module owns the *decisions* -- mode -> color, mode
+;; C `strcmp'; this module owns the *decisions* -- mode -> theme mode, mode
 ;; -> label, whether the mode-switch menu should be offered, and which
 ;; key code a menu selection sends -- so the CorvusSKK-style behaviour
 ;; table lives in one auditable place instead of scattered through C.
-;; Phase 3 extends this without moving any decision into C: main.c now
-;; reads the five configurable colors from the registry (or the same
-;; design-doc defaults, when a value is absent -- see settings.c), but
-;; this module still decides *which* of those colors applies to a given
-;; MODE/PREVIOUS_BASE pair, exactly as it decided among the hardcoded
-;; Phase 2 constants before.
 ;;
 ;; Mode encoding (MODE arg, shared with main.c's `SkkMode' enum):
 ;;   0 hiragana   1 katakana   2 wide-latin   3 latin
@@ -52,43 +40,33 @@
 ;; its stored previous-base value when a fresh STATUS reply's mode is
 ;; itself a base mode; this module just consumes whatever it is given.
 ;;
-;; COLORS_PTR (new in Phase 3) points at a caller-owned, 7-slot,
-;; 8-byte-per-slot (56-byte) array of packed 0xRRGGBB values that main.c
-;; fills in from the current Settings (registry values, or the design-
-;; doc default for any value absent from the registry -- see
-;; settings.c's settings_defaults()). Only slots 0/1/2/3/6 (hiragana/
-;; katakana/wide-latin/latin/abbrev -- the five registry-configurable
-;; colors: ModeColorKana/Katakana/WideLatin/Latin/Abbrev) are ever read;
-;; slots 4/5/7 exist only so the array can be indexed directly by MODE/
-;; PREVIOUS_BASE without a remapping step, and main.c never has to
-;; populate them. Mode 7 (unreachable/ERR) is deliberately NOT
-;; configurable -- there is no ModeColorUnreachable in the design doc's
-;; schema table -- so it keeps the Phase 2 hardcoded #808080 rather
-;; than reading slot 7.
+;; Colors (changed with the popup color theme): this module no longer holds
+;; or reads any color.  main.c asks theme-resolve.el's
+;; `skkui_theme_color_for' (current theme, appearance and per-slot override,
+;; resolved through theme-logic.el / theme-store.el) and this module only
+;; says which theme mode a given MODE/PREVIOUS_BASE pair displays, via
+;; `skkui_theme_mode_index' below.  The five legacy ModeColor* values are
+;; still stored by the settings code but are not consulted for drawing.
 (seq
 
- ;; Reads COLORS_PTR[M] (an 8-byte-per-slot array; see the COLORS_PTR
- ;; paragraph above) for the four registry-configurable base colors
- ;; plus abbrev, falling back to the Phase 2 #808080 gray for mode 7
- ;; (unreachable/ERR -- never configurable, see above) or any other
- ;; unrecognized value.
- (defun skkui_base_color_configured (m colors_ptr)
+ ;; Theme mode index (theme-logic.el: 0 hiragana 1 katakana 2 jisx0201
+ ;; 3 latin 4 wide-latin 5 abbrev 6 closed) displayed for MODE/PREVIOUS_BASE.
+ ;; preedit(4)/candidate(5) show whichever base mode was active before the
+ ;; composition started, exactly like the label; unreachable/ERR (7) and any
+ ;; unknown value show the "closed" slot.
+ (defun skkui_theme_base_index (m)
    (cond
-    ((= m 0) (ptr-read-u64 colors_ptr 0))    ; hiragana  (ModeColorKana)
-    ((= m 1) (ptr-read-u64 colors_ptr 8))    ; katakana  (ModeColorKatakana)
-    ((= m 2) (ptr-read-u64 colors_ptr 16))   ; wide-latin (ModeColorWideLatin)
-    ((= m 3) (ptr-read-u64 colors_ptr 24))   ; latin     (ModeColorLatin)
-    ((= m 6) (ptr-read-u64 colors_ptr 48))   ; abbrev    (ModeColorAbbrev)
-    (t #x808080)))                            ; unreachable/ERR (7) or unknown
+    ((= m 0) 0)    ; hiragana
+    ((= m 1) 1)    ; katakana
+    ((= m 2) 4)    ; wide-latin
+    ((= m 3) 3)    ; latin
+    ((= m 6) 5)    ; abbrev
+    (t 6)))        ; unreachable/ERR or unknown
 
- ;; preedit(4)/candidate(5) resolve to whichever base mode was active
- ;; before the composition started, exactly like Phase 2's
- ;; skkui_color_for; every other mode (including 7, which is never a
- ;; "previous base") resolves to itself.
- (defun skkui_color_for_configured (mode previous_base colors_ptr)
+ (defun skkui_theme_mode_index (mode previous_base)
    (if (or (= mode 4) (= mode 5))
-       (skkui_base_color_configured previous_base colors_ptr)
-     (skkui_base_color_configured mode colors_ptr)))
+       (skkui_theme_base_index previous_base)
+     (skkui_theme_base_index mode)))
 
  ;; Label codes main.c maps to glyphs: 0=あ 1=ア 2=Ａ 3=SKK 4=―― 5=Ab.
  ;; Labels are not registry-configurable (no such column in the design

@@ -1,0 +1,75 @@
+#+TITLE: Sumi popup color theme moved to NeLisp (OS-independent logic)
+
+Checks run from the repository root.  Criteria that need the hidden private
+desktop read the logs of the last verification-suite run, which is copied to
+sumi-ui/target/suite-final/ (see S5.2).  A known-red check stays a failing cmd.
+
+* S1 Palette and resolution in NeLisp (single source)
+
+** S1.1 theme-logic.el exists and has no Windows header or Windows types
+cmd: test -f sumi-ui/indicator/theme-logic.el && ! grep -nE 'windows\.h|COLORREF|Reg[A-Z][A-Za-z]+W|HKEY' sumi-ui/indicator/theme-logic.el
+
+** S1.2 windows/src/mode_theme.h is gone and nothing references it
+cmd: ! test -e windows/src/mode_theme.h && ! grep -rnE '#include.*mode_theme\.h|\.\./windows/src' sumi-ui/build.el sumi-ui/indicator windows/src windows/CMakeLists.txt
+
+** S1.3 golden table from the original header is stored in a test (84 rows)
+cmd: test "$(grep -c '^[a-z]' sumi-ui/verify/theme-golden.csv)" = 84
+
+** S1.4 every preset value and key name equals the golden table
+cmd: grep -q 'PASS theme-palette-matches-golden-84' sumi-ui/target/suite-final/themes.txt
+
+** S1.5 end to end: full build links the NeLisp theme modules
+cmd: test -f sumi-ui/target/suite-final/build.log && grep -q SUMI-UI-BUILD-OK sumi-ui/target/suite-final/build.log && grep -q 'theme-logic' sumi-ui/target/suite-final/build.log
+
+* S2 Storage behind a narrow backend
+
+** S2.1 only theme-store.el touches the Windows registry among theme modules
+cmd: test -f sumi-ui/indicator/theme-store.el && ! grep -lE 'Reg(Get|Set|Delete|Open|Create|Query)|HKEY' sumi-ui/indicator/theme-logic.el sumi-ui/indicator/theme-resolve.el sumi-ui/indicator/theme-window.el
+
+** S2.2 the boundary is documented in the backend module
+cmd: grep -q 'BACKEND BOUNDARY' sumi-ui/indicator/theme-store.el
+
+** S2.3 Apply writes only changed/removed values and Close writes nothing
+cmd: grep -q 'PASS theme-cancel-writes-nothing' sumi-ui/target/suite-final/themes.txt && grep -q 'PASS hidden-settings-theme-apply-writes-only-edited-slots' sumi-ui/target/suite-final/themes.txt
+
+** S2.4 end to end: legacy registry contract round trip on the real window
+cmd: grep -q 'PASS hidden-settings-theme-window-flow failures=0' sumi-ui/target/suite-final/themes.txt
+
+* S3 GTK theme section in NeLisp
+
+** S3.1 product UI lives in theme-window.el and theme-settings.c is gone
+cmd: test -f sumi-ui/indicator/theme-window.el && ! test -e sumi-ui/indicator/theme-settings.c
+
+** S3.2 every remaining C shim is named and justified
+cmd: test "$(grep -c 'C SHIM:' sumi-ui/indicator/theme-native.c)" -ge 1 && ! grep -nE 'gtk_|GtkWidget|g_signal_connect' sumi-ui/indicator/theme-native.c
+
+** S3.3 theme self tests and settings-hidden pass with the NeLisp UI
+cmd: grep -q 'THEME-SELFTEST-PASS (0 failures)' sumi-ui/target/suite-final/themes.txt && grep -q 'verify-themes: PASS' sumi-ui/target/suite-final/themes.txt
+
+** S3.4 end to end: unchanged baselines (settings hidden, text settings)
+cmd: grep -q 'SETTINGS-OK' sumi-ui/target/suite-final/summary.txt
+
+* S4 Sumi pill follows the theme
+
+** S4.1 draw_indicator resolves colors through the NeLisp theme, not the legacy slots
+cmd: ! grep -n 'fill_configured_colors\|skkui_color_for_configured' sumi-ui/indicator/main.c && grep -q 'skkui_theme_color_for' sumi-ui/indicator/main.c
+
+** S4.2 legacy ModeColor* values are still written by Apply (not deleted)
+cmd: grep -q 'PASS hidden-settings-theme-apply-preserves-unrelated-and-legacy-values' sumi-ui/target/suite-final/themes.txt
+
+** S4.3 pill color for two modes follows theme, appearance and override
+cmd: grep -q 'PASS theme-pill-follows-theme-appearance-override' sumi-ui/target/suite-final/themes.txt
+
+** S4.4 end to end: pill check fails when the resolution is broken (red check recorded)
+evidence: sumi-ui/target/suite-final/redcheck.txt sha256=68775bf3e009225ffc4d243e65944bffa7dde752d9c52dfaa502190896bd920f
+
+* S5 Docs and full verification
+
+** S5.1 README and design note describe the new structure
+cmd: grep -q 'theme-logic.el' sumi-ui/README.md && grep -q 'theme-logic.el' docs/design/color-themes-20261117.org && ! grep -n 'mode_theme.h' sumi-ui/README.md | grep -v 'former'
+
+** S5.2 full suite: pages, themes, settings-hidden, text-settings, candidate profile x3
+cmd: grep -q 'ALL-SUITE-OK' sumi-ui/target/suite-final/summary.txt
+
+** S5.3 end to end: build and suite logs copied from the same final run
+cmd: test -f sumi-ui/target/suite-final/build.log && test -f sumi-ui/target/suite-final/summary.txt && grep -q SUMI-UI-BUILD-OK sumi-ui/target/suite-final/build.log

@@ -125,7 +125,7 @@ returns only the selected preset's selected variant to defaults.
 
 `<mode>` is `hiragana`, `katakana`, `jisx0201`, `latin`, `wide-latin`,
 `abbrev` or `closed`. Palettes and value names come from
-`windows/src/mode_theme.h` (single source; the UI never duplicates them).
+`sumi-ui/indicator/theme-logic.el` (NeLisp, single source; the UI never duplicates them).
 Switching preset or variant keeps unsaved edits; 適用 saves, 閉じる writes
 nothing. Reset clears the override flag of that variant's slots and 適用
 deletes only those value names. An invalid stored value (wrong type, above

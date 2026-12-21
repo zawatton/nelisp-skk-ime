@@ -15,7 +15,10 @@
 - ModeTheme: REG_SZ ddskk or corvus; ModeAppearance: REG_SZ auto, light or dark.
 - Override: DWORD COLORREF named ModeColor.<theme>.<light|dark>.<mode>.<text|background|border>.
 - Mode tokens: hiragana, katakana, jisx0201, latin, wide-latin, abbrev, closed.
-- Pure C/C++ mode_theme.h is shared by the native resolver and the GTK settings editor, avoiding duplicated preset tables.
+- Palette, token names, key-name construction and resolution are NeLisp (sumi-ui/indicator/theme-logic.el), the single source; it has no Windows types. mode_theme.h was removed.
+- Storage goes through six backend functions in theme-store.el (the only module touching the Windows registry); another OS implements the same boundary. theme-resolve.el resolves the current theme, appearance and overrides, and theme-window.el is the GTK section.
+- The Sumi mode pill resolves its colors through this theme; the legacy five slots are retained in the registry but not used for drawing.
+- sumi-ui/verify/theme-golden.csv holds the exact values of the former header; verify-themes.ps1 compares the NeLisp output with it.
 - Auto follows AppsUseLightTheme. Native setting/theme notifications repaint visible popup windows and invalidate the taskbar palette.
 - New theme slots take precedence over obsolete five-slot background settings; their stored values are retained.
 
